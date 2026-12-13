@@ -547,9 +547,7 @@ impl StudioLiteApp {
                         canvas_h: ch,
                     });
                     self.active_scene_mut().layers.push(layer);
-                    self.regenerate_generated_layer_asset(&id);
-                    self.selected_layer_id = Some(id);
-                    // Show a 5s sample alert immediately so the user can position & resize it on canvas
+                    // The alert tick creates the first asset before scene sync.
                     let test_kind = if self.add_source_alert_follow {
                         LiveFeedKind::Follow
                     } else if self.add_source_alert_gift {
@@ -557,7 +555,8 @@ impl StudioLiteApp {
                     } else {
                         LiveFeedKind::Share
                     };
-                    self.trigger_test_alert(test_kind);
+                    self.trigger_test_alert(&id, test_kind);
+                    self.selected_layer_id = Some(id);
                     self.mark_scene_dirty();
                     should_close = true;
                 }

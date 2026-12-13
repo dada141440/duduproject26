@@ -1,5 +1,7 @@
 'use strict';
 
+const capture = require('../runtime/capture_guard.js');
+
 module.exports = function createStreamRpcHandlers(ctx) {
   const {
     TIKTOK_STUDIO_AID,
@@ -395,17 +397,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
       } catch {}
     }
 
-    await callMediaSdk('ls_layout.SetMixParameter', {
-      videoModelId: 0,
-      videoMix: {
-        outputSize: { x: width, y: height },
-        colorConfig: { colorRange: 1, colorSpace: 1 }, // VIDEO_RANGE_PARTIAL (1), COLOR_SPACE_BT709 (1)
-        fps,
-        pixelFormat: 3, // PIXEL_FORMAT_NV12
-        focusNv12: false,
-      },
-    }).catch(() => {});
-
+    // ensureCanvasReady already configured the mix. Reapplying it here resets live textures.
     const { audioEncoders, videoEncoders } = await enumerateMediaEncoders();
     if (audioEncoders.length === 0 || videoEncoders.length === 0) {
       throw new Error(
@@ -480,6 +472,8 @@ module.exports = function createStreamRpcHandlers(ctx) {
     state.activeVideoEncoder = resolvedVideo.codecName;
     state.activeAudioEncoder = resolvedAudio.codecName;
 
+    await waitForActiveVisualTextures(250, 650).catch(() => {});
+    await checkAllDynamicVisualsForSizeChanges({ forceRefresh: true }).catch(() => {});
     const waitTimeoutMs = Math.max(3000, Number(params.confirmTimeoutMs) || 12000);
 
     let cleanupWait = () => {};
@@ -507,16 +501,15 @@ module.exports = function createStreamRpcHandlers(ctx) {
         finishErr(
           new Error(
             state.lastStreamError ||
-              `Timed out waiting ${waitTimeoutMs}ms for MediaSDK RTMP/RTMPQ stream confirmation`
+              'No outgoing video confirmed. Check the capture source and encoder, then try again.'
           )
         );
       }, waitTimeoutMs);
 
       const onStreamEvt = (evt, classified) => {
         if (evt && evt.streamId && String(evt.streamId) !== streamId) return;
-        if (classified.status === 'connected') {
-          finishOk(classified.actionName);
-        } else if (classified.status === 'error') {
+        // A successful handshake does not mean the encoder has sent a video frame.
+        if (classified.status === 'error') {
           finishErr(new Error(classified.errorMessage || 'MediaSDK stream start failed'));
         }
       };
@@ -555,7 +548,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
               return;
             }
 
-            if (inProc && inProc.isStreaming === true) {
+            if (inProc?.isStreaming === true || (!inProc && state.isStreaming)) {
               notStreamingPolls = 0;
 
               const stat = await callMediaSdk(
@@ -565,14 +558,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
               ).catch(() => null);
               if (settled) return;
 
-              const hasSentPackets =
-                stat &&
-                (Number(stat.totalVideoPackets) > 0 ||
-                  Number(stat.sendBitrate) > 0 ||
-                  Number(stat.videoSendBitrate) > 0 ||
-                  Number(stat.audioSendBitrate) > 0);
-
-              if (hasSentPackets) {
+              if (capture.hasSentVideo(stat)) {
                 state.isStreaming = true;
                 finishOk('GetActiveStatistic');
               }
@@ -594,8 +580,6 @@ module.exports = function createStreamRpcHandlers(ctx) {
     });
 
     try {
-      await waitForActiveVisualTextures(250, 650).catch(() => {});
-      await checkAllDynamicVisualsForSizeChanges({ forceRefresh: true }).catch(() => {});
       await callMediaSdk('ls_rtmp.StartStream', {
         streams: [streamCfg],
         reason: 0, // START_STREAM
@@ -691,6 +675,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
         isStreaming = Boolean(state.isStreaming);
       }
     }
+    if (isStreaming) ctx.captureGuard.monitor();
     return {
       ready: true,
       isStreaming,

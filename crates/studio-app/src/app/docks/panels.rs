@@ -1,5 +1,91 @@
 use super::*;
 
+const DOCK_GAP: f32 = 8.0;
+// Keep the source toolbar, a vertical mixer strip and compact controls usable.
+const MIN_DOCK_WIDTHS: [f32; 5] = [136.0, 166.0, 192.0, 146.0, 194.0];
+
+fn dock_widths(weights: [f32; 5], hidden: [bool; 5], available: f32) -> [f32; 5] {
+    let min: [f32; 5] = std::array::from_fn(|i| if hidden[i] { 0.0 } else { MIN_DOCK_WIDTHS[i] });
+    let sum: f32 = min.iter().sum();
+    if sum == 0.0 {
+        return [0.0; 5];
+    }
+    if sum >= available {
+        return min.map(|w| w * available / sum);
+    }
+    let total: f32 = weights
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !hidden[*i])
+        .map(|(_, w)| w)
+        .sum();
+    let extra: [f32; 5] = std::array::from_fn(|i| {
+        if hidden[i] {
+            0.0
+        } else {
+            (available * weights[i] / total - min[i]).max(0.0)
+        }
+    });
+    let scale = (available - sum) / extra.iter().sum::<f32>();
+    std::array::from_fn(|i| min[i] + extra[i] * scale)
+}
+
+fn resize_pair(widths: &mut [f32; 5], left: usize, right: usize, delta: f32) {
+    let delta = delta.clamp(
+        -(widths[left] - MIN_DOCK_WIDTHS[left]).max(0.0),
+        (widths[right] - MIN_DOCK_WIDTHS[right]).max(0.0),
+    );
+    widths[left] += delta;
+    widths[right] -= delta;
+}
+
+fn dock_divider(ui: &mut egui::Ui, id: Id, rect: Rect, vertical: bool) -> egui::Response {
+    let cursor = if vertical {
+        egui::CursorIcon::ResizeHorizontal
+    } else {
+        egui::CursorIcon::ResizeVertical
+    };
+    let resp = ui.interact(rect, id, Sense::drag()).on_hover_cursor(cursor);
+    let active = resp.hovered() || resp.dragged();
+    let size = if vertical {
+        Vec2::new(2.0, if active { rect.height() } else { 28.0 })
+    } else {
+        Vec2::new(if active { rect.width() } else { 48.0 }, 2.0)
+    };
+    ui.painter().rect_filled(
+        Rect::from_center_size(rect.center(), size),
+        1.0,
+        if active {
+            OBS_BLUE_ACCENT
+        } else {
+            BORDER_CONTROL
+        },
+    );
+    resp
+}
+
+#[test]
+fn resizing_skips_hidden_panels_and_preserves_minimum_widths() {
+    let hidden = [false, true, false, false, false];
+    let mut widths = dock_widths(
+        crate::obs_model::DockLayout::default().weights,
+        hidden,
+        1100.0,
+    );
+    let other = widths[4];
+    resize_pair(&mut widths, 0, 2, 1200.0);
+    assert_eq!(widths[2], MIN_DOCK_WIDTHS[2]);
+    assert_eq!(widths[1], 0.0);
+    assert_eq!(widths[4], other);
+    resize_pair(&mut widths, 0, 2, -1200.0);
+    assert_eq!(widths[0], MIN_DOCK_WIDTHS[0]);
+    assert!((widths.iter().sum::<f32>() - 1100.0).abs() < 0.01);
+    let narrow = dock_widths(widths, hidden, 760.0);
+    assert!((narrow.iter().sum::<f32>() - 760.0).abs() < 0.01);
+    assert!(narrow[0] >= MIN_DOCK_WIDTHS[0]);
+    assert_eq!(dock_widths(widths, [true; 5], 760.0), [0.0; 5]);
+}
+
 impl StudioLiteApp {
     pub(in crate::app) fn ui_bottom_status_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("obs_status_strip")
@@ -205,22 +291,21 @@ impl StudioLiteApp {
 
     pub(in crate::app) fn ui_obs_docks(&mut self, ctx: &egui::Context) {
         let hidden = self.profile.hidden_docks;
-        let weights = [0.145_f32, 0.195, 0.285, 0.155, 0.220];
-        let Some(last) = hidden.iter().rposition(|h| !h) else {
+        let Some(last) = hidden.iter().rposition(|h| !*h) else {
             return;
         };
-        let total: f32 = weights
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !hidden[*i])
-            .map(|(_, w)| w)
-            .sum();
         let visible = hidden.iter().filter(|h| !**h).count();
+        let layout = &mut self.profile.dock_layout;
+        if !layout.weights.iter().all(|w| *w > 0.0 && *w <= 1.0) {
+            layout.weights = crate::obs_model::DockLayout::default().weights;
+        }
+        let weights = layout.weights;
+        let bounds = ctx.available_rect();
+        let max_height = (bounds.height() - 240.0).max(220.0);
+        let height = layout.height.clamp(220.0, max_height);
         egui::TopBottomPanel::bottom("obs_docks_panel")
-            .resizable(true)
-            .default_height(254.0)
-            .min_height(220.0)
-            .max_height(380.0)
+            .resizable(false)
+            .exact_height(height)
             .frame(
                 egui::Frame::new()
                     .fill(BG_CHROME)
@@ -229,20 +314,58 @@ impl StudioLiteApp {
             )
             .show(ctx, |ui| {
                 let total_rect = ui.available_rect_before_wrap();
-                let gap = 6.0_f32;
-                let avail_w = total_rect.width() - gap * (visible - 1) as f32;
-                let card_h = total_rect.height().max(182.0);
-                ui.allocate_space(Vec2::new(total_rect.width(), card_h));
-
+                let gap = DOCK_GAP;
+                let avail_w = (total_rect.width() - gap * (visible - 1) as f32).max(1.0);
+                let card_h = total_rect.height();
+                let mut widths = dock_widths(weights, hidden, avail_w);
+                let top = Rect::from_min_size(
+                    total_rect.left_top() - Vec2::new(0.0, 7.0),
+                    Vec2::new(total_rect.width(), 7.0),
+                );
+                let edge = dock_divider(ui, Id::new("dock_row_height"), top, false);
+                if edge.dragged()
+                    && let Some(pointer) = edge.interact_pointer_pos()
+                {
+                    self.profile.dock_layout.height =
+                        (height + top.center().y - pointer.y).clamp(220.0, max_height);
+                }
+                let mut save = edge.drag_stopped();
+                ui.allocate_space(total_rect.size());
                 let mut cursor_x = total_rect.min.x;
-                for (col_idx, &wt) in weights.iter().enumerate() {
+                for col_idx in 0..=last {
                     if hidden[col_idx] {
                         continue;
+                    }
+                    if let Some(next) = (col_idx + 1..=last).find(|&i| !hidden[i]) {
+                        let divider = Rect::from_min_size(
+                            Pos2::new(cursor_x + widths[col_idx], total_rect.top()),
+                            Vec2::new(gap, card_h),
+                        );
+                        let response =
+                            dock_divider(ui, Id::new(("dock_width", col_idx, next)), divider, true);
+                        if response.dragged()
+                            && let Some(pos) = response.interact_pointer_pos()
+                        {
+                            resize_pair(&mut widths, col_idx, next, pos.x - divider.center().x);
+                            let total: f32 = weights
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| !hidden[*i])
+                                .map(|(_, w)| w)
+                                .sum();
+                            // Preserve the share of hidden docks so showing one restores its size.
+                            for (i, width) in widths.iter().enumerate() {
+                                if !hidden[i] {
+                                    self.profile.dock_layout.weights[i] = total * width / avail_w;
+                                }
+                            }
+                        }
+                        save |= response.drag_stopped();
                     }
                     let max_x = if col_idx == last {
                         total_rect.max.x
                     } else {
-                        cursor_x + (avail_w * wt / total).floor()
+                        cursor_x + widths[col_idx]
                     };
                     let card_rect = Rect::from_min_max(
                         Pos2::new(cursor_x, total_rect.min.y),
@@ -264,6 +387,7 @@ impl StudioLiteApp {
                             .max_rect(inner_rect)
                             .layout(Layout::top_down(Align::LEFT)),
                     );
+                    card_ui.shrink_clip_rect(card_rect);
                     match col_idx {
                         0 => self.ui_dock_scenes(&mut card_ui, inner_rect),
                         1 => self.ui_dock_sources(&mut card_ui, inner_rect),
@@ -271,6 +395,9 @@ impl StudioLiteApp {
                         3 => self.ui_dock_scene_transitions(&mut card_ui, inner_rect),
                         _ => self.ui_dock_controls(&mut card_ui, inner_rect),
                     }
+                }
+                if save {
+                    self.save_profile();
                 }
             });
     }

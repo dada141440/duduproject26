@@ -222,6 +222,7 @@ impl StudioLiteApp {
                 "mediasdk.syncObsScene",
                 json!({
                     "sceneId": prog_scene_id,
+                    "prepareLive": true,
                     "transition": transition_json,
                     "width": width,
                     "height": height,
@@ -566,28 +567,29 @@ impl StudioLiteApp {
                             current_bitrate_kbps: cur_br,
                             is_portrait,
                         })
+                        && decision.action == "downgrade"
                     {
-                        if decision.action == "downgrade" {
-                            let _ = client.call(
-                                "mediasdk.reconfigVideo",
-                                json!({
-                                    "streamId": stream_id,
-                                    "width": decision.width,
-                                    "height": decision.height,
-                                    "fps": decision.fps,
-                                    "reason": decision.reason,
-                                    "abrStrategy": decision.abr_strategy,
-                                }),
-                                Duration::from_secs(8),
-                            );
+                        let reconfigured = client.call(
+                            "mediasdk.reconfigVideo",
+                            json!({
+                                "streamId": stream_id,
+                                "width": decision.width,
+                                "height": decision.height,
+                                "fps": decision.fps,
+                                "reason": decision.reason,
+                                "abrStrategy": decision.abr_strategy,
+                            }),
+                            Duration::from_secs(8),
+                        );
+                        if reconfigured.is_ok() {
                             cur_w = decision.width;
                             cur_h = decision.height;
                             cur_fps = decision.fps;
                             cur_br = decision.bitrate_kbps;
-                            adapt_stress_streak = 0;
-                            last_reconfig_at = Instant::now();
+                            applied_adapt = Some(decision);
                         }
-                        applied_adapt = Some(decision);
+                        adapt_stress_streak = 0;
+                        last_reconfig_at = Instant::now();
                     }
 
                     let _ = tx.send(WorkerMsg::TelemetryTick {
@@ -978,7 +980,9 @@ impl StudioLiteApp {
                     self.alert_bg_cached_image = None;
                     self.alert_last_rendered_key.clear();
                     self.save_profile();
-                    self.trigger_test_alert(LiveFeedKind::Follow);
+                    if let Some(id) = self.edit_source_layer_id.clone() {
+                        self.trigger_test_alert(&id, LiveFeedKind::Follow);
+                    }
                 }
                 WorkerMsg::ObsSceneFilePicked(path) => {
                     self.obs_import_selected_path = path;

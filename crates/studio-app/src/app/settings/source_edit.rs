@@ -31,6 +31,31 @@ impl StudioLiteApp {
             .iter()
             .any(|l| l.id == edit_id && l.kind == LayerKind::AlertBox);
 
+        // The properties window can cover the entire canvas. Show the actual generated card here too.
+        let preview_file = self
+            .test_alert
+            .as_ref()
+            .filter(|(id, _, _)| id == &edit_id)
+            .and_then(|_| self.active_scene().layers.iter().find(|l| l.id == edit_id))
+            .map(|l| l.image_path.as_str());
+        if let Some(path) = preview_file {
+            if self
+                .alert_preview_texture
+                .as_ref()
+                .is_none_or(|(key, _)| key != path)
+            {
+                self.alert_preview_texture = load_image_file_to_color_image(Path::new(path), None)
+                    .map(|image| {
+                        (
+                            path.to_owned(),
+                            ctx.load_texture("alert_test_preview", image, TextureOptions::LINEAR),
+                        )
+                    });
+            }
+        } else {
+            self.alert_preview_texture = None;
+        }
+        let preview_texture = self.alert_preview_texture.as_ref().map(|(_, tex)| tex.id());
         let catalog_snapshot = self.catalog.clone();
         let all_scenes_snap: Vec<(String, String)> = self
             .profile
@@ -964,6 +989,52 @@ impl StudioLiteApp {
                 }
 
                 ui.separator();
+                if is_alert_layer {
+                    let width = (inner_w - 20.0) * 0.5;
+                    let origin = ui.cursor().min + Vec2::new(inner_w - width, 0.0);
+                    let area = Rect::from_min_size(
+                        origin + Vec2::new(0.0, 23.0),
+                        Vec2::new(
+                            width,
+                            width * ALERT_BOX_DEFAULT_H as f32 / ALERT_BOX_DEFAULT_W as f32,
+                        ),
+                    );
+                    let paint = ui.painter();
+                    paint.text(
+                        origin,
+                        egui::Align2::LEFT_TOP,
+                        if layer.visible {
+                            "Test preview"
+                        } else {
+                            "Test preview · Source hidden"
+                        },
+                        FontId::proportional(12.5),
+                        TEXT_PRIMARY,
+                    );
+                    paint.rect(
+                        area,
+                        5.0,
+                        BG_SURFACE,
+                        Stroke::new(1.0_f32, BORDER_CONTROL),
+                        StrokeKind::Inside,
+                    );
+                    if let Some(tex) = preview_texture {
+                        paint.image(
+                            tex,
+                            area,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        paint.text(
+                            area.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Click Test Follow, Gift or Share",
+                            FontId::proportional(12.0),
+                            TEXT_SECONDARY,
+                        );
+                    }
+                }
                 ui.label(RichText::new("Transform & Crop").strong().size(12.5));
                 let mut t_mod = false;
                 let mut crop_mod = false;
@@ -1089,12 +1160,15 @@ impl StudioLiteApp {
             self.spawn_native_alert_bg_picker();
         }
         if let Some(kind) = test_alert_kind_props {
-            self.trigger_test_alert(kind);
+            self.trigger_test_alert(&edit_id, kind);
+            ctx.request_repaint();
             play_live_alert_sound(kind, &self.project_root, &self.profile.live_feed_settings);
         }
         if trigger_regen_asset {
             self.alert_last_rendered_key.remove(&edit_id);
-            self.regenerate_generated_layer_asset(&edit_id);
+            if !is_alert_layer {
+                self.regenerate_generated_layer_asset(&edit_id);
+            }
             self.mark_scene_dirty();
         } else if trigger_full_sync {
             let is_browser = self
@@ -1149,6 +1223,7 @@ impl StudioLiteApp {
             open = false;
         }
         if !open {
+            self.alert_preview_texture = None;
             self.edit_source_layer_id = None;
             self.edit_browser_url_draft = None;
         } else {

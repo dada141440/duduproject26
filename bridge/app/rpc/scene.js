@@ -261,6 +261,24 @@ module.exports = function createSceneRpcHandlers(ctx) {
       }
     }
 
+    const discardIncomingScene = async () => {
+      if (!pendingSceneSwitchTransition) return;
+      const { outgoing } = pendingSceneSwitchTransition;
+      const failed = String(state.activeCanvasId);
+      state.pendingTransitionCleanups.set(failed, {
+        sceneId: state.activeSceneId, canvasId: state.activeCanvasId,
+        layoutMode: state.activeLayoutMode, visualEntries: [...state.visualLayerMap],
+        filterId: outgoing.filterId,
+      });
+      state.activeSceneId = outgoing.sceneId;
+      state.activeCanvasId = outgoing.canvasId;
+      state.activeLayoutMode = outgoing.layoutMode;
+      state.visualLayerMap = new Map(outgoing.visualEntries);
+      state.activeVisualIds = outgoing.visualEntries.map(([, entry]) => entry.visualId);
+      await cleanupDeferredTransitionScene(failed);
+      await applyLayoutCanvasViewport(width, height);
+    };
+
     // 1. Remove layers no longer in the active scene (only when updating the same canvas in-place)
     const toRemoveVisuals = [];
     for (const [clientId, entry] of state.visualLayerMap.entries()) {
@@ -403,6 +421,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
               kind: normKind,
               effectiveType: created.effectiveType,
               backend: created.backend,
+              monitorType: created.monitorType,
               method: created.method || normKind,
               windowParam: created.windowParam,
               matchedLive: created.matchedLive,
@@ -482,22 +501,28 @@ module.exports = function createSceneRpcHandlers(ctx) {
       };
       if (newlyAddedVisuals.length > 0) {
         const newlyAddedVisualIds = newlyAddedVisuals.map((item) => item.visualId);
-        if (state.usingLayoutScene) {
-          await callMediaSdk('ls_layout.AddVisuals', {
-            canvasInfo: layoutCanvasInfo,
-            visualIds: newlyAddedVisualIds,
-          }).catch(async (layoutErr) => {
-            warnScene('layoutAddVisuals', layoutErr);
-            await callMediaSdk('ls_canvas.AddLayers', {
-              canvasId: state.activeCanvasId,
-              layerIds: newlyAddedVisualIds,
-            }).catch((err) => warnScene('addCanvasLayers', err));
-          });
-        } else {
-          await callMediaSdk('ls_canvas.AddLayers', {
-            canvasId: state.activeCanvasId,
-            layerIds: newlyAddedVisualIds,
-          }).catch((err) => warnScene('addCanvasLayers', err));
+        const attach = () => callMediaSdk('ls_canvas.AddLayers', {
+          canvasId: state.activeCanvasId, layerIds: newlyAddedVisualIds,
+        });
+        try {
+          if (state.usingLayoutScene) {
+            await callMediaSdk('ls_layout.AddVisuals', {
+              canvasInfo: layoutCanvasInfo, visualIds: newlyAddedVisualIds,
+            }).catch(attach);
+          } else {
+            await attach();
+          }
+        } catch (err) {
+          // Do not report unattached textures as usable or cache them as a successful sync.
+          for (const { clientId, entry } of newlyAddedVisuals) {
+            state.visualLayerMap.delete(clientId);
+            state.visualRuntimeState.delete(entry.visualId);
+            if (entry.kind === 'browser') destroyBrowserSource(clientId);
+          }
+          await callMediaSdk('ls_visual.Remove', { visualIds: newlyAddedVisualIds })
+            .catch(cleanupErr => warnScene('removeUnattachedVisuals', cleanupErr));
+          await discardIncomingScene();
+          throw err;
         }
 
         // Wait briefly for newly added window/game sources to deliver their first frame and
@@ -541,7 +566,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
         }
       }
 
-      if (orderedVisualIds.length > 1 && state.usingLayoutScene) {
+      const orderChanged = orderedVisualIds.length !== state.activeVisualIds.length ||
+        orderedVisualIds.some((id, i) => id !== state.activeVisualIds[i]);
+      if (orderChanged && orderedVisualIds.length > 1 && state.usingLayoutScene) {
         await callMediaSdk('ls_layout.ResetOrder', {
           canvasInfo: layoutCanvasInfo,
           visualIds: orderVisualIdsTopToBottom(orderedVisualIds),
@@ -551,9 +578,18 @@ module.exports = function createSceneRpcHandlers(ctx) {
 
     if (pendingSceneSwitchTransition) {
       const { newSceneId, layoutMode: switchMode, durMs, outgoing } = pendingSceneSwitchTransition;
-      await callMediaSdk('ls_layout.SwitchScene', {
-        sceneInfo: { layoutMode: switchMode, sceneId: newSceneId },
-      }).catch((err) => warnScene('switchScene', err, { sceneId: newSceneId }));
+      try {
+        if (desiredLayers.length && !orderedVisualIds.length) {
+          throw new Error('No sources could be attached to the incoming scene.');
+        }
+        await callMediaSdk('ls_layout.SwitchScene', {
+          sceneInfo: { layoutMode: switchMode, sceneId: newSceneId },
+        });
+      } catch (err) {
+        // The current canvas is still on air. Never schedule it for deletion on failure.
+        await discardIncomingScene();
+        throw err;
+      }
       await applyLayoutCanvasViewport(width, height).catch((err) =>
         warnScene('applyLayoutCanvasViewport', err)
       );
@@ -573,6 +609,8 @@ module.exports = function createSceneRpcHandlers(ctx) {
 
     state.activeVisualIds = orderedVisualIds;
     state.lastSceneSyncAt = Date.now();
+
+    if (params.prepareLive) await ctx.captureGuard.beforeLive(desiredLayers);
 
     const syncedLayers = desiredLayers
       .map((layer) => {
@@ -826,7 +864,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     return {
       synced: true,
       canvasId: state.activeCanvasId,
-      visualCount: orderedVisualIds.length,
+      visualCount: state.activeVisualIds.length,
       audioCount: state.activeAudioIds.length,
       layers: syncedLayers,
       bridgePid: process.pid,
@@ -885,6 +923,11 @@ module.exports = function createSceneRpcHandlers(ctx) {
     });
     if (entry.layer) {
       entry.layer.imagePath = filePath;
+      if (entry.kind === 'alert_box') {
+        entry.layer.sourceKey = filePath;
+        entry.layer.payload = { path: filePath };
+      }
+      entry.signature = buildSceneLayerSignature(entry.layer);
     }
     return { updated: true, visualId: entry.visualId };
   },

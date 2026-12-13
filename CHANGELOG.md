@@ -6,6 +6,7 @@ All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
 ### Added
 - **Extension Hub**: use the cloud button or Tools menu to install Viewer Wishes, Camera Support and Mobile Casting. Restart Studio Lite to activate new extensions.
+- Drag the dividers between Scenes, Sources, Audio Mixer, Scene Transitions and Controls, or drag the top edge of the dock row. Sizes are saved. Use **Docks > Reset Docks** to restore the layout.
 - **Viewer Wishes**: select Gifts, assign actions and count viewer contributions. Gift images are cached on demand, and empty scores stay hidden.
 - **Source controls**: lock position and aspect ratio independently, and select camera resolution and frame rate.
 
@@ -16,6 +17,8 @@ All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
 ### Fixed
 - Improved multi-display selection, source visibility, camera capture setup and vertical mixer layout.
+- **Alert Box**: Test Follow, Gift and Share now show a preview in Properties and target only the selected alert.
+- **LIVE**: check capture readiness before opening the room, confirm outgoing video and preserve the current source if a capture fallback or scene switch fails.
 - Prevented device scans and scene sync from initializing MediaSDK at the same time.
 
 ## [1.5.2] - 2026-12-12

@@ -258,6 +258,7 @@ impl StudioLiteApp {
         ui.separator();
         if menu_command(ui, "Reset Docks", true, None) {
             self.profile.hidden_docks = [false; 5];
+            self.profile.dock_layout = Default::default();
             self.profile.show_live_feed = true;
             self.profile.mixer_layout = AudioMixerLayout::Horizontal;
             if self.live_feed_popped_out {

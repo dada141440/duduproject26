@@ -20,6 +20,21 @@ pub struct BoostCard {
     pub card_source: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DockLayout {
+    pub weights: [f32; 5],
+    pub height: f32,
+}
+
+impl Default for DockLayout {
+    fn default() -> Self {
+        Self {
+            weights: [0.145, 0.195, 0.285, 0.155, 0.220],
+            height: 254.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObsProfile {
     pub scenes: Vec<ObsScene>,
@@ -64,6 +79,8 @@ pub struct ObsProfile {
     pub show_live_feed: bool,
     #[serde(default)]
     pub hidden_docks: [bool; 5],
+    #[serde(default)]
+    pub dock_layout: DockLayout,
     #[serde(default = "default_true")]
     pub download_gift_images: bool,
     #[serde(default)]
@@ -110,6 +127,7 @@ impl Default for ObsProfile {
             eco_mode: false,
             show_live_feed: true,
             hidden_docks: [false; 5],
+            dock_layout: DockLayout::default(),
             download_gift_images: true,
             show_canvas_grid: false,
             live_feed_settings: LiveFeedSettings::default(),

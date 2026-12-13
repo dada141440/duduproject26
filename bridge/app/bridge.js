@@ -1551,7 +1551,7 @@ const {
   webFrameMain,
 });
 
-async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = {}) {
+async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = {}, monitorType = 0) {
   const kind = String(layer.kind || 'monitor').trim().toLowerCase();
   const payload = layer.payload && typeof layer.payload === 'object' ? layer.payload : {};
 
@@ -1831,7 +1831,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     effectiveMonitorLayer.sourceHeight = Number(monitorParam.rect.height);
   }
   const uniAttr = buildVisualUniAttrFromLayer(effectiveMonitorLayer, canvasW, canvasH, fps, 3);
-  const preferredMonitorType = process.env.TTL_FORCE_WGC_MONITOR === '1' ? 2 : 1;
+  let preferredMonitorType = monitorType || (process.env.TTL_FORCE_WGC_MONITOR === '1' ? 2 : 1);
   let res = null;
   try {
     res = await callMediaSdk('ls_monitor.Create', {
@@ -1847,6 +1847,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     debugBridgeCatch('createVisualForLayer.monitorCreatePrimary', err);
   }
   if ((!res || !res.visualId) && preferredMonitorType !== 2) {
+    preferredMonitorType = 2;
     res = await callMediaSdk('ls_monitor.Create', {
       visualUniAttr: uniAttr,
       createParam: {
@@ -1858,10 +1859,11 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     });
   }
   return {
-    visualId: res.visualId || null,
+    visualId: res?.visualId || null,
     effectiveType: 3,
     backend: 'ls_monitor',
-    method: 'monitor',
+    monitorType: preferredMonitorType,
+    method: preferredMonitorType === 2 ? 'monitor_wgc' : 'monitor',
     windowParam: null,
     matchedLive: true,
     sourceWidth:
@@ -2092,10 +2094,6 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
     state.canvasHeight !== height ||
     state.canvasFps !== fps
   ) {
-    state.canvasWidth = width;
-    state.canvasHeight = height;
-    state.canvasFps = fps;
-    state.mixParamApplied = true;
     await callMediaSdk('ls_layout.SetMixParameter', {
       videoModelId: 0,
       videoMix: {
@@ -2105,7 +2103,11 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
         pixelFormat: 3, // PIXEL_FORMAT_NV12
         focusNv12: false,
       },
-    }).catch((err) => debugBridgeCatch('ensureCanvasReady.setMixParameter', err));
+    });
+    state.canvasWidth = width;
+    state.canvasHeight = height;
+    state.canvasFps = fps;
+    state.mixParamApplied = true;
   }
 
   if (
@@ -2485,154 +2487,26 @@ async function takeMediaSdkSnapshot({
   return { ok: false, reason: 'snapshot_unavailable' };
 }
 
-async function fallbackSingleGameVisualToWindowClientWgc(clientId, entry) {
-  if (
-    !state.mediaSdkReady ||
-    !state.activeCanvasId ||
-    !entry ||
-    entry.backend !== 'ls_game' ||
-    !entry.matchedLive ||
-    !entry.windowParam
-  ) {
-    return false;
-  }
-
-  const current = state.visualLayerMap.get(clientId);
-  if (
-    !current ||
-    current.visualId !== entry.visualId ||
-    current.backend !== 'ls_game' ||
-    current.fallbackInFlight
-  ) {
-    return false;
-  }
-
-  current.fallbackInFlight = true;
-  try {
-    const [tex, readyRes] = await Promise.all([
-      callMediaSdk('ls_visual.CheckVisualTexture', { visualId: entry.visualId }, 1500).catch(
-        () => null
-      ),
-      callMediaSdk('ls_visual.VisualIsReady', { visualId: entry.visualId }, 1500).catch(() => null),
-    ]);
-    if ((tex && tex.textureReady) || (readyRes && readyRes.isReady)) {
-      return false;
+const { createCaptureGuard } = require('./runtime/capture_guard.js');
+const captureGuard = createCaptureGuard({
+  state, callMediaSdk, destroyEntryVisualFilters, clearVisualResyncTimer, clearGameFallbackTimer,
+  orderVisualIdsTopToBottom, sendEvent, debugBridgeCatch,
+  async createReplacement(entry) {
+    const { canvasWidth: w, canvasHeight: h, canvasFps: fps } = state;
+    if (entry.backend === 'ls_monitor') {
+      const { monitorParam } = await callMediaSdk('ls_monitor.EnumMonitors', {});
+      return createVisualForLayer(entry.layer, w, h, fps, { monitors: monitorParam || [] }, 2);
     }
-
-    // Game hook produced no frames for a live window; swap in-place to client-area WGC window capture
-    const created = await createClientAreaWindowVisual(
-      entry.layer || {},
-      entry.windowParam,
-      state.canvasWidth,
-      state.canvasHeight,
-      state.canvasFps
-    ).catch(() => null);
-
-    if (!created || !created.visualId) {
-      return false;
-    }
-
-    const oldVisualId = entry.visualId;
-    const newVisualId = created.visualId;
-    // Re-verify the layer was not removed or replaced while we were creating the fallback visual
-    const latest = state.visualLayerMap.get(clientId);
-    if (!latest || latest.visualId !== oldVisualId) {
-      await callMediaSdk('ls_visual.Remove', { visualIds: [newVisualId] }).catch(() => {
-        // Best-effort disposal of superseded fallback visual.
-      });
-      return false;
-    }
-
-    const layoutCanvasInfo = {
-      sceneInfo: { layoutMode: state.activeLayoutMode, sceneId: state.activeSceneId },
-      canvasId: state.activeCanvasId,
-    };
-
-    if (state.usingLayoutScene) {
-      await callMediaSdk('ls_layout.AddVisuals', {
-        canvasInfo: layoutCanvasInfo,
-        visualIds: [newVisualId],
-      }).catch(async () => {
-        await callMediaSdk('ls_canvas.AddLayers', {
-          canvasId: state.activeCanvasId,
-          layerIds: [newVisualId],
-        }).catch((err) => debugBridgeCatch('fallbackWgc.addLayersFallback', err));
-      });
-    } else {
-      await callMediaSdk('ls_canvas.AddLayers', {
-        canvasId: state.activeCanvasId,
-        layerIds: [newVisualId],
-      }).catch((err) => debugBridgeCatch('fallbackWgc.addLayers', err));
-    }
-
-    entry.visualId = newVisualId;
-    entry.effectiveType = created.effectiveType;
-    entry.backend = created.backend;
-    entry.method = created.method;
-    entry.clientCrop = null;
-    entry.lastCropFrameKey = '';
-    entry.customUniAttrApplied = false;
-
-    await refreshVisualClientCrop(entry, { waitForFrameMs: 420 }).catch((err) =>
-      debugBridgeCatch('fallbackWgc.refreshClientCrop', err)
-    );
-
-    const finalUniAttr = buildVisualUniAttrForEntry(
-      entry,
-      entry.layer || {},
-      state.canvasWidth,
-      state.canvasHeight,
-      state.canvasFps
-    );
-
-    await callMediaSdk('ls_visual.SetVisualUniAttr', {
-      visualId: newVisualId,
-      visualUniAttr: finalUniAttr,
-    })
-      .then(() => {
-        recordAppliedVisualUniAttr(entry, finalUniAttr);
-      })
-      .catch((err) => debugBridgeCatch('fallbackWgc.setVisualUniAttr', err));
-
-    clearVisualResyncTimer(oldVisualId);
-
-    await callMediaSdk('ls_canvas.RemoveLayers', {
-      canvasId: state.activeCanvasId,
-      layerIds: [oldVisualId],
-    }).catch(() => {
-      // Best-effort detach of replaced game-hook layer.
-    });
-    await callMediaSdk('ls_visual.Remove', {
-      visualIds: [oldVisualId],
-    }).catch(() => {
-      // Best-effort disposal of replaced game-hook visual.
-    });
-
-    clearGameFallbackTimer(clientId);
-    state.visualRuntimeState.delete(oldVisualId);
-    state.visualLayerMap.set(clientId, entry);
-    state.activeVisualIds = state.activeVisualIds.map((id) =>
-      id === oldVisualId ? newVisualId : id
-    );
-
-    if (state.activeVisualIds.length > 1 && state.usingLayoutScene) {
-      await callMediaSdk('ls_layout.ResetOrder', {
-        canvasInfo: layoutCanvasInfo,
-        visualIds: state.activeVisualIds,
-      }).catch((err) => debugBridgeCatch('fallbackWgc.resetOrder', err));
-    }
-
-    sendEvent('mediasdk.layerUpdated', {
-      id: clientId,
-      sourceWidth: Number(entry.sourceWidth) || state.canvasWidth,
-      sourceHeight: Number(entry.sourceHeight) || state.canvasHeight,
-      method: entry.method || 'window_wgc_client',
-    });
-    return true;
-  } finally {
-    current.fallbackInFlight = false;
-  }
-}
+    return createClientAreaWindowVisual({ ...entry.layer, forceWinrt: true }, entry.windowParam, w, h, fps);
+  },
+  async configureReplacement(entry) {
+    await refreshVisualClientCrop(entry, { waitForFrameMs: 420 });
+    const attr = buildVisualUniAttrForEntry(entry, entry.layer, state.canvasWidth, state.canvasHeight, state.canvasFps);
+    await callMediaSdk('ls_visual.SetVisualUniAttr', { visualId: entry.visualId, visualUniAttr: attr });
+    recordAppliedVisualUniAttr(entry, attr);
+    await syncVisualFiltersForEntry(entry, entry.layer.filters);
+  },
+});
 
 async function destroyEntryVisualFilters(entry) {
   if (!entry || !entry.filterMap || entry.filterMap.size === 0) return;
@@ -2745,7 +2619,7 @@ function scheduleGameHookFallback(clientId, visualId) {
     if (!entry || entry.visualId !== visualId || entry.backend !== 'ls_game') {
       return;
     }
-    fallbackSingleGameVisualToWindowClientWgc(clientId, entry).catch((err) =>
+    captureGuard.serialize(() => captureGuard.recover(clientId, entry)).catch((err) =>
       debugBridgeCatch('scheduleGameHookFallback', err)
     );
   }, GAME_HOOK_FALLBACK_TIMEOUT_MS);
@@ -2761,7 +2635,7 @@ async function fallbackStuckGameVisualsToWindowWgc() {
     if (!entry || entry.backend !== 'ls_game' || !entry.matchedLive || !entry.windowParam) {
       continue;
     }
-    const swapped = await fallbackSingleGameVisualToWindowClientWgc(clientId, entry);
+    const swapped = await captureGuard.serialize(() => captureGuard.recover(clientId, entry));
     if (swapped) swappedAny = true;
   }
 
@@ -2807,6 +2681,7 @@ const createFeedRpcHandlers = require('./rpc/feed.js');
 
 let rpcHandlers = {};
 const rpcCtx = {
+  captureGuard,
   BrowserWindow,
   QR_ASSURANCE_DOMAINS,
   TIKTOK_STUDIO_AID,
@@ -2904,6 +2779,12 @@ rpcHandlers = {
   ...createBoostRpcHandlers(rpcCtx),
   ...createFeedRpcHandlers(rpcCtx),
 };
+
+// Independent RPC lines can overlap: never swap captures while another scene is attaching.
+for (const name of ['mediasdk.syncObsScene', 'mediasdk.setImageFile']) {
+  const handler = rpcHandlers[name];
+  rpcHandlers[name] = params => captureGuard.serialize(() => handler(params));
+}
 
 async function gracefulShutdown() {
   if (shuttingDown) return;

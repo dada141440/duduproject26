@@ -342,6 +342,7 @@ pub(crate) fn run_headless_self_check(project_root: &Path) -> Result<(), String>
             "bridge/app/rpc/auth.js",
             "bridge/app/protocol/ipc_browser.js",
             "bridge/app/runtime/browser_source.js",
+            "bridge/app/runtime/capture_guard.js",
             "scripts/extract_mediasdk_proto.js",
         ] {
             let p = project_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -738,7 +739,8 @@ pub struct StudioLiteApp {
     pub(in crate::app) avatar_failed: HashMap<String, (Instant, u8)>,
     pub(in crate::app) alert_queue: VecDeque<LiveFeedItem>,
     pub(in crate::app) active_alert: Option<(LiveFeedItem, Instant)>,
-    pub(in crate::app) alert_render_slot: u8,
+    pub(in crate::app) test_alert: Option<(String, LiveFeedItem, Instant)>,
+    pub(in crate::app) alert_preview_texture: Option<(String, TextureHandle)>,
     pub(in crate::app) alert_last_rendered_key: HashMap<String, String>,
     pub(in crate::app) alert_bg_cached_image: Option<(String, image::RgbaImage)>,
     // Standalone Engine Status & Direct TikTok CDN Updater
@@ -1041,7 +1043,8 @@ impl StudioLiteApp {
             avatar_failed: HashMap::new(),
             alert_queue: VecDeque::new(),
             active_alert: None,
-            alert_render_slot: 0,
+            test_alert: None,
+            alert_preview_texture: None,
             alert_last_rendered_key: HashMap::new(),
             alert_bg_cached_image: None,
             engine_version: staged_runtime_version(&project_root),

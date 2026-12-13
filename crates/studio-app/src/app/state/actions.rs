@@ -546,35 +546,6 @@ impl StudioLiteApp {
     pub(in crate::app) fn regenerate_generated_layer_asset(&mut self, layer_id: &str) -> bool {
         let gen_dir = self.generated_assets_dir();
         let image_cache = Arc::clone(&self.local_image_cache);
-        let bg_path = self
-            .profile
-            .live_feed_settings
-            .alert_bg_image_path
-            .trim()
-            .to_string();
-        if !bg_path.is_empty()
-            && self
-                .alert_bg_cached_image
-                .as_ref()
-                .is_none_or(|(p, _)| p != &bg_path)
-        {
-            self.alert_bg_cached_image = std::fs::read(&bg_path)
-                .ok()
-                .and_then(|b| image::load_from_memory(&b).ok())
-                .map(|img| (bg_path.clone(), img.to_rgba8()));
-        } else if bg_path.is_empty() {
-            self.alert_bg_cached_image = None;
-        }
-        let bg_img_clone = self
-            .alert_bg_cached_image
-            .as_ref()
-            .map(|(_, im)| im.clone());
-        let alert_css = self.profile.live_feed_settings.alert_custom_css.clone();
-        let bg_override_rgba = self
-            .profile
-            .live_feed_settings
-            .alert_use_custom_bg_color
-            .then_some(self.profile.live_feed_settings.alert_bg_rgba);
         let Some(layer) = self
             .active_scene_mut()
             .layers
@@ -628,62 +599,6 @@ impl StudioLiteApp {
                         layer.width = rw as f32;
                         layer.height = rh as f32;
                     }
-                    return true;
-                }
-            }
-            LayerKind::AlertBox => {
-                let path = gen_dir.join(format!("alert_{}_0.png", layer.id));
-                let show_sample = layer.alert_preview_always;
-                let res = if show_sample {
-                    let (sample_kind, alert_kind, body_text) = if layer.alert_show_follow {
-                        (
-                            LiveFeedKind::Follow,
-                            AlertKind::Follow,
-                            "New follower! Followed your channel",
-                        )
-                    } else if layer.alert_show_gift {
-                        (
-                            LiveFeedKind::Gift,
-                            AlertKind::Gift,
-                            "Sent Rose x5 (5 diamonds)",
-                        )
-                    } else {
-                        (
-                            LiveFeedKind::Share,
-                            AlertKind::Share,
-                            "Shared the LIVE stream!",
-                        )
-                    };
-                    let sample = Self::sample_alert_item(sample_kind);
-                    let compiled_theme = compile_feed_theme_css(&alert_css, layer.alert_light_card);
-                    render_alert_box_png(
-                        &path,
-                        &AlertCardSpec {
-                            kind: alert_kind,
-                            username: &sample.username,
-                            body_text,
-                            count: sample.count,
-                            diamonds: sample.diamonds,
-                            light_card: layer.alert_light_card,
-                            avatar: None,
-                            theme: Some(&compiled_theme),
-                            bg_override_rgba,
-                            bg_image: bg_img_clone.as_ref(),
-                        },
-                    )
-                } else {
-                    render_transparent_alert_png(&path)
-                };
-                if let Ok((rw, rh)) = res {
-                    let p_str = path.to_string_lossy().into_owned();
-                    if let Ok(mut cache) = image_cache.lock() {
-                        cache.invalidate_path(&p_str);
-                    }
-                    layer.image_path = p_str.clone();
-                    layer.source_key = p_str.clone();
-                    layer.payload = json!({ "path": p_str });
-                    layer.source_width = rw as f32;
-                    layer.source_height = rh as f32;
                     return true;
                 }
             }
@@ -761,18 +676,27 @@ impl StudioLiteApp {
         self.alert_queue.push_back(item);
     }
 
-    pub(in crate::app) fn trigger_test_alert(&mut self, kind: LiveFeedKind) {
+    pub(in crate::app) fn trigger_test_alert(&mut self, id: &str, kind: LiveFeedKind) {
+        let Some(layer) = self
+            .active_scene()
+            .layers
+            .iter()
+            .find(|l| l.id == id && l.kind == LayerKind::AlertBox)
+        else {
+            return;
+        };
+        let duration = Duration::from_secs_f32(layer.alert_duration_sec.clamp(2.0, 15.0));
         let mut item = Self::sample_alert_item(kind);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(1);
-        item.id = stamp.to_string();
-        self.active_alert = Some((item, Instant::now()));
-        self.alert_last_rendered_key.clear();
+        item.id = next_unique_id("test");
+        self.test_alert = Some((id.to_owned(), item, Instant::now() + duration));
     }
 
     pub(in crate::app) fn tick_alert_box_layers(&mut self) {
+        if self.test_alert.as_ref().is_some_and(|(id, _, end)| {
+            Instant::now() >= *end || !self.active_scene().layers.iter().any(|l| l.id == *id)
+        }) {
+            self.test_alert = None;
+        }
         let max_dur_secs = self
             .active_scene()
             .layers
@@ -830,33 +754,39 @@ impl StudioLiteApp {
         let style_sig = format!("{alert_css}|{bg_path}|{bg_override_rgba:?}");
 
         let gen_dir = self.generated_assets_dir();
-        let active_item = self.active_alert.as_ref().map(|(it, _)| it.clone());
-        let layer_metas: Vec<(String, bool, bool, bool, bool, bool)> = self
-            .active_scene()
-            .layers
-            .iter()
-            .filter(|l| l.kind == LayerKind::AlertBox)
-            .map(|l| {
-                (
-                    l.id.clone(),
-                    l.alert_show_follow,
-                    l.alert_show_gift,
-                    l.alert_show_share,
-                    l.alert_light_card,
-                    l.alert_preview_always,
-                )
-            })
-            .collect();
-
-        let mut updates: Vec<(String, String)> = Vec::new();
-        for (layer_id, show_follow, show_gift, show_share, light_card, preview_always) in
-            layer_metas
-        {
-            let matched = active_item.as_ref().filter(|it| match it.kind {
-                LiveFeedKind::Follow => show_follow,
-                LiveFeedKind::Gift => show_gift,
-                LiveFeedKind::Share => show_share,
-                _ => false,
+        let mut updates = Vec::new();
+        let scene_idx = self
+            .profile
+            .active_scene_idx
+            .min(self.profile.scenes.len() - 1);
+        for layer in &self.profile.scenes[scene_idx].layers {
+            if layer.kind != LayerKind::AlertBox {
+                continue;
+            }
+            let layer_id = &layer.id;
+            let light_card = layer.alert_light_card;
+            let show_follow = layer.alert_show_follow;
+            let show_gift = layer.alert_show_gift;
+            let preview_always = layer.alert_preview_always;
+            // A manual test is scoped to the edited layer and never consumes a LIVE event.
+            let sample = self
+                .test_alert
+                .as_ref()
+                .filter(|(id, _, _)| id == layer_id)
+                .map(|(_, item, _)| item);
+            let matched = sample.or_else(|| {
+                self.active_alert
+                    .as_ref()
+                    .filter(|(item, start)| {
+                        start.elapsed().as_secs_f32() < layer.alert_duration_sec.clamp(2.0, 15.0)
+                            && match item.kind {
+                                LiveFeedKind::Follow => show_follow,
+                                LiveFeedKind::Gift => show_gift,
+                                LiveFeedKind::Share => layer.alert_show_share,
+                                _ => false,
+                            }
+                    })
+                    .map(|(item, _)| item)
             });
             // Keep Alert Box cleanly transparent when idle (both offline and LIVE) unless the user
             // clicks Test, receives a real Follow/Gift/Share, or pins "Keep preview visible".
@@ -887,14 +817,16 @@ impl StudioLiteApp {
                 ),
                 None => format!("empty:{light_card}:{}", self.is_live),
             };
-            if self.alert_last_rendered_key.get(&layer_id) == Some(&render_key) {
+            if self.alert_last_rendered_key.get(layer_id) == Some(&render_key)
+                && !layer.image_path.is_empty()
+            {
                 continue;
             }
-
-            self.alert_render_slot = 1 - self.alert_render_slot;
-            let out_path =
-                gen_dir.join(format!("alert_{}_{}.png", layer_id, self.alert_render_slot));
-            let render_ok = match display_item {
+            // Always switch files per layer, even when several alerts update in the same frame.
+            let slot = u8::from(layer.image_path.ends_with("_0.png"));
+            let key = layer_id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+            let out_path = gen_dir.join(format!("alert_{key}_{slot}.png"));
+            let result = match display_item {
                 Some(it) => {
                     let (alert_kind, body_text) = match it.kind {
                         LiveFeedKind::Gift => {
@@ -937,36 +869,49 @@ impl StudioLiteApp {
                             bg_image: self.alert_bg_cached_image.as_ref().map(|(_, im)| im),
                         },
                     )
-                    .is_ok()
                 }
-                None => render_transparent_alert_png(&out_path).is_ok(),
+                None => render_transparent_alert_png(&out_path),
             };
-
-            if render_ok {
-                let p_str = out_path.to_string_lossy().into_owned();
-                if let Ok(mut cache) = self.local_image_cache.lock() {
-                    cache.invalidate_path(&p_str);
-                }
-                self.alert_last_rendered_key
-                    .insert(layer_id.clone(), render_key);
-                updates.push((layer_id, p_str));
+            self.alert_last_rendered_key
+                .insert(layer_id.clone(), render_key);
+            if let Err(err) = result {
+                self.error_banner = Some(format!("Alert Box: {err}"));
+                continue;
             }
+            let p_str = out_path.to_string_lossy().into_owned();
+            if let Ok(mut cache) = self.local_image_cache.lock() {
+                cache.invalidate_path(&p_str);
+            }
+            updates.push((layer_id.clone(), p_str));
         }
 
         if updates.is_empty() {
             return;
         }
-        for (layer_id, p_str) in &updates {
-            if let Some(layer) = self
-                .active_scene_mut()
-                .layers
-                .iter_mut()
-                .find(|l| l.id == *layer_id)
-            {
-                layer.image_path = p_str.clone();
-                layer.source_key = p_str.clone();
-                layer.payload = json!({ "path": p_str });
+        self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+        self.last_preview_tick = Instant::now() - Duration::from_secs(1);
+        // Only the generated asset changes. Keep transient frames out of undo history.
+        for scene in [
+            self.profile.scenes.get_mut(scene_idx),
+            self.history_baseline.scenes.get_mut(scene_idx),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (id, path) in &updates {
+                if let Some(layer) = scene.layers.iter_mut().find(|l| l.id == *id) {
+                    layer.image_path.clone_from(path);
+                    layer.source_key.clone_from(path);
+                    layer.payload = json!({"path":path});
+                }
             }
+        }
+        if scene_idx != self.program_scene_idx_safe() {
+            return;
+        }
+        self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
+        if self.sync_inflight.load(Ordering::SeqCst) {
+            self.scene_dirty = true;
         }
         if let Some(client) = self.bridge.clone() {
             thread::spawn(move || {
