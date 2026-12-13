@@ -2,6 +2,11 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
+## [1.6.1] - 2026-12-14
+
+### Fixed
+- Removed the Mobile Casting option from Windows Setup. To install it, open **Tools > Extension Hub** in Studio Lite, download **Mobile Casting**, then restart Studio Lite.
+
 ## [1.6.0] - 2026-12-13
 
 ### Added

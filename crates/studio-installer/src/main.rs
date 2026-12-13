@@ -16,9 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use studio_core::bridge_client::cleanup_stale_staged_runtime_processes;
-use studio_core::engine_updater::{
-    check_latest_tiktok_engine, install_mobile_casting_from_cdn, install_or_update_engine_from_cdn,
-};
+use studio_core::engine_updater::{check_latest_tiktok_engine, install_or_update_engine_from_cdn};
 use studio_core::hide_console_window;
 
 const APP_NAME: &str = "TikTok LIVE Studio Lite";
@@ -65,7 +63,6 @@ struct SetupApp {
     create_start_menu: bool,
     create_desktop: bool,
     download_engine: bool,
-    download_mobile_cast: bool,
     launch_after: bool,
     remove_userdata: bool,
     stage: WizardStage,
@@ -481,7 +478,6 @@ impl SetupApp {
             create_start_menu: true,
             create_desktop: true,
             download_engine: true,
-            download_mobile_cast: false,
             launch_after: true,
             remove_userdata: false,
             stage: WizardStage::Configure,
@@ -516,7 +512,6 @@ impl SetupApp {
         let create_start_menu = self.create_start_menu;
         let create_desktop = self.create_desktop;
         let download_engine = self.download_engine;
-        let download_mobile_cast = self.download_mobile_cast;
 
         thread::spawn(move || {
             let emit = |frac: f32, text: String| {
@@ -560,21 +555,9 @@ impl SetupApp {
                             } else {
                                 0.0
                             };
-                            let weight = if download_mobile_cast { 0.60 } else { 0.68 };
-                            emit(0.25 + dl_frac * weight, prog.stage);
+                            emit(0.25 + dl_frac * 0.68, prog.stage);
                         },
                     )?;
-                    if download_mobile_cast && !cancel.load(Ordering::SeqCst) {
-                        install_mobile_casting_from_cdn(&target_dir, &cancel, |prog| {
-                            let dl_frac = if prog.total_bytes > 0 {
-                                (prog.downloaded_bytes as f32 / prog.total_bytes as f32)
-                                    .clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            emit(0.85 + dl_frac * 0.09, prog.stage);
-                        })?;
-                    }
                 }
 
                 emit(0.95, "Creating shortcuts & Windows registration...".into());
@@ -954,13 +937,6 @@ impl SetupApp {
             enabled,
             &mut self.download_engine,
             "Download TikTok LIVE core engine (~270 MB) now",
-        );
-        ui.add_space(6.0);
-        styled_checkbox(
-            ui,
-            enabled && self.download_engine,
-            &mut self.download_mobile_cast,
-            "Install Mobile Casting (iOS & Android, ~6.5 MB) [Optional]",
         );
         ui.add_space(6.0);
         styled_checkbox(
