@@ -646,10 +646,6 @@ impl BridgeClient {
             return Err(ENGINE_NOT_INSTALLED_ERR.into());
         };
 
-        // Patch pre-camera standalone engines in place, without replacing the installed USB pack.
-        if let Err(err) = crate::engine_updater::repair_camera_support(project_root) {
-            eprintln!("Camera support unavailable: {err}");
-        }
         let userdata_dir = crate::session_import::resolve_userdata_dir(project_root);
         let current_path = std::env::var("PATH").unwrap_or_default();
         let merged_path = format!("{};{current_path}", path_extra.display());

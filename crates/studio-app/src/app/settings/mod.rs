@@ -100,7 +100,7 @@ impl StudioLiteApp {
             |ui, _inner_w| {
                 ui.label(
                     RichText::new(
-                        "Standalone mode: downloads only the core streaming engine (~279 MB) from TikTok CDN without Chromium UI or AR bloat.",
+                        "Install the core streaming engine from TikTok. Add camera support and mobile casting later in Extension Hub.",
                     )
                     .color(TEXT_SECONDARY)
                     .size(12.0),

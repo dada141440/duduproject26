@@ -206,6 +206,8 @@ pub(in crate::app) enum WorkerMsg {
     EngineDownloadProgress(EngineDownloadProgress),
     EngineInstallFinished(Result<String, String>),
     WishesInstalled(Result<(), String>),
+    CameraProgress(EngineDownloadProgress),
+    CameraInstalled(Result<(), String>),
     MobileCastProgress(EngineDownloadProgress),
     MobileCastFinished(Result<usize, String>),
     Error(String),
@@ -791,10 +793,11 @@ impl StudioLiteApp {
             .as_ref()
             .is_some_and(|icons| icons.apply_to_window_titled(APP_WINDOW_TITLE));
         let (tx, rx) = mpsc::channel();
-        let hub = ExtensionHub::load(
+        let mut hub = ExtensionHub::load(
             &userdata_dir(&project_root),
             auto_open_modal.as_deref() == Some("extension_hub"),
         );
+        hub.camera_active = studio_core::engine_updater::is_camera_installed(&project_root);
         let (mut profile, loaded_from_disk) = load_saved_profile(&project_root);
         if loaded_from_disk && migrate_audio_defaults(&mut profile) {
             save_profile_to_disk(&project_root, &profile);

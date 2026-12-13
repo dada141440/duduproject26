@@ -23,7 +23,22 @@ pub(crate) fn camera_support_ready(rt: &Path) -> bool {
     rt.join(CAMERA_FILTER).is_file() && rt.join(CAMERA_EFFECT).is_file()
 }
 
-pub(crate) fn repair_camera_support(project_root: &Path) -> Result<(), String> {
+pub fn is_camera_installed(project_root: &Path) -> bool {
+    camera_support_ready(&project_root.join(".runtime"))
+}
+
+fn camera_file(path: &str) -> bool {
+    let p = path.trim_start_matches('/').to_ascii_lowercase();
+    !p.contains("..")
+        && (p.eq_ignore_ascii_case(CAMERA_FILTER)
+            || p.starts_with("resources/app/electron/sdk/lib/mediasdk_v2/libeffect/"))
+}
+
+pub fn install_camera_support(
+    project_root: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(EngineDownloadProgress),
+) -> Result<(), String> {
     let rt = project_root.join(".runtime");
     if camera_support_ready(&rt) {
         return Ok(());
@@ -44,12 +59,47 @@ pub(crate) fn repair_camera_support(project_root: &Path) -> Result<(), String> {
     {
         return Err("MediaSDK version mismatch".into());
     }
-    mobile_cast::install_camera_files(&rt, url, version)?;
+    if !is_allowed_tiktok_release_url(url) {
+        return Err("Invalid camera download URL".into());
+    }
+    validate_runtime_version(Some(version))?;
+    let (manifest, hashes) =
+        download::load_manifest(url, cancel, |p| camera_file(p).then_some(false))?;
+    let stage = project_root.join(".camera_staging");
+    let _guard = download::prepare_stage(&stage)?;
+    download::stage_files(
+        url,
+        manifest,
+        &hashes,
+        &stage,
+        cancel,
+        "Downloading Camera Support...",
+        &mut on_progress,
+    )?;
+    crate::authenticode::verify_staged_directory_authenticode(&stage, true)?;
+    if !camera_support_ready(&stage) {
+        return Err("Incomplete camera package".into());
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Camera download cancelled".into());
+    }
+    // Publish the plug-in last so an interrupted install is never treated as ready.
+    let effects = Path::new(CAMERA_EFFECT).parent().unwrap();
+    let dest = rt.join(effects);
+    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(stage.join(effects)).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        std::fs::rename(entry.path(), dest.join(entry.file_name()))
+            .map_err(|e| format!("Installing camera library: {e}"))?;
+    }
+    std::fs::rename(stage.join(CAMERA_FILTER), rt.join(CAMERA_FILTER))
+        .map_err(|e| format!("Installing camera filter: {e}"))?;
     if !camera_support_ready(&rt) {
         return Err("Camera filter was not found in the engine package".into());
     }
     Ok(())
 }
+mod download;
 mod nsis;
 mod winhttp;
 
@@ -183,6 +233,10 @@ impl Md5Manifest {
     /// Verifies `bytes` against `md5.json` (fail-closed).
     /// Only the 2 explicitly allowlisted non-executable static assets may be absent from `md5.json`.
     pub fn verify_file_bytes(&self, rel_path: &str, bytes: &[u8]) -> Result<(), String> {
+        self.verify_digest(rel_path, Md5::digest(bytes).into())
+    }
+
+    fn verify_digest(&self, rel_path: &str, digest: [u8; 16]) -> Result<(), String> {
         let norm = normalize_manifest_rel_path(rel_path);
         let Some(expected) = self.files.get(&norm) else {
             if MD5_ALLOWLIST_MISSING.contains(&norm.as_str()) {
@@ -192,7 +246,6 @@ impl Md5Manifest {
                 "Integrity check failed: '{rel_path}' is missing from TikTok md5.json"
             ));
         };
-        let digest = Md5::digest(bytes);
         let mut actual = String::with_capacity(32);
         for b in digest {
             use std::fmt::Write;
@@ -406,13 +459,17 @@ pub fn classify_engine_file(rel_slash: &str) -> Option<bool> {
         return Some(false);
     }
     if let Some(sub) = low.strip_prefix("resources/app/electron/sdk/lib/") {
+        // MediaSDK_Server imports castmate.dll at startup even without a casting source.
+        // Keep the SDK's root libraries together; only the plug-ins and drivers are optional.
         if !sub.contains('/') {
             return Some(false);
+        }
+        if classify_mobile_casting_file(clean) || camera_file(clean) {
+            return None;
         }
         if sub.starts_with("ttlh_module/")
             || sub.starts_with("camera/")
             || sub.starts_with("mediasdk_v2/rtcsdk_res/")
-            || sub.starts_with("mediasdk_v2/libeffect/")
         {
             return Some(false);
         }
@@ -603,7 +660,7 @@ pub fn ensure_windows_start_menu_shortcut(project_root: &Path) {
     let _ = project_root;
 }
 
-/// Downloads ONLY the lean core engine files (~279 MB vs 823 MB installer) straight from TikTok's
+/// Downloads the core engine files from TikTok's
 /// official CDN using HTTP Range on the non-solid NSIS archive, inflates them into a staged
 /// `.runtime_staging` directory, extracts `mediasdk_proto.json`, removes `main-bundle.js`, and
 /// atomically swaps `.runtime` so the app runs 100% standalone with zero bloat.
@@ -626,149 +683,31 @@ pub fn install_or_update_engine_from_cdn(
         files_total: 0,
     });
 
-    // 1. Fetch initial 256 KB prefix to locate NSIS firstheader
-    let (st_pre, prefix) =
-        winhttp_client::https_get_bytes(&release.url, Some((0, 262_143)), Some(cancel), |_| {})?;
-    if st_pre != 206 && st_pre != 200 {
-        return Err(format!("TikTok CDN prefix probe failed (HTTP {st_pre})"));
-    }
-    let (hdr_abs_off, hdr_comp_len, hdr_compressed, db_abs_base, total_archive_len) =
-        find_nsis_firstheader(&prefix)?;
-
-    // 2. Fetch ONLY the ~104 KB NSIS header and parse the full engine file table
-    let (st_hdr, raw_hdr) = winhttp_client::https_get_bytes(
-        &release.url,
-        Some((hdr_abs_off, hdr_abs_off + hdr_comp_len - 1)),
-        Some(cancel),
-        |_| {},
-    )?;
-    if st_hdr != 206 && st_hdr != 200 {
-        return Err(format!("TikTok CDN header fetch failed (HTTP {st_hdr})"));
-    }
-    let inflated_hdr = if hdr_compressed {
-        inflate_raw_deflate(&raw_hdr)?
-    } else {
-        raw_hdr
-    };
-    let manifest =
-        parse_nsis_engine_manifest(&inflated_hdr, db_abs_base, total_archive_len, hdr_comp_len)?;
-
-    on_progress(EngineDownloadProgress {
-        stage: format!(
-            "Fetching TikTok LIVE v{} integrity manifest...",
-            release.version
-        ),
-        downloaded_bytes: 0,
-        total_bytes: 0,
-        files_done: 0,
-        files_total: manifest.files.len(),
-    });
-    let md5_manifest = fetch_nsis_md5_manifest(
-        &release.url,
-        &inflated_hdr,
-        db_abs_base,
-        total_archive_len,
-        hdr_comp_len,
-        cancel,
-    )?;
-
-    let batches = coalesce_range_batches(&manifest, 192 * 1024, 12 * 1024 * 1024);
-    let total_batch_bytes: u64 = batches
-        .iter()
-        .map(|b| (b.abs_end_inclusive - b.abs_start) + 1)
-        .sum();
+    // An explicit engine update should also refresh camera support if it was installed.
+    let with_camera = is_camera_installed(project_root);
+    let (manifest, hashes) = download::load_manifest(&release.url, cancel, |p| {
+        classify_engine_file(p).or_else(|| (with_camera && camera_file(p)).then_some(false))
+    })?;
     let files_total = manifest.files.len();
-
+    let temp_main_bundle = manifest
+        .files
+        .iter()
+        .any(|f| f.temp_only)
+        .then(|| project_root.join(".runtime_staging/_tmp_main_bundle.js"));
     let staging_dir = project_root.join(".runtime_staging");
-    if staging_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-    }
-    std::fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("Failed creating .runtime_staging: {e}"))?;
-    let mut staging_guard = StagingDirGuard::new(staging_dir.clone());
+    let mut staging_guard = download::prepare_stage(&staging_dir)?;
+    let total_batch_bytes = download::stage_files(
+        &release.url,
+        manifest,
+        &hashes,
+        &staging_dir,
+        cancel,
+        &format!("Downloading TikTok engine v{}...", release.version),
+        &mut on_progress,
+    )?;
+    let files_done = files_total;
 
-    let mut downloaded_bytes: u64 = 0;
-    let mut files_done: usize = 0;
-    let mut temp_main_bundle: Option<PathBuf> = None;
-
-    // 3. Stream coalesced HTTP Range batches and inflate only wanted core engine files
-    for batch in &batches {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Engine download cancelled".into());
-        }
-        let batch_stage = format!(
-            "Downloading TikTok engine v{} ({:.1} / {:.1} MB)...",
-            release.version,
-            downloaded_bytes as f64 / (1024.0 * 1024.0),
-            total_batch_bytes as f64 / (1024.0 * 1024.0)
-        );
-        let mut batch_progress_accum: u64 = 0;
-        let (status, chunk) = winhttp_client::https_get_bytes(
-            &release.url,
-            Some((batch.abs_start, batch.abs_end_inclusive)),
-            Some(cancel),
-            |n| {
-                downloaded_bytes += n as u64;
-                batch_progress_accum += n as u64;
-                if batch_progress_accum >= 256 * 1024 {
-                    batch_progress_accum = 0;
-                    on_progress(EngineDownloadProgress {
-                        stage: format!(
-                            "Downloading TikTok engine v{} ({:.1} / {:.1} MB)...",
-                            release.version,
-                            downloaded_bytes as f64 / (1024.0 * 1024.0),
-                            total_batch_bytes as f64 / (1024.0 * 1024.0)
-                        ),
-                        downloaded_bytes,
-                        total_bytes: total_batch_bytes,
-                        files_done,
-                        files_total,
-                    });
-                }
-            },
-        )?;
-        if status != 206 && status != 200 {
-            return Err(format!("TikTok CDN range download failed (HTTP {status})"));
-        }
-
-        for &fidx in &batch.file_indices {
-            let f = &manifest.files[fidx];
-            let entry_abs = manifest.db_abs_base + f.db_offset;
-            let rel_off = (entry_abs - batch.abs_start) as usize;
-            let file_bytes =
-                extract_and_verify_nsis_entry(&chunk, rel_off, f.comp_span, &f.rel_path)?;
-            // MD5 against the in-archive `md5.json` catches transport/decompression corruption,
-            // NOT publisher forgery (an attacker controlling the archive can regenerate `md5.json`).
-            // Cryptographic authenticity of all staged `.exe`/`.dll` binaries is enforced via
-            // Windows Authenticode right after extraction, BEFORE any binary is executed or committed.
-            md5_manifest.verify_file_bytes(&f.rel_path, &file_bytes)?;
-
-            let dst = if f.temp_only {
-                let tmp = staging_dir.join("_tmp_main_bundle.js");
-                temp_main_bundle = Some(tmp.clone());
-                tmp
-            } else {
-                staging_dir.join(f.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR))
-            };
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
-            }
-            std::fs::write(&dst, &file_bytes)
-                .map_err(|e| format!("Failed writing {}: {e}", dst.display()))?;
-            files_done += 1;
-        }
-
-        on_progress(EngineDownloadProgress {
-            stage: batch_stage,
-            downloaded_bytes,
-            total_bytes: total_batch_bytes,
-            files_done,
-            files_total,
-        });
-    }
-
-    // 3b. Verify Windows Authenticode signatures fail-closed on EVERY staged `.exe` and `.dll`
+    // Verify Windows Authenticode signatures fail-closed on EVERY staged `.exe` and `.dll`
     // BEFORE running `TikTok LIVE Studio.exe` to extract the protobuf schema or committing into
     // `.runtime`. On any failure, `staging_guard` deletes `.runtime_staging` automatically and
     // leaves the existing valid `.runtime` untouched.
@@ -1010,7 +949,26 @@ mod tests {
             None
         );
         for path in [CAMERA_FILTER, CAMERA_EFFECT] {
-            assert_eq!(classify_engine_file(path), Some(false));
+            assert_eq!(classify_engine_file(path), None);
+            assert!(camera_file(path));
+        }
+        for suffix in [
+            "acast.dll",
+            "QCast.dll",
+            "castmate.dll",
+            "mDNSResponderDLL.dll",
+        ] {
+            let path = format!("resources/app/electron/sdk/lib/{suffix}");
+            assert_eq!(classify_engine_file(&path), Some(false));
+        }
+        for suffix in [
+            "camera/CastMateAppVirtualCamera.dll",
+            "MediaSDK_V2/plugins/bytelink_visual_source.dll",
+            "wired/libusb-1.0.dll",
+        ] {
+            let path = format!("resources/app/electron/sdk/lib/{suffix}");
+            assert!(classify_mobile_casting_file(&path));
+            assert_eq!(classify_engine_file(&path), None);
         }
         assert_eq!(
             classify_engine_file(

@@ -15,7 +15,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use studio_core::bridge_client::cleanup_stale_staged_runtime_processes;
+use studio_core::bridge_client::{
+    cleanup_stale_staged_runtime_processes, is_standalone_runtime_ready,
+    is_supported_runtime_version, read_staged_package_json_version, staged_runtime_version,
+    sync_bridge_js_into_runtime,
+};
 use studio_core::engine_updater::{check_latest_tiktok_engine, install_or_update_engine_from_cdn};
 use studio_core::hide_console_window;
 
@@ -541,7 +545,10 @@ impl SetupApp {
                     return Err("Installation cancelled.".into());
                 }
 
-                if download_engine {
+                if download_engine && reusable_engine(&target_dir) {
+                    emit(0.94, "Using installed TikTok LIVE engine...".into());
+                    sync_bridge_js_into_runtime(&target_dir);
+                } else if download_engine {
                     emit(0.24, "Checking TikTok CDN for latest core engine...".into());
                     let check = check_latest_tiktok_engine(&target_dir)?;
                     install_or_update_engine_from_cdn(
@@ -936,7 +943,7 @@ impl SetupApp {
             ui,
             enabled,
             &mut self.download_engine,
-            "Download TikTok LIVE core engine (~270 MB) now",
+            "Install TikTok LIVE core engine if needed",
         );
         ui.add_space(6.0);
         styled_checkbox(
@@ -980,6 +987,20 @@ impl SetupApp {
     }
 }
 
+fn reusable_engine(root: &std::path::Path) -> bool {
+    is_standalone_runtime_ready(root)
+        && staged_runtime_version(root).is_some_and(|v| {
+            is_supported_runtime_version(&v)
+                && read_staged_package_json_version(root).as_deref() == Some(v.as_str())
+                && [
+                    "main.dll",
+                    "resources/app/electron/sdk/lib/MediaSDK_Client.node",
+                ]
+                .iter()
+                .all(|p| root.join(".runtime").join(p).is_file())
+        })
+}
+
 fn main() -> eframe::Result<()> {
     let uninstall_mode = std::env::args().any(|a| a.eq_ignore_ascii_case("--uninstall"));
     let options = eframe::NativeOptions {
@@ -1021,4 +1042,47 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(SetupApp::new(uninstall_mode)))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reuse_requires_complete_compatible_runtime_but_no_optional_extensions() {
+        let root = std::env::temp_dir().join(format!("ttl_setup_reuse_{}", std::process::id()));
+        let rt = root.join(".runtime");
+        let sdk = rt.join("resources/app/electron/sdk/lib");
+        for dir in [
+            rt.join("data"),
+            rt.join("resources/app/proto"),
+            sdk.join("ttlh_module"),
+            sdk.join("camera"),
+            sdk.join("MediaSDK_V2/RTCSDK_RES"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for path in [
+            "TikTok LIVE Studio.exe",
+            "main.dll",
+            "tt_crash_reporter_dylib.dll",
+            "resources/app/bridge.js",
+            "resources/app/proto/mediasdk_proto.json",
+            "resources/app/electron/sdk/lib/MediaSDK_Server.exe",
+            "resources/app/electron/sdk/lib/MediaSDK_Client.node",
+        ] {
+            std::fs::write(rt.join(path), b"fixture").unwrap();
+        }
+        let pkg = rt.join("resources/app/package.json");
+        let marker = rt.join(".staged_source.json");
+        let version = studio_core::bridge_client::SUPPORTED_RUNTIME_VERSIONS[0];
+        let json = format!(r#"{{"version":"{version}","standalone":true}}"#);
+        std::fs::write(&marker, &json).unwrap();
+        std::fs::write(&pkg, r#"{"version":"0.0.0"}"#).unwrap();
+        assert!(!reusable_engine(&root));
+        std::fs::write(&pkg, json).unwrap();
+        assert!(reusable_engine(&root));
+        std::fs::remove_file(rt.join("main.dll")).unwrap();
+        assert!(!reusable_engine(&root));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

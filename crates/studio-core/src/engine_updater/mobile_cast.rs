@@ -130,24 +130,6 @@ struct VerifiedPack {
     signer: Option<String>,
 }
 
-pub(super) fn install_camera_files(rt: &Path, url: &str, version: &str) -> Result<(), String> {
-    install_verified_pack(
-        rt,
-        url,
-        version,
-        "Camera",
-        |path| {
-            let p = path.trim_start_matches('/').to_ascii_lowercase();
-            !p.contains("..")
-                && (p.eq_ignore_ascii_case(CAMERA_FILTER)
-                    || p.starts_with("resources/app/electron/sdk/lib/mediasdk_v2/libeffect/"))
-        },
-        &AtomicBool::new(false),
-        |_| {},
-    )?;
-    Ok(())
-}
-
 fn install_verified_pack(
     runtime_dir: &Path,
     url: &str,
@@ -161,44 +143,8 @@ fn install_verified_pack(
         return Err(format!("Refused non-TikTok release URL: {url}"));
     }
     validate_runtime_version(Some(version))?;
-    let (st_pre, prefix) =
-        winhttp_client::https_get_bytes(url, Some((0, 262_143)), Some(cancel), |_| {})?;
-    if st_pre != 206 && st_pre != 200 {
-        return Err(format!("TikTok CDN prefix probe failed (HTTP {st_pre})"));
-    }
-    let (hdr_abs_off, hdr_comp_len, hdr_compressed, db_abs_base, total_archive_len) =
-        find_nsis_firstheader(&prefix)?;
-
-    let (st_hdr, raw_hdr) = winhttp_client::https_get_bytes(
-        url,
-        Some((hdr_abs_off, hdr_abs_off + hdr_comp_len - 1)),
-        Some(cancel),
-        |_| {},
-    )?;
-    if st_hdr != 206 && st_hdr != 200 {
-        return Err(format!("TikTok CDN header fetch failed (HTTP {st_hdr})"));
-    }
-    let inflated_hdr = if hdr_compressed {
-        inflate_raw_deflate(&raw_hdr)?
-    } else {
-        raw_hdr
-    };
-    let manifest = parse_nsis_manifest_with_filter(
-        &inflated_hdr,
-        db_abs_base,
-        total_archive_len,
-        hdr_comp_len,
-        |p| keep(p).then_some(false),
-    )?;
-    let md5_manifest = fetch_nsis_md5_manifest(
-        url,
-        &inflated_hdr,
-        db_abs_base,
-        total_archive_len,
-        hdr_comp_len,
-        cancel,
-    )?;
-
+    let (manifest, md5_manifest) =
+        download::load_manifest(url, cancel, |path| keep(path).then_some(false))?;
     let batches = coalesce_range_batches(&manifest, 192 * 1024, 12 * 1024 * 1024);
     let total_batch_bytes: u64 = batches
         .iter()
@@ -214,7 +160,7 @@ fn install_verified_pack(
             return Err(format!("{name} download cancelled"));
         }
         let mut accum: u64 = 0;
-        let (status, chunk) = winhttp_client::https_get_bytes(
+        let (_, chunk) = winhttp_client::https_get_bytes(
             url,
             Some((batch.abs_start, batch.abs_end_inclusive)),
             Some(cancel),
@@ -237,9 +183,6 @@ fn install_verified_pack(
                 }
             },
         )?;
-        if status != 206 && status != 200 {
-            return Err(format!("TikTok CDN {name} download failed (HTTP {status})"));
-        }
 
         for &fidx in &batch.file_indices {
             let f = &manifest.files[fidx];

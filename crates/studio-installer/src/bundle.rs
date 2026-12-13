@@ -70,12 +70,12 @@ pub fn pack_bundle(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Bundle compression finish failed: {e}"))
 }
 
-fn read_u32(buf: &[u8], cursor: &mut usize) -> Result<u32, String> {
-    let slice = buf
-        .get(*cursor..*cursor + 4)
-        .ok_or_else(|| "Truncated bundle header".to_string())?;
-    *cursor += 4;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+fn read_u32(input: &mut impl Read) -> Result<u32, String> {
+    let mut bytes = [0; 4];
+    input
+        .read_exact(&mut bytes)
+        .map_err(|e| format!("Truncated bundle header: {e}"))?;
+    Ok(u32::from_le_bytes(bytes))
 }
 
 /// Inflates and extracts a raw-deflate `TTLB` bundle into `dest_dir`, calling `on_file(done, total)`
@@ -86,43 +86,50 @@ pub fn extract_bundle(
     mut on_file: impl FnMut(usize, usize),
 ) -> Result<usize, String> {
     let mut dec = DeflateDecoder::new(compressed);
-    let mut raw = Vec::new();
-    dec.read_to_end(&mut raw)
-        .map_err(|e| format!("Failed decompressing installer payload: {e}"))?;
-
-    if raw.len() < 8 || &raw[..4] != BUNDLE_MAGIC {
+    let mut magic = [0; 4];
+    if dec.read_exact(&mut magic).is_err() || magic != *BUNDLE_MAGIC {
         return Err("Corrupt installer payload (invalid TTLB header)".into());
     }
-    let mut cur = 4usize;
-    let total = read_u32(&raw, &mut cur)? as usize;
+    let total = read_u32(&mut dec)? as usize;
     if total == 0 {
         return Err("Installer payload is empty (dev build without embedded app files)".into());
     }
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("Failed creating {}: {e}", dest_dir.display()))?;
 
+    let mut path_bytes = Vec::new();
     for idx in 0..total {
-        let path_len = read_u32(&raw, &mut cur)? as usize;
-        let path_slice = raw
-            .get(cur..cur + path_len)
-            .ok_or_else(|| "Truncated bundle entry path".to_string())?;
-        cur += path_len;
-        let rel_str = std::str::from_utf8(path_slice)
-            .map_err(|_| "Invalid UTF-8 path in installer payload".to_string())?;
-        let rel_path = sanitize_rel_path(rel_str)?;
-
-        let data_len = read_u32(&raw, &mut cur)? as usize;
-        let data = raw
-            .get(cur..cur + data_len)
-            .ok_or_else(|| format!("Truncated payload bytes for {rel_str}"))?;
-        cur += data_len;
-
-        let dst = dest_dir.join(&rel_path);
+        let path_len = read_u32(&mut dec)? as usize;
+        if path_len > 32768 {
+            return Err("Bundle entry path too long".into());
+        }
+        path_bytes.resize(path_len, 0);
+        dec.read_exact(&mut path_bytes)
+            .map_err(|_| "Truncated bundle entry path")?;
+        let rel_str = std::str::from_utf8(&path_bytes)
+            .map_err(|_| "Invalid UTF-8 path in installer payload")?;
+        let dst = dest_dir.join(sanitize_rel_path(rel_str)?);
+        let data_len = u64::from(read_u32(&mut dec)?);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
         }
-        std::fs::write(&dst, data).map_err(|e| format!("Failed writing {}: {e}", dst.display()))?;
+        // Never truncate an existing executable if this bundle entry is incomplete.
+        let tmp = dst.with_file_name(format!(".ttl-setup-{}-{}.tmp", std::process::id(), idx));
+        let mut file = std::fs::File::create_new(&tmp)
+            .map_err(|e| format!("Creating {}: {e}", tmp.display()))?;
+        let copy = std::io::copy(&mut dec.by_ref().take(data_len), &mut file);
+        drop(file);
+        let result = copy.and_then(|n| {
+            if n != data_len {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            std::fs::rename(&tmp, &dst)
+        });
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("Failed writing {}: {e}", dst.display()));
+        }
         on_file(idx + 1, total);
     }
 
@@ -132,6 +139,19 @@ pub fn extract_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_entry_preserves_installed_file() {
+        let dir = std::env::temp_dir().join(format!("ttl_short_bundle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("app.exe");
+        std::fs::write(&old, b"working").unwrap();
+        let blob = pack_bundle(&[("app.exe", &[5; 100_000])]).unwrap();
+        assert!(extract_bundle(&blob[..blob.len() - 5], &dir, |_, _| {}).is_err());
+        assert_eq!(std::fs::read(old).unwrap(), b"working");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn bundle_roundtrips_and_rejects_path_traversal() {

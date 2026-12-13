@@ -1723,7 +1723,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     const v2 = path.join(__dirname, 'electron', 'sdk', 'lib', 'MediaSDK_V2');
     if (!fs.existsSync(path.join(v2, 'plugins', 'effect_universal_visual_filter.dll')) ||
         !fs.existsSync(path.join(v2, 'libeffect', 'effect.dll'))) {
-      throw new Error('Camera filter missing. Connect to the internet and restart Lite to repair the engine.');
+      throw new Error('Install Camera Support in Tools > Extension Hub, then restart Studio Lite.');
     }
     const { videoCapFormats } = await callMediaSdk('ls_camera.EnumFormats', { device: payload });
     const createParam = buildCameraCreateParam(layer, videoCapFormats);

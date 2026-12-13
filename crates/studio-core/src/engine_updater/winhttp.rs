@@ -227,10 +227,23 @@ pub(super) mod winhttp_client {
             );
         }
 
-        let expected = range
-            .map(|(s, e)| (e.saturating_sub(s) + 1).min(32 * 1024 * 1024) as usize)
-            .unwrap_or(4096);
-        let mut body = Vec::with_capacity(expected);
+        // Do not buffer a whole installer when a server ignores the Range header.
+        let expected = if let Some((start, end)) = range {
+            if status != 206 {
+                return Err(format!(
+                    "CDN did not honor the requested byte range (HTTP {status})"
+                ));
+            }
+            Some(
+                end.checked_sub(start)
+                    .and_then(|n| n.checked_add(1))
+                    .filter(|&n| n <= 128 * 1024 * 1024)
+                    .ok_or("Invalid or oversized engine range")? as usize,
+            )
+        } else {
+            None
+        };
+        let mut body = Vec::with_capacity(expected.unwrap_or(4096));
         let mut scratch = vec![0u8; 64 * 1024];
 
         loop {
@@ -263,10 +276,16 @@ pub(super) mod winhttp_client {
             if read_now == 0 {
                 break;
             }
+            if expected.is_some_and(|n| body.len() + read_now as usize > n) {
+                return Err("CDN exceeded requested range".into());
+            }
             body.extend_from_slice(&scratch[..read_now as usize]);
             on_chunk(read_now as usize);
         }
 
+        if expected.is_some_and(|n| body.len() != n) {
+            return Err("Incomplete byte range received from CDN".into());
+        }
         Ok((status, body))
     }
 }

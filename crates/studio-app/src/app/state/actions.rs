@@ -100,7 +100,11 @@ impl StudioLiteApp {
         release: EngineReleaseInfo,
         ctx: &egui::Context,
     ) {
-        if self.engine_download_inflight || self.mobile_cast_inflight || self.is_live {
+        if self.engine_download_inflight
+            || self.mobile_cast_inflight
+            || self.hub.camera_busy
+            || self.is_live
+        {
             return;
         }
         // Gracefully shut down current engine so `.runtime` can be swapped cleanly
@@ -138,7 +142,7 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn start_mobile_cast_download(&mut self, ctx: &egui::Context) {
-        if self.mobile_cast_inflight || self.engine_download_inflight {
+        if self.mobile_cast_inflight || self.engine_download_inflight || self.hub.camera_busy {
             return;
         }
         self.mobile_cast_inflight = true;

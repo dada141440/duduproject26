@@ -2,19 +2,15 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
-## [1.6.1] - 2026-12-14
-
-### Fixed
-- Removed the Mobile Casting option from Windows Setup. To install it, open **Tools > Extension Hub** in Studio Lite, download **Mobile Casting**, then restart Studio Lite.
-
 ## [1.6.0] - 2026-12-13
 
 ### Added
-- **Extension Hub**: use the cloud button or Tools menu to install Viewer Wishes and Mobile Casting. Restart Studio Lite to activate new extensions.
+- **Extension Hub**: use the cloud button or Tools menu to install Viewer Wishes, Camera Support and Mobile Casting. Restart Studio Lite to activate new extensions.
 - **Viewer Wishes**: select Gifts, assign actions and count viewer contributions. Gift images are cached on demand, and empty scores stay hidden.
 - **Source controls**: lock position and aspect ratio independently, and select camera resolution and frame rate.
 
 ### Changed
+- Windows Setup shows progress as a percentage and reuses a compatible installed engine. New standalone downloads skip camera effects and mobile casting. Existing camera installations stay active.
 - **Game Capture and Window Capture** now add video only by default. Enable separate audio when creating a source if you need an independent mixer channel. Existing mixer channels are preserved.
 - Canvas orientation, Preview, Grid and Eco Mode are under **View**. Grid visibility persists across launches. Live Feed is under **Docks**.
 

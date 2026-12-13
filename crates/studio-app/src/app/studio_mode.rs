@@ -665,6 +665,10 @@ impl StudioLiteApp {
                     self.engine_version = read_staged_package_json_version(&self.project_root)
                         .or_else(|| staged_runtime_version(&self.project_root));
                     self.engine_standalone = is_standalone_runtime_ready(&self.project_root);
+                    if !self.hub.camera_pending && !self.hub.camera_busy {
+                        self.hub.camera_active =
+                            studio_core::engine_updater::is_camera_installed(&self.project_root);
+                    }
                     self.engine_bootstrap_open = false;
                     let bridge_ready_ver = client
                         .ready_version()
@@ -1284,6 +1288,15 @@ impl StudioLiteApp {
                             self.engine_status_text = err;
                         }
                     }
+                }
+                WorkerMsg::CameraProgress(prog) => {
+                    self.hub.camera_fraction =
+                        prog.downloaded_bytes as f32 / prog.total_bytes.max(1) as f32;
+                }
+                WorkerMsg::CameraInstalled(result) => {
+                    self.hub.camera_busy = false;
+                    self.hub.camera_pending = result.is_ok();
+                    self.hub.camera_message = result.err().unwrap_or_default();
                 }
                 WorkerMsg::WishesInstalled(result) => {
                     self.hub.wishes_busy = false;

@@ -294,6 +294,21 @@ pub fn extract_and_verify_nsis_entry(
     comp_span: u64,
     rel_path: &str,
 ) -> Result<Vec<u8>, String> {
+    let (payload, compressed) = entry_payload(chunk, rel_off, comp_span, rel_path)?;
+    if compressed {
+        inflate_raw_deflate_bounded(payload, MAX_NSIS_INFLATED_FILE_BYTES)
+            .map_err(|e| format!("Failed decompressing {rel_path}: {e}"))
+    } else {
+        Ok(payload.to_vec())
+    }
+}
+
+pub(super) fn entry_payload<'a>(
+    chunk: &'a [u8],
+    rel_off: usize,
+    comp_span: u64,
+    rel_path: &str,
+) -> Result<(&'a [u8], bool), String> {
     let raw_len = read_u32_le(chunk, rel_off)
         .ok_or_else(|| format!("Truncated NSIS entry header for {rel_path}"))?;
     let compressed = (raw_len & 0x8000_0000) != 0;
@@ -313,18 +328,7 @@ pub fn extract_and_verify_nsis_entry(
     let payload = chunk
         .get(rel_off + 4..payload_end)
         .ok_or_else(|| format!("Truncated NSIS payload for {rel_path}"))?;
-    if compressed {
-        inflate_raw_deflate_bounded(payload, MAX_NSIS_INFLATED_FILE_BYTES)
-            .map_err(|e| format!("Failed decompressing {rel_path}: {e}"))
-    } else {
-        if payload.len() as u64 != payload_len {
-            return Err(format!(
-                "NSIS uncompressed size mismatch for '{rel_path}': expected {payload_len} bytes, got {}",
-                payload.len()
-            ));
-        }
-        Ok(payload.to_vec())
-    }
+    Ok((payload, compressed))
 }
 
 /// Fetches and parses `md5.json` from the NSIS archive over HTTP Range before any engine files
@@ -352,13 +356,8 @@ pub(super) fn fetch_nsis_md5_manifest(
         .ok_or_else(|| "Integrity check failed: md5.json entry missing in manifest".to_string())?;
     let start = md5_only.db_abs_base + md5_file.db_offset;
     let end_inc = start + md5_file.comp_span - 1;
-    let (status, chunk) =
+    let (_, chunk) =
         winhttp_client::https_get_bytes(release_url, Some((start, end_inc)), Some(cancel), |_| {})?;
-    if status != 206 && status != 200 {
-        return Err(format!(
-            "Integrity check failed: unable to download md5.json (HTTP {status})"
-        ));
-    }
     let raw_json =
         extract_and_verify_nsis_entry(&chunk, 0, md5_file.comp_span, &md5_file.rel_path)?;
     Md5Manifest::parse(&raw_json)
