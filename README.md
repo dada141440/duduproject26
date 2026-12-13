@@ -13,6 +13,7 @@ Lightweight Rust desktop client with an OBS layout powered by TikTok's official 
 - **Direct TikTok Login**: Sign in via QR Code, Official Browser, or Session Import (no Stream Key).
 - **OBS Workspace & HD Icons**: Multi-layer canvas, 5-dock layout, Studio Mode, filters, custom hotkeys, and 4x4 SSAA HD icons.
 - **Scene Transitions**: 60 FPS preview and native MediaSDK GPU transitions (`Cut`, `Fade`, `Slide`, `Swipe`, `Fade to Color`).
+- **View**: choose landscape or portrait, toggle Preview, Grid or Eco Mode. Grid visibility is saved across launches. Show or hide **Live Feed** under **Docks**.
 - **Live Feed & Alert Box**: Real-time chat, gifts, follows, shares, likes, joins, host replies, profile avatars, pop-out window, on-screen Alert Box source, and OG/custom alert sounds.
 - **Browser Source**: Offscreen transparent web overlay source for SociaBuzz, Saweria, StreamElements, and custom URLs.
 - **Auto-Sync & Dynamic Resize**: Low-latency ABR, automatic delay resync, and live game resize sync.
@@ -28,9 +29,16 @@ Lightweight Rust desktop client with an OBS layout powered by TikTok's official 
 
 This release targets **TikTok LIVE Studio `1.41.2`** (Windows x64). On startup and before engine updates, Studio Lite checks the staged runtime version against `SUPPORTED_RUNTIME_VERSIONS` (`1.41.2`) and blocks going LIVE on mismatched protocol versions rather than risking MediaSDK/webcast errors.
 
+## Source controls
+
+- **Game Capture / Window Capture**: separate audio is off for each new source. Leave it off if Desktop Audio already captures the app. For independent volume, enable **Capture Game Audio** or **Capture Window Audio** and mute Desktop Audio if it captures the same sound. Existing mixer channels are preserved.
+- **Camera / Video Capture Device**: select a camera and a supported 720p or 1080p mode at 30 or 60 FPS. Start with 720p30 if the camera is busy or the driver rejects a mode.
+- **Position and aspect ratio**: right-click a source or open Properties. Lock position (`L`) pins the top-left corner. Lock aspect ratio keeps width and height proportional. The locks are independent.
+- **Viewer Wishes**: install the Gift catalog in **Tools > Extension Hub** and restart Studio Lite. Open **Tools > Viewer Wishes > + Add**. Gift images are cached as needed; uncheck **Download Gift images** for text only. **All** combines the [downloaded catalog](https://github.com/WaGi-Coding/tiktok-gift-ids), [additional Gifts](https://www.eulerstream.com/docs/tiktok-gifts-list) and TikTok's current response. **TikTok** filters to Gifts reported for your session; **Refresh** updates prices and availability. Search by name or ID and select 2–6 different Gifts. Set an action for each, then choose **Start now** while LIVE. This local overlay counts matching Gifts including combo increments. **Stop & reset** ends the round.
+
 ## Mobile Casting (Optional)
 
-iOS and Android screen casting (wireless AirPlay/Android Wireless and wired USB) is an optional add-on in **Settings → Stream**. Enabling it downloads an additional ~6.5 MB pack from TikTok's official CDN (verified with both in-archive MD5 and Windows Authenticode before commit). For wired USB casting, the **Install USB Driver (1x)** button re-verifies the bundled driver installer's recorded MD5 and Authenticode signature before installing the USB driver once with Windows administrator permission (UAC), so subsequent launches do not prompt for admin.
+iOS and Android screen casting (wireless AirPlay/Android Wireless and wired USB) is an optional add-on in **Tools > Extension Hub**. Restart Studio Lite after installation to enable casting. Downloading it adds an additional ~6.5 MB pack from TikTok's official CDN (verified with both in-archive MD5 and Windows Authenticode before commit). For wired USB casting, the **Install USB Driver (1x)** button re-verifies the bundled driver installer's recorded MD5 and Authenticode signature before installing the USB driver once with Windows administrator permission (UAC), so subsequent launches do not prompt for admin.
 
 ## Installation
 
@@ -51,7 +59,7 @@ iOS and Android screen casting (wireless AirPlay/Android Wireless and wired USB)
 - **Engine download rejected by Authenticode / integrity check**:
   - Studio Lite verifies every downloaded `.exe` and `.dll` with MD5 and Windows Authenticode (`WinVerifyTrust`) before running or committing files. Ensure Windows Root Certificates are up to date and retry the download on a clean network connection.
 - **USB Mobile Casting driver fails integrity check**:
-  - Reinstall the optional Mobile Casting add-on in **Settings → Stream** so fresh MD5 and Authenticode signer records are written to `.mobile_cast_installed`.
+  - Reinstall the optional Mobile Casting add-on in **Tools > Extension Hub** and restart Studio Lite so fresh MD5 and Authenticode signer records are available in `.mobile_cast_installed`.
 
 ## Build from Source
 

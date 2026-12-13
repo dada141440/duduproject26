@@ -950,6 +950,182 @@ pub fn render_alert_box_png(
     Ok((w, h))
 }
 
+pub(crate) fn wish_dimensions(count: usize, horizontal: bool) -> (u32, u32) {
+    if horizontal {
+        (256 * count as u32, 136)
+    } else {
+        (640, 80 * count as u32)
+    }
+}
+
+/// Transparent gift bar. The action remains readable over bright games.
+pub fn render_wishes(
+    path: &Path,
+    rows: &[crate::obs_model::ViewerWish],
+    points: &[u64; 6],
+    labels: &[&str; 6],
+    icons: &[Option<&RgbaImage>],
+    horizontal: bool,
+) -> Result<(), String> {
+    let (w, h) = wish_dimensions(rows.len(), horizontal);
+    let mut img = RgbaImage::new(w, h);
+    let high = points.iter().copied().max().unwrap_or_default();
+    for (i, row) in rows.iter().enumerate() {
+        let (x, y) = if horizontal {
+            ((i * 256) as i32, 0)
+        } else {
+            (0, (i * 80) as i32)
+        };
+        let active = high > 0 && points[i] == high;
+        fill_rect(
+            &mut img,
+            x,
+            y + 4,
+            if horizontal { 250 } else { 640 },
+            if horizontal { 128 } else { 72 },
+            if active {
+                [6, 143, 83, 190]
+            } else {
+                [12, 15, 22, 148]
+            },
+        );
+        let local = if row.icon.trim().is_empty() {
+            None
+        } else {
+            let file = Path::new(row.icon.trim());
+            let (w, h) =
+                image::image_dimensions(file).map_err(|e| format!("Icon {}: {e}", i + 1))?;
+            if w.max(h) > 4096 {
+                return Err("Icon must be at most 4096 pixels per side".into());
+            }
+            Some(
+                image::open(file)
+                    .map_err(|e| e.to_string())?
+                    .thumbnail(64, 64)
+                    .into_rgba8(),
+            )
+        };
+        let icon = local.as_ref().or(icons[i]);
+        if let Some(icon) = icon {
+            let small = image::imageops::thumbnail(icon, 64, 64);
+            image::imageops::overlay(
+                &mut img,
+                &small,
+                i64::from(
+                    x + if !horizontal {
+                        8
+                    } else if points[i] == 0 {
+                        93
+                    } else {
+                        58
+                    },
+                ),
+                i64::from(y + 8),
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if horizontal {
+                if icon.is_none() {
+                    win32_text::draw_text_onto(
+                        &mut img,
+                        labels[i],
+                        "Segoe UI",
+                        20,
+                        true,
+                        [106, 245, 226, 255],
+                        x + 4,
+                        8,
+                        if points[i] == 0 { 242 } else { 145 },
+                        64,
+                        true,
+                    );
+                }
+                if points[i] > 0 {
+                    win32_text::draw_text_onto(
+                        &mut img,
+                        &crate::obs_model::format_compact_count(points[i]),
+                        "Segoe UI",
+                        24,
+                        true,
+                        [255; 4],
+                        x + 132,
+                        8,
+                        106,
+                        64,
+                        true,
+                    );
+                }
+                win32_text::draw_text_onto(
+                    &mut img,
+                    row.action.trim(),
+                    "Segoe UI",
+                    22,
+                    true,
+                    [255; 4],
+                    x + 6,
+                    76,
+                    238,
+                    48,
+                    true,
+                );
+                continue;
+            }
+            let left = if icon.is_some() { 84 } else { 16 };
+            if icon.is_none() {
+                win32_text::draw_text_onto(
+                    &mut img,
+                    labels[i],
+                    "Segoe UI",
+                    20,
+                    true,
+                    [106, 245, 226, 255],
+                    left,
+                    y + 5,
+                    500,
+                    26,
+                    false,
+                );
+            }
+            win32_text::draw_text_onto(
+                &mut img,
+                row.action.trim(),
+                "Segoe UI",
+                28,
+                true,
+                [255; 4],
+                left,
+                y + if icon.is_some() { 21 } else { 31 },
+                if points[i] == 0 {
+                    624 - left
+                } else {
+                    534 - left
+                },
+                40,
+                false,
+            );
+            if points[i] > 0 {
+                win32_text::draw_text_onto(
+                    &mut img,
+                    &crate::obs_model::format_compact_count(points[i]),
+                    "Segoe UI",
+                    24,
+                    true,
+                    [255; 4],
+                    540,
+                    y + 4,
+                    94,
+                    72,
+                    true,
+                );
+            }
+        }
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    img.save(path).map_err(|e| e.to_string())
+}
 #[cfg(target_os = "windows")]
 mod win32_text {
     use super::TextRenderSpec;
@@ -1524,6 +1700,44 @@ mod win32_text {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn wishes_hide_empty_counts_and_show_received_gifts_in_both_layouts() {
+        let path = std::env::temp_dir().join(format!("ttl_wish_counts_{}.png", std::process::id()));
+        let rows = ["creeper", "wither"].map(|name| crate::obs_model::ViewerWish {
+            action: name.into(),
+            ..Default::default()
+        });
+        let icon = RgbaImage::from_pixel(64, 64, image::Rgba([240, 60, 20, 255]));
+        for horizontal in [true, false] {
+            for count in [0, 5, 0] {
+                render_wishes(
+                    &path,
+                    &rows,
+                    &[count, 0, 0, 0, 0, 0],
+                    &[""; 6],
+                    &[Some(&icon); 2],
+                    horizontal,
+                )
+                .unwrap();
+                let img = image::open(&path).unwrap().to_rgba8();
+                let has_digits = |i: u32| {
+                    use image::GenericImageView;
+                    let (x, y) = if horizontal {
+                        (162 + i * 256, 8)
+                    } else {
+                        (540, 4 + i * 80)
+                    };
+                    image::imageops::crop_imm(&img, x, y, 72, 64)
+                        .pixels()
+                        .any(|(_, _, pixel)| pixel.0[0] > 180 && pixel.0[1] > 180)
+                };
+                assert_eq!(has_digits(0), count > 0);
+                assert!(!has_digits(1));
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn color_and_gdi_text_renderers_produce_valid_non_empty_png_files() {
         let tmp = std::env::temp_dir().join(format!("ttl_src_render_test_{}", std::process::id()));

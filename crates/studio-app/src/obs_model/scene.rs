@@ -153,6 +153,9 @@ fn apply_crop_preserving_visual_position(
     new_r: f32,
     new_b: f32,
 ) -> bool {
+    if layer.locked || layer.ratio_locked {
+        return false;
+    }
     let src_w = layer.source_width.max(1.0);
     let src_h = layer.source_height.max(1.0);
     let old_clipped_w = (src_w - layer.crop_left - layer.crop_right).max(1.0);
@@ -197,6 +200,7 @@ pub enum LayerKind {
     MobileCast,
     Browser,
     AlertBox,
+    ViewerWishes,
     Image,
     Media,
     Color,
@@ -216,7 +220,7 @@ impl LayerKind {
             Self::MobileCast => "mobile_cast",
             Self::Browser => "browser",
             Self::AlertBox => "alert_box",
-            Self::Image => "image",
+            Self::Image | Self::ViewerWishes => "image",
             Self::Media => "media",
             Self::Color => "color",
             Self::Text => "text",
@@ -235,6 +239,7 @@ impl LayerKind {
             Self::MobileCast => "Mobile",
             Self::Browser => "Browser",
             Self::AlertBox => "Alert",
+            Self::ViewerWishes => "Wishes",
             Self::Image => "Image",
             Self::Media => "Media",
             Self::Color => "Color",
@@ -250,7 +255,8 @@ impl LayerKind {
             Self::Monitor => "Display Capture",
             Self::Game => "Game Capture",
             Self::Window => "Window Capture",
-            Self::Camera => "Video Capture Device",
+            Self::Camera => "Camera / Video Capture Device",
+            Self::ViewerWishes => "Viewer Wishes",
             Self::MobileCast => "Mobile Cast (iOS / Android)",
             Self::Browser => "Browser",
             Self::AlertBox => "Alert Box (Follow / Gift / Share)",
@@ -407,6 +413,14 @@ impl VisualFilterConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerWish {
+    pub gift: String,
+    pub action: String,
+    #[serde(default)]
+    pub icon: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObsLayer {
     pub id: String,
@@ -427,6 +441,12 @@ pub struct ObsLayer {
     pub crop_bottom: f32,
     pub visible: bool,
     pub locked: bool,
+    #[serde(default)]
+    pub ratio_locked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wishes: Vec<ViewerWish>,
+    #[serde(default)]
+    pub wishes_horizontal: bool,
     pub flip_h: bool,
     pub flip_v: bool,
     pub show_cursor: bool,
@@ -520,6 +540,9 @@ impl Default for ObsLayer {
             crop_bottom: 0.0,
             visible: true,
             locked: false,
+            ratio_locked: false,
+            wishes: Vec::new(),
+            wishes_horizontal: false,
             flip_h: false,
             flip_v: false,
             show_cursor: true,
@@ -641,7 +664,55 @@ impl ObsLayer {
         })
     }
 
+    pub fn allows_drag(&self, handle: DragHandle) -> bool {
+        !self.locked
+            || matches!(
+                handle,
+                DragHandle::Right | DragHandle::Bottom | DragHandle::BottomRight
+            )
+    }
+
+    /// Scale the displayed rectangle, not the native or uncropped source.
+    pub fn resize_by(&mut self, dw: f32, dh: f32, max_size: f32) {
+        let (w, h) = (self.width, self.height);
+        if !dw.is_finite() || !dh.is_finite() || (dw == 0.0 && dh == 0.0) {
+            return;
+        }
+        if self.ratio_locked {
+            if w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            let dx = dw / w;
+            let dy = dh / h;
+            let scale = 1.0 + if dx.abs() >= dy.abs() { dx } else { dy };
+            // For extreme ratios the minimum may preclude the numeric field's upper limit.
+            let min = 32.0 / w.min(h);
+            let scale = scale.clamp(min, (max_size / w.max(h)).max(min));
+            self.width = w * scale;
+            self.height = h * scale;
+        } else {
+            if dw != 0.0 {
+                self.width = (w + dw).clamp(32.0, max_size);
+            }
+            if dh != 0.0 {
+                self.height = (h + dh).clamp(32.0, max_size);
+            }
+        }
+    }
+
     pub fn fit_to_canvas(&mut self, canvas_w: f32, canvas_h: f32) {
+        if self.locked {
+            return;
+        }
+        if self.ratio_locked {
+            if self.width > 0.0 && self.height > 0.0 {
+                let scale = (canvas_w / self.width).min(canvas_h / self.height);
+                self.width *= scale;
+                self.height *= scale;
+                self.center_on_canvas(canvas_w, canvas_h);
+            }
+            return;
+        }
         if is_symmetric_full_canvas_fill_crop(self, canvas_w, canvas_h) {
             self.crop_left = 0.0;
             self.crop_top = 0.0;
@@ -658,6 +729,9 @@ impl ObsLayer {
     }
 
     pub fn fill_to_canvas(&mut self, canvas_w: f32, canvas_h: f32) {
+        if self.locked || self.ratio_locked {
+            return;
+        }
         let src_w = self.source_width.max(16.0);
         let src_h = self.source_height.max(16.0);
         let cw = canvas_w.max(16.0);
@@ -717,6 +791,9 @@ impl ObsLayer {
     }
 
     pub fn apply_default_framing(&mut self, canvas_w: f32, canvas_h: f32) {
+        if self.locked || self.ratio_locked {
+            return;
+        }
         self.crop_left = 0.0;
         self.crop_top = 0.0;
         self.crop_right = 0.0;
@@ -731,6 +808,9 @@ impl ObsLayer {
     }
 
     pub fn stretch_to_canvas(&mut self, canvas_w: f32, canvas_h: f32) {
+        if self.locked || self.ratio_locked {
+            return;
+        }
         self.crop_left = 0.0;
         self.crop_top = 0.0;
         self.crop_right = 0.0;
@@ -742,11 +822,17 @@ impl ObsLayer {
     }
 
     pub fn center_on_canvas(&mut self, canvas_w: f32, canvas_h: f32) {
+        if self.locked {
+            return;
+        }
         self.x = ((canvas_w - self.width) * 0.5).round();
         self.y = ((canvas_h - self.height) * 0.5).round();
     }
 
     pub fn reset_crop_and_transform(&mut self, canvas_w: f32, canvas_h: f32) {
+        if self.locked || self.ratio_locked {
+            return;
+        }
         self.crop_left = 0.0;
         self.crop_top = 0.0;
         self.crop_right = 0.0;
@@ -1214,53 +1300,35 @@ pub fn apply_handle_drag(
     canvas_h: f32,
     snap_threshold: f32,
 ) {
-    let min_size = 32.0_f32;
-    match handle {
-        DragHandle::MoveInside => {
-            layer.x += delta_canvas.x;
-            layer.y += delta_canvas.y;
-            snap_layer_to_guides(layer, canvas_w, canvas_h, snap_threshold);
-        }
-        DragHandle::Right => {
-            layer.width = (layer.width + delta_canvas.x).max(min_size);
-        }
-        DragHandle::Bottom => {
-            layer.height = (layer.height + delta_canvas.y).max(min_size);
-        }
-        DragHandle::Left => {
-            let new_w = (layer.width - delta_canvas.x).max(min_size);
-            layer.x += layer.width - new_w;
-            layer.width = new_w;
-        }
-        DragHandle::Top => {
-            let new_h = (layer.height - delta_canvas.y).max(min_size);
-            layer.y += layer.height - new_h;
-            layer.height = new_h;
-        }
-        DragHandle::BottomRight => {
-            layer.width = (layer.width + delta_canvas.x).max(min_size);
-            layer.height = (layer.height + delta_canvas.y).max(min_size);
-        }
-        DragHandle::TopLeft => {
-            let new_w = (layer.width - delta_canvas.x).max(min_size);
-            let new_h = (layer.height - delta_canvas.y).max(min_size);
-            layer.x += layer.width - new_w;
-            layer.y += layer.height - new_h;
-            layer.width = new_w;
-            layer.height = new_h;
-        }
-        DragHandle::TopRight => {
-            layer.width = (layer.width + delta_canvas.x).max(min_size);
-            let new_h = (layer.height - delta_canvas.y).max(min_size);
-            layer.y += layer.height - new_h;
-            layer.height = new_h;
-        }
-        DragHandle::BottomLeft => {
-            let new_w = (layer.width - delta_canvas.x).max(min_size);
-            layer.x += layer.width - new_w;
-            layer.width = new_w;
-            layer.height = (layer.height + delta_canvas.y).max(min_size);
-        }
+    use DragHandle::*;
+    if !layer.allows_drag(handle) {
+        return;
+    }
+    if handle == MoveInside {
+        layer.x += delta_canvas.x;
+        layer.y += delta_canvas.y;
+        snap_layer_to_guides(layer, canvas_w, canvas_h, snap_threshold);
+        return;
+    }
+    let left = matches!(handle, Left | TopLeft | BottomLeft);
+    let top = matches!(handle, Top | TopLeft | TopRight);
+    let dw = match handle {
+        Top | Bottom => 0.0,
+        _ if left => -delta_canvas.x,
+        _ => delta_canvas.x,
+    };
+    let dh = match handle {
+        Left | Right => 0.0,
+        _ if top => -delta_canvas.y,
+        _ => delta_canvas.y,
+    };
+    let (w, h) = (layer.width, layer.height);
+    layer.resize_by(dw, dh, f32::MAX);
+    if left {
+        layer.x += w - layer.width;
+    }
+    if top {
+        layer.y += h - layer.height;
     }
 }
 
@@ -1278,7 +1346,7 @@ pub fn snap_layer_to_guides(
     threshold: f32,
 ) -> SnapGuides {
     let mut guides = SnapGuides::default();
-    if threshold <= 0.0 {
+    if layer.locked || threshold <= 0.0 {
         return guides;
     }
     if layer.x.abs() <= threshold {
@@ -1316,9 +1384,16 @@ pub fn apply_drag_step(
     canvas_h: f32,
     snap_threshold: f32,
 ) -> SnapGuides {
+    if !target.allows_drag(handle) {
+        return SnapGuides::default();
+    }
+    raw.locked = target.locked;
+    raw.ratio_locked = target.ratio_locked;
     apply_handle_drag(raw, handle, delta_canvas, canvas_w, canvas_h, 0.0);
-    target.x = raw.x;
-    target.y = raw.y;
+    if !target.locked {
+        target.x = raw.x;
+        target.y = raw.y;
+    }
     target.width = raw.width;
     target.height = raw.height;
     if handle == DragHandle::MoveInside {
@@ -1329,6 +1404,9 @@ pub fn apply_drag_step(
 }
 
 pub fn nudge_layer(layer: &mut ObsLayer, dir_x: i32, dir_y: i32, fast: bool) {
+    if layer.locked {
+        return;
+    }
     let step = if fast { 10.0 } else { 1.0 };
     layer.x += dir_x.signum() as f32 * step;
     layer.y += dir_y.signum() as f32 * step;

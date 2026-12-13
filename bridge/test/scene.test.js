@@ -28,6 +28,7 @@ const {
   classifyStreamEvent,
   normalizeAudioOptions,
   shouldCaptureGameViaWindowWgc,
+  resolveMonitorParamForLayer,
   resolveLiveWindowParam,
   computeWindowClientCrop,
   selectWindowClientCropForCapturedSize,
@@ -52,6 +53,7 @@ const {
   normalizeAudioMonitorType,
   normalizeAecOption,
   buildAudioSettingParam,
+  buildCameraCreateParam,
   buildFavCreateParam,
   buildRecordStreamConfig,
   buildCanvasTransitionFilterPayload,
@@ -66,6 +68,7 @@ const {
   buildImFetchUrl,
   buildImWebSocketUrl,
   buildRoomChatPayload,
+  createMediaSdkInitializer,
   createProtoCodec,
   dispatchRpcLine,
   verifyPipeHelloLine,
@@ -89,6 +92,67 @@ const {
   orderVisualIdsTopToBottom,
 } = require('../app/protocol_core.js');
 const { ensureProtoJsonPathOrSkip } = require('../test_support/helpers.js');
+
+test('device scan and scene sync share one native initialization and can recover from a failed start', async () => {
+  let attempts = 0;
+  let release;
+  const starting = new Promise(resolve => { release = resolve; });
+  const init = createMediaSdkInitializer(async () => {
+    const n = ++attempts;
+    await starting;
+    if (n === 1) throw new Error('MediaSDK dispatch failed for ls_config.Initialize');
+    return { ready: true, pid: 123 };
+  });
+  const scan = init();
+  const scene = init({width: 1280, height: 720});
+  release();
+  await Promise.all([assert.rejects(scan, /dispatch failed/),assert.rejects(scene, /dispatch failed/)]);
+  assert.equal(attempts, 1);
+  const [nextScan, nextScene] = await Promise.all([init(), init()]);
+  assert.equal(attempts, 2);
+  assert.equal(nextScan.pid, 123);
+  assert.deepEqual(nextScene, nextScan);
+});
+
+test('display 2 is not silently rebound to display 1 on reorder or disconnect', () => {
+  const a = { did: 'primary', index: 1 }, b = { did: 'secondary', index: 0 };
+  const saved = { did: 'SECONDARY', index: 1 };
+  assert.equal(resolveMonitorParamForLayer(saved, [a,b]), b);
+  assert.equal(resolveMonitorParamForLayer({index:0}, [a,b]), b);
+  assert.throws(() => resolveMonitorParamForLayer(saved, [a]), /display unavailable/);
+  assert.throws(() => resolveMonitorParamForLayer(saved, []), /display unavailable/);
+});
+test('camera selects a supported mode without inventing a frame rate', () => {
+  const hd = { size: { x: 1280, y: 720 }, format: 13, rate: 29.97 };
+  const slow = { size: { x: 1920, y: 1080 }, format: 6, rate: 5 };
+  const layer = { sourceWidth: 1920, sourceHeight: 1080, cameraFps: 60 };
+  assert.deepEqual(buildCameraCreateParam(layer, [slow, hd]).videoCapFormat, hd);
+  assert.throws(() => buildCameraCreateParam(layer, []), /No usable video format/);
+});
+
+test('ls_camera.Create preserves the selected DirectShow device and negotiated video format on the wire', (t) => {
+  const proto = ensureProtoJsonPathOrSkip(t);
+  if (!proto) return;
+  const codec = createProtoCodec(proto);
+  const device = { id: 'cam_01', name: 'USB Video' };
+  const layer = { payload: device, sourceWidth: 1280, sourceHeight: 720, cameraFps: 30 };
+  const mode = { size: { x: 1280, y: 720 }, format: 13, minRate: 15, maxRate: 60 };
+  const createParam = buildCameraCreateParam(layer, [mode]);
+  const { serializedData } = codec.encodeRpcCall('ls_camera.Create', 'test', { createParam });
+  const req = codec.root.lookupType('ls_camera.Create.Request').decode(serializedData);
+  assert.equal(req.createParam.videoDevice.id, device.id);
+  assert.equal(req.createParam.videoCapFormat.format, 13);
+  assert.equal(req.createParam.videoCapFormat.size.x, 1280);
+  assert.equal(req.createParam.videoCapFormat.size.y, 720);
+  assert.equal(req.createParam.videoCapFormat.rate, 30);
+});
+test('camera mode changes reopen the device, canvas movement does not', () => {
+  const base = { kind: 'camera', sourceKey: 'cam_front', sourceWidth: 1280, sourceHeight: 720, cameraFps: 30 };
+  const sig = buildSceneLayerSignature(base);
+  assert.notEqual(sig, buildSceneLayerSignature({ ...base, cameraFps: 60 }));
+  assert.notEqual(sig, buildSceneLayerSignature({ ...base, sourceWidth: 1920, sourceHeight: 1080 }));
+  assert.equal(sig, buildSceneLayerSignature({ ...base, x: 20, width: 640 }));
+});
 
 test('shouldCaptureGameViaWindowWgc routes Electron, WebView2, browsers, and forbidGameInject to WGC while preserving real games', () => {
   assert.equal(

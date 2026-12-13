@@ -2,7 +2,7 @@
 
 // Headless official runtime bridge for TikTok Studio Lite.
 // Runs inside staged TikTok LIVE Studio 1.41.2 runtime with 0 persistent BrowserWindows,
-// 0 Lynx views, 0 AISDK (ggml-vulkan/onnxruntime), and 0 AR effects (effect.dll excluded).
+// No Lynx views or AISDK. MediaSDK requires the universal visual filter for camera layers.
 
 const fs = require('node:fs');
 const http = require('node:http');
@@ -16,6 +16,7 @@ const { execFile } = require('node:child_process');
 const electron = require('electron');
 const { app, session, BrowserWindow, nativeImage, webFrameMain } = electron;
 const {
+  createMediaSdkInitializer,
   createProtoCodec,
   dispatchRpcLine,
   createAuthenticatedPipeServers,
@@ -76,6 +77,8 @@ const {
   buildVisualFilterPayload,
   normalizeAecOption,
   buildAudioSettingParam,
+  resolveMonitorParamForLayer,
+  buildCameraCreateParam,
   buildFavCreateParam,
   buildRecordStreamConfig,
   buildCanvasTransitionFilterPayload,
@@ -555,6 +558,15 @@ function loadMediaSdkAddon() {
               clearTimeout(pending.timer);
               pending.resolve(snapEvt);
             }
+          } else if (evt.name === 'ls_state.Callback.Visual.OnCameraOpenErrorEvent') {
+            const event = codec.decodeEventPayload(evt.name, payload.serializedData);
+            const match = findVisualEntryByVisualId(event.visualId);
+            if (event.errorType && match) {
+              sendEvent('bridge.warn', {
+                stage: 'createVisual', layerId: match[0],
+                message: event.errorType === 2 ? 'Camera already in use' : `Camera open failed (code ${event.errorCode})`,
+              });
+            }
           } else if (evt.name === 'ls_state.Callback.Visual.OnVisualReadyEvent') {
             const readyEvt = codec.decodeEventPayload(evt.name, payload.serializedData);
             const vid = readyEvt && readyEvt.visualId ? String(readyEvt.visualId) : '';
@@ -765,7 +777,9 @@ function elevateMediaProcessPriorities() {
   }
 }
 
-async function initMediaSdk(params = {}) {
+const initMediaSdk = createMediaSdkInitializer(startMediaSdk);
+
+async function startMediaSdk(params = {}) {
   const width = Number(params.width) || state.canvasWidth || 1920;
   const height = Number(params.height) || state.canvasHeight || 1080;
   const fps = Number(params.fps) || state.canvasFps || 60;
@@ -1454,22 +1468,6 @@ function clearAllGameFallbackTimers() {
   state.gameFallbackTimers.clear();
 }
 
-function resolveMonitorParamForLayer(rawPayload, liveMonitors) {
-  const payload = rawPayload && typeof rawPayload === 'object' ? rawPayload : {};
-  const list = Array.isArray(liveMonitors) ? liveMonitors.filter(Boolean) : [];
-  if (list.length === 0) {
-    return payload;
-  }
-  const wantDid = String(payload.did || '').trim();
-  if (wantDid) {
-    const byDid = list.find((m) => String(m.did || '').trim() === wantDid);
-    if (byDid) return byDid;
-  }
-  const wantIdx = Number.isFinite(Number(payload.index)) ? Number(payload.index) : 0;
-  const byIdx = list.find((m) => Number(m.index || 0) === wantIdx);
-  return byIdx || list[0] || payload;
-}
-
 async function createClientAreaWindowVisual(effectiveLayer, rawWindowParam, canvasW, canvasH, fps) {
   const { forceWinrt, windowParam, gameClientWindowParam, windowFallbackParam } =
     buildClientAreaWindowCreateParams(rawWindowParam, {
@@ -1722,25 +1720,28 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
   }
 
   if (kind === 'camera') {
-    const uniAttr = buildVisualUniAttrFromLayer(layer, canvasW, canvasH, fps, 6);
-    const res = await callMediaSdk('ls_camera.Create', {
-      visualUniAttr: uniAttr,
-      createParam: {
-        device: payload,
-        width: Number(layer.sourceWidth) || 1280,
-        height: Number(layer.sourceHeight) || 720,
-        fps: Number(layer.cameraFps) || 30,
-      },
-    });
+    const v2 = path.join(__dirname, 'electron', 'sdk', 'lib', 'MediaSDK_V2');
+    if (!fs.existsSync(path.join(v2, 'plugins', 'effect_universal_visual_filter.dll')) ||
+        !fs.existsSync(path.join(v2, 'libeffect', 'effect.dll'))) {
+      throw new Error('Camera filter missing. Connect to the internet and restart Lite to repair the engine.');
+    }
+    const { videoCapFormats } = await callMediaSdk('ls_camera.EnumFormats', { device: payload });
+    const createParam = buildCameraCreateParam(layer, videoCapFormats);
+    const { x: sourceWidth, y: sourceHeight } = createParam.videoCapFormat.size;
+    const uniAttr = buildVisualUniAttrFromLayer({ ...layer, sourceWidth, sourceHeight }, canvasW, canvasH, fps, 6);
+    const res = await callMediaSdk('ls_camera.Create', { visualUniAttr: uniAttr, createParam });
+    if (!res.visualId) {
+      throw new Error(`Camera initialization failed (reason ${res.reason}, code ${res.errorCode})`);
+    }
     return {
-      visualId: res.visualId || null,
+      visualId: res.visualId,
       effectiveType: 6,
       backend: 'ls_camera',
       method: 'camera',
       windowParam: null,
       matchedLive: true,
-      sourceWidth: Number(layer.sourceWidth) || 1280,
-      sourceHeight: Number(layer.sourceHeight) || 720,
+      sourceWidth,
+      sourceHeight,
       uniAttr,
     };
   }
@@ -2867,6 +2868,7 @@ const rpcCtx = {
   orderVisualIdsTopToBottom,
   os,
   parseGameTagsResponse,
+  selectPreferredImageUrl,
   path,
   pushLiveStudioSei,
   qrStatusPriority,

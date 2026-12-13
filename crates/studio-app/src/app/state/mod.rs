@@ -19,7 +19,6 @@ pub(in crate::app) const BG_ROW_SELECTED: Color32 = Color32::from_rgb(33, 41, 56
 pub(in crate::app) const BORDER_DOCK: Color32 = Color32::from_rgb(35, 41, 54); // #232936
 pub(in crate::app) const BORDER_SUBTLE: Color32 = Color32::from_rgb(29, 35, 46); // #1D232E
 pub(in crate::app) const BORDER_CONTROL: Color32 = Color32::from_rgb(44, 53, 70); // #2C3546
-pub(in crate::app) const BORDER_SELECTED: Color32 = Color32::from_rgb(62, 76, 100); // #3E4C64
 
 pub(in crate::app) const TEXT_PRIMARY: Color32 = Color32::from_rgb(241, 245, 249); // #F1F5F9
 pub(in crate::app) const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 184); // #94A3B8
@@ -46,7 +45,7 @@ pub(in crate::app) const DOCK_BUTTON_H: f32 = 26.0;
 
 pub(in crate::app) const TRANSFORM_BAR_BUTTONS: [(&str, &str); 7] = [
     ("Fit", "Fit to canvas"),
-    ("Fill", "Fill canvas (F)"),
+    ("Fill", "Fill canvas"),
     ("Stretch", "Stretch to canvas"),
     ("Center", "Center on canvas"),
     ("Flip H", "Flip horizontal"),
@@ -79,11 +78,21 @@ pub(in crate::app) enum LayerAction {
     Duplicate,
     ToggleVisible,
     ToggleLock,
+    ToggleRatioLock,
     MoveUp,
     MoveDown,
     Remove,
 }
 
+impl LayerAction {
+    pub(in crate::app) fn enabled_for(self, layer: &ObsLayer) -> bool {
+        match self {
+            Self::Fit | Self::Center => !layer.locked,
+            Self::Fill | Self::Stretch | Self::Reset => !layer.locked && !layer.ratio_locked,
+            _ => true,
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::app) enum ConfirmAction {
     EndLive,
@@ -116,6 +125,7 @@ pub(in crate::app) enum WorkerMsg {
     },
     HardwareLoaded(Box<HardwareCatalog>),
     GameTagsLoaded(Vec<GameTag>),
+    GiftsLoaded((String, String), Vec<super::wishes::Gift>),
     BoostCardsLoaded(Vec<BoostCard>),
     BoostCardConsumed {
         task_id: String,
@@ -173,6 +183,7 @@ pub(in crate::app) enum WorkerMsg {
         ok: bool,
         error: Option<String>,
     },
+    GiftCacheMiss(String),
     AvatarLoaded {
         url: String,
         image: Option<ColorImage>,
@@ -194,6 +205,7 @@ pub(in crate::app) enum WorkerMsg {
     },
     EngineDownloadProgress(EngineDownloadProgress),
     EngineInstallFinished(Result<String, String>),
+    WishesInstalled(Result<(), String>),
     MobileCastProgress(EngineDownloadProgress),
     MobileCastFinished(Result<usize, String>),
     Error(String),
@@ -573,7 +585,6 @@ pub struct StudioLiteApp {
     pub(in crate::app) catalog: HardwareCatalog,
     pub(in crate::app) selected_layer_id: Option<String>,
     pub(in crate::app) active_drag: Option<ActiveCanvasDrag>,
-    pub(in crate::app) show_canvas_grid: bool,
 
     // Live Preview & VU Meter Workers (2 persistent reusable threads, zero per-tick OS thread churn)
     pub(in crate::app) preview_texture: Option<TextureHandle>,
@@ -629,6 +640,10 @@ pub struct StudioLiteApp {
     pub(in crate::app) show_add_source_modal: bool,
     pub(in crate::app) add_source_kind: LayerKind,
     pub(in crate::app) add_source_idx: usize,
+    pub(in crate::app) add_source_capture_audio: bool,
+    pub(in crate::app) camera_mode: (i32, i32, i32),
+    pub(in crate::app) wish_session: WishSession,
+    pub(in crate::app) wish_editor: Option<WishEditor>,
     pub(in crate::app) add_source_name: String,
     pub(in crate::app) add_source_image_path: String,
     pub(in crate::app) add_source_media_path: String,
@@ -713,7 +728,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) last_alert_sound_at: Option<Instant>,
     pub(in crate::app) live_chat_draft: String,
     pub(in crate::app) live_chat_sending: bool,
-    pub(in crate::app) avatar_worker_tx: mpsc::SyncSender<(Arc<BridgeClient>, String, Vec<String>)>,
+    pub(in crate::app) avatar_worker_tx: mpsc::SyncSender<ImageRequest>,
     pub(in crate::app) avatar_textures: HashMap<String, TextureHandle>,
     pub(in crate::app) avatar_tex_seq: u64,
     pub(in crate::app) avatar_raw_images: HashMap<String, image::RgbaImage>,
@@ -737,6 +752,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) engine_download_progress: Option<EngineDownloadProgress>,
     pub(in crate::app) runtime_version_unsupported: Option<String>,
     pub(in crate::app) show_unsupported_runtime_modal: bool,
+    pub(in crate::app) hub: ExtensionHub,
     pub(in crate::app) mobile_cast_installed: bool,
     pub(in crate::app) mobile_cast_inflight: bool,
     pub(in crate::app) mobile_cast_cancel: Arc<AtomicBool>,
@@ -775,6 +791,10 @@ impl StudioLiteApp {
             .as_ref()
             .is_some_and(|icons| icons.apply_to_window_titled(APP_WINDOW_TITLE));
         let (tx, rx) = mpsc::channel();
+        let hub = ExtensionHub::load(
+            &userdata_dir(&project_root),
+            auto_open_modal.as_deref() == Some("extension_hub"),
+        );
         let (mut profile, loaded_from_disk) = load_saved_profile(&project_root);
         if loaded_from_disk && migrate_audio_defaults(&mut profile) {
             save_profile_to_disk(&project_root, &profile);
@@ -804,9 +824,13 @@ impl StudioLiteApp {
         let auto_open_boost = auto_open_modal
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("boost"));
-        let auto_open_add_source = auto_open_modal
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("add_source"));
+        let auto_source = match auto_open_modal.as_deref() {
+            Some(m) if m.eq_ignore_ascii_case("add_source") => Some(LayerKind::Game),
+            Some("window_capture") => Some(LayerKind::Window),
+            Some("camera") => Some(LayerKind::Camera),
+            Some("viewer_wishes" | "viewer_gifts") => Some(LayerKind::ViewerWishes),
+            _ => None,
+        };
         let auto_open_add_audio_locked = auto_open_modal
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("add_audio_locked"));
@@ -836,6 +860,11 @@ impl StudioLiteApp {
         let (default_browser_w, default_browser_h) =
             default_browser_source_dimensions(profile.width, profile.height);
 
+        let edit_source_layer_id = auto_open_modal
+            .as_deref()
+            .filter(|m| *m == "properties")
+            .and_then(|_| profile.scenes.get(profile.active_scene_idx)?.layers.last())
+            .map(|l| l.id.clone());
         let mut app = Self {
             project_root: project_root.clone(),
             tx: tx.clone(),
@@ -863,7 +892,6 @@ impl StudioLiteApp {
             catalog: HardwareCatalog::default(),
             selected_layer_id: None,
             active_drag: None,
-            show_canvas_grid: true,
             preview_texture: None,
             program_preview_texture: None,
             preview_scene_gen: 0,
@@ -908,24 +936,24 @@ impl StudioLiteApp {
             obs_import_replace_scenes: false,
             obs_import_status: None,
             show_advanced_audio_modal: false,
-            show_add_source_modal: auto_open_add_source,
-            add_source_kind: if auto_open_add_source {
-                LayerKind::Game
-            } else {
-                LayerKind::Monitor
-            },
+            show_add_source_modal: auto_source.is_some(),
+            add_source_kind: auto_source.unwrap_or(LayerKind::Monitor),
             add_source_idx: 0,
-            add_source_name: if auto_open_add_source {
-                "Game Capture 1".into()
-            } else {
-                "Display Capture".into()
-            },
+            add_source_capture_audio: false,
+            camera_mode: (1280, 720, 30),
+            wish_session: WishSession::default(),
+            wish_editor: (auto_open_modal.as_deref() == Some("viewer_gifts"))
+                .then(WishEditor::gift_picker),
+            add_source_name: auto_source.map_or_else(
+                || "Display Capture".into(),
+                |kind| format!("{} 1", kind.obs_name()),
+            ),
             add_source_image_path: String::new(),
             add_source_media_path: String::new(),
             add_source_color: [30, 64, 175, 255],
             add_source_text: "LIVE NOW".into(),
             add_source_nested_scene_idx: 0,
-            edit_source_layer_id: None,
+            edit_source_layer_id,
             edit_source_filters_layer_id: None,
             selected_visual_filter_id: None,
             visual_filter_clipboard: Vec::new(),
@@ -1025,6 +1053,7 @@ impl StudioLiteApp {
             engine_download_progress: None,
             runtime_version_unsupported: None,
             show_unsupported_runtime_modal: false,
+            hub,
             mobile_cast_installed: is_mobile_casting_installed(&project_root),
             mobile_cast_inflight: false,
             mobile_cast_cancel: Arc::new(AtomicBool::new(false)),
@@ -1047,6 +1076,13 @@ impl StudioLiteApp {
             _win_timer_guard: win_timer_guard,
         };
 
+        app.reset_wishes();
+        if app.auto_screenshot_path.is_some()
+            && std::env::var_os("TTL_OFFLINE_SCREENSHOT").is_some()
+        {
+            app.busy_label = None;
+            return app;
+        }
         if app.engine_standalone {
             let shortcut_root = project_root.clone();
             thread::spawn(move || {

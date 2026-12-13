@@ -102,124 +102,6 @@ impl StudioLiteApp {
                         ui.label(RichText::new(busy).color(TEXT_MUTED).size(11.0));
                     }
 
-                    ui.separator();
-
-                    // Segmented 16:9 | 9:16 Aspect Toggle
-                    egui::Frame::new()
-                        .fill(BG_STAGE)
-                        .stroke(Stroke::new(1.0_f32, BORDER_DOCK))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::same(2))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            ui.spacing_mut().button_padding = Vec2::new(6.0, 1.0);
-                            let land_sel = !self.profile.is_portrait;
-                            let land_btn = egui::Button::new(
-                                RichText::new("16:9").size(11.0).color(if land_sel {
-                                    TEXT_PRIMARY
-                                } else {
-                                    TEXT_MUTED
-                                }),
-                            )
-                            .fill(if land_sel {
-                                BG_ROW_SELECTED
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(3));
-                            if ui
-                                .add_enabled(!self.is_live, land_btn)
-                                .on_hover_text("Landscape")
-                                .clicked()
-                            {
-                                self.apply_orientation(false);
-                            }
-
-                            let port_sel = self.profile.is_portrait;
-                            let port_btn = egui::Button::new(
-                                RichText::new("9:16").size(11.0).color(if port_sel {
-                                    TEXT_PRIMARY
-                                } else {
-                                    TEXT_MUTED
-                                }),
-                            )
-                            .fill(if port_sel {
-                                BG_ROW_SELECTED
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(3));
-                            if ui
-                                .add_enabled(!self.is_live, port_btn)
-                                .on_hover_text("Portrait")
-                                .clicked()
-                            {
-                                self.apply_orientation(true);
-                            }
-                        });
-
-                    if compact_toggle_pill(ui, self.profile.preview_enabled, "Preview")
-                        .on_hover_text("Canvas preview")
-                        .clicked()
-                    {
-                        self.profile.preview_enabled = !self.profile.preview_enabled;
-                        self.save_profile();
-                        if let Some(client) = self.bridge.clone() {
-                            let en = self.profile.preview_enabled;
-                            thread::spawn(move || {
-                                let _ = client.call(
-                                    "mediasdk.setPreviewEnabled",
-                                    json!({ "enabled": en }),
-                                    Duration::from_secs(5),
-                                );
-                            });
-                        }
-                    }
-                    if compact_toggle_pill(ui, self.show_canvas_grid, "Grid")
-                        .on_hover_text("Thirds grid")
-                        .clicked()
-                    {
-                        self.show_canvas_grid = !self.show_canvas_grid;
-                    }
-                    let eco_on = self.profile.eco_mode;
-                    let eco_btn =
-                        egui::Button::new(RichText::new("Eco").size(11.5).color(if eco_on {
-                            STATE_EMERALD
-                        } else {
-                            TEXT_SECONDARY
-                        }))
-                        .fill(if eco_on {
-                            Color32::from_rgb(18, 36, 30)
-                        } else {
-                            BG_CHROME
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if eco_on {
-                                Color32::from_rgb(32, 74, 58)
-                            } else {
-                                BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(4));
-                    if ui
-                        .add(eco_btn)
-                        .on_hover_text("Eco mode: pause preview while live and cap offline preview")
-                        .clicked()
-                    {
-                        self.profile.eco_mode = !self.profile.eco_mode;
-                        self.save_profile();
-                    }
-                    if compact_toggle_pill(ui, self.profile.show_live_feed, "Feed")
-                        .on_hover_text("Toggle Live Feed (chat, follows, gifts, shares)")
-                        .clicked()
-                    {
-                        self.profile.show_live_feed = !self.profile.show_live_feed;
-                        self.save_profile();
-                    }
-
                     // Right cluster: Settings icon, Account / Sign In, Telemetry pills
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -322,6 +204,18 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn ui_obs_docks(&mut self, ctx: &egui::Context) {
+        let hidden = self.profile.hidden_docks;
+        let weights = [0.145_f32, 0.195, 0.285, 0.155, 0.220];
+        let Some(last) = hidden.iter().rposition(|h| !h) else {
+            return;
+        };
+        let total: f32 = weights
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !hidden[*i])
+            .map(|(_, w)| w)
+            .sum();
+        let visible = hidden.iter().filter(|h| !**h).count();
         egui::TopBottomPanel::bottom("obs_docks_panel")
             .resizable(true)
             .default_height(254.0)
@@ -336,18 +230,19 @@ impl StudioLiteApp {
             .show(ctx, |ui| {
                 let total_rect = ui.available_rect_before_wrap();
                 let gap = 6.0_f32;
-                let avail_w = (total_rect.width() - gap * 4.0).max(560.0);
-                // Exact 5-dock OBS Studio proportions: Scenes, Sources, Audio Mixer, Scene Transitions, Controls
-                let weights: [f32; 5] = [0.145, 0.195, 0.285, 0.155, 0.220];
+                let avail_w = total_rect.width() - gap * (visible - 1) as f32;
                 let card_h = total_rect.height().max(182.0);
                 ui.allocate_space(Vec2::new(total_rect.width(), card_h));
 
                 let mut cursor_x = total_rect.min.x;
                 for (col_idx, &wt) in weights.iter().enumerate() {
-                    let max_x = if col_idx == 4 {
+                    if hidden[col_idx] {
+                        continue;
+                    }
+                    let max_x = if col_idx == last {
                         total_rect.max.x
                     } else {
-                        cursor_x + (avail_w * wt).floor()
+                        cursor_x + (avail_w * wt / total).floor()
                     };
                     let card_rect = Rect::from_min_max(
                         Pos2::new(cursor_x, total_rect.min.y),
@@ -589,19 +484,7 @@ impl StudioLiteApp {
         )
         .clicked()
         {
-            let next_n = self.profile.scenes.len() + 1;
-            self.profile.scenes.push(ObsScene {
-                id: next_unique_id("scene"),
-                name: format!("Scene {next_n}"),
-                layers: Vec::new(),
-            });
-            self.profile.active_scene_idx = self.profile.scenes.len() - 1;
-            self.selected_layer_id = None;
-            if !self.studio_mode {
-                self.program_scene_idx = self.profile.active_scene_idx;
-                self.begin_scene_transition(false);
-            }
-            self.mark_scene_dirty();
+            self.add_scene();
         }
         let can_del = self.profile.scenes.len() > 1;
         if icon_button(
@@ -650,6 +533,9 @@ impl StudioLiteApp {
             self.save_profile();
         }
         footer_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.available_width() < 50.0 {
+                return;
+            }
             let obs_btn = egui::Button::new(
                 RichText::new("Import")
                     .color(TEXT_SECONDARY)
@@ -665,14 +551,7 @@ impl StudioLiteApp {
                 .on_hover_text("Import scenes (OBS Studio, Streamlabs, Studio Lite)")
                 .clicked()
             {
-                self.obs_import_collections = discover_obs_scene_collections();
-                if self.obs_import_selected_path.is_empty()
-                    && let Some(first) = self.obs_import_collections.first()
-                {
-                    self.obs_import_selected_path = first.path.to_string_lossy().into_owned();
-                }
-                self.obs_import_status = None;
-                self.show_obs_import_modal = true;
+                self.open_scene_import();
             }
         });
     }
@@ -881,11 +760,7 @@ impl StudioLiteApp {
 
                     let eye_resp = ui
                         .interact(eye_rect, row_resp.id.with("eye"), Sense::click())
-                        .on_hover_text(if layer.visible {
-                            "Hide (H)"
-                        } else {
-                            "Show (H)"
-                        });
+                        .on_hover_text(if layer.visible { "Hide" } else { "Show" });
                     if eye_resp.hovered() {
                         ui.painter()
                             .rect_filled(eye_rect, CornerRadius::same(4), BG_SURFACE);
@@ -911,9 +786,9 @@ impl StudioLiteApp {
                     let lock_resp = ui
                         .interact(lock_rect, row_resp.id.with("lock"), Sense::click())
                         .on_hover_text(if layer.locked {
-                            "Unlock (L)"
+                            "Unlock position"
                         } else {
-                            "Lock (L)"
+                            "Lock position"
                         });
                     if lock_resp.hovered() {
                         ui.painter()
@@ -950,9 +825,14 @@ impl StudioLiteApp {
                         }
                     }
                     row_resp.context_menu(|ui| {
-                        if let Some(action) =
-                            layer_menu_items(ui, layer, pos + 1 < len, pos > 0, has_vflt_clip)
-                        {
+                        if let Some(action) = layer_menu_items(
+                            ui,
+                            layer,
+                            pos + 1 < len,
+                            pos > 0,
+                            has_vflt_clip,
+                            &self.profile.hotkeys,
+                        ) {
                             pending_action = Some((layer.id.clone(), action));
                         }
                     });
@@ -1052,64 +932,12 @@ impl StudioLiteApp {
             egui::AboveOrBelow::Above,
             egui::PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
-                picked_source_choice = sources_add_popup_menu(ui);
+                picked_source_choice = sources_add_popup_menu(ui, |k| self.source_available(k));
             },
         );
         if let Some(choice) = picked_source_choice {
-            match choice {
-                AddSourceChoice::Layer(LayerKind::Group) => {
-                    let grp = ObsLayer {
-                        id: next_unique_id("group"),
-                        name: format!(
-                            "Group {}",
-                            self.active_scene()
-                                .layers
-                                .iter()
-                                .filter(|l| l.kind == LayerKind::Group)
-                                .count()
-                                + 1
-                        ),
-                        kind: LayerKind::Group,
-                        ..ObsLayer::default()
-                    };
-                    let id = grp.id.clone();
-                    self.active_scene_mut().layers.push(grp);
-                    self.selected_layer_id = Some(id);
-                    self.save_profile();
-                }
-                AddSourceChoice::Layer(LayerKind::MobileCast) => {
-                    if !self.mobile_cast_installed {
-                        self.settings_tab = SettingsTab::Stream;
-                        self.show_settings_modal = true;
-                    } else {
-                        self.add_source_kind = LayerKind::MobileCast;
-                        self.add_source_idx = 0;
-                        self.add_source_name =
-                            format!("Mobile Cast {}", self.active_scene().layers.len() + 1);
-                        self.show_add_source_modal = true;
-                    }
-                }
-                AddSourceChoice::Layer(kind) => {
-                    self.open_add_source_modal_for(kind);
-                    if matches!(
-                        kind,
-                        LayerKind::Monitor
-                            | LayerKind::Game
-                            | LayerKind::Window
-                            | LayerKind::Camera
-                    ) {
-                        self.refresh_sources_silent();
-                    }
-                }
-                AddSourceChoice::Audio(kind) => {
-                    self.add_audio_kind = kind;
-                    self.add_audio_kind_locked = true;
-                    self.add_audio_idx = 0;
-                    self.add_audio_name = kind.label().to_string();
-                    self.refresh_sources_silent();
-                    self.show_add_audio_modal = true;
-                }
-            }
+            footer_ui.memory_mut(|m| m.close_popup());
+            self.choose_source(choice);
         }
 
         let sel_id = self
@@ -1329,6 +1157,7 @@ impl StudioLiteApp {
         let pair_gap = 4.0_f32;
         let half_w = ((w - pair_gap) * 0.5).floor().max(48.0);
         let right_half_w = (w - half_w - pair_gap).max(48.0);
+        let compact = w < 222.0;
 
         // Row 1 (Ref Image 1): [Start Streaming] | [Manage Broadcast]
         body_ui.horizontal(|ui| {
@@ -1336,8 +1165,7 @@ impl StudioLiteApp {
             ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
             if !self.is_live {
                 let engine_ready = self.bridge.as_ref().is_some_and(|b| b.is_connected());
-                let prog_layers =
-                    flatten_scene_layers(&self.profile.scenes, self.program_scene_idx_safe());
+                let prog_layers = self.available_layers(self.program_scene_idx_safe());
                 let blocker = go_live_blocker(
                     engine_ready,
                     self.busy_label.is_some(),
@@ -1345,10 +1173,14 @@ impl StudioLiteApp {
                     &prog_layers,
                 );
                 let btn = egui::Button::new(
-                    RichText::new("Start Streaming")
-                        .color(Color32::WHITE)
-                        .strong()
-                        .size(11.5),
+                    RichText::new(if compact {
+                        "Go LIVE"
+                    } else {
+                        "Start Streaming"
+                    })
+                    .color(Color32::WHITE)
+                    .strong()
+                    .size(11.5),
                 )
                 .fill(ACCENT_CRIMSON)
                 .stroke(Stroke::NONE)
@@ -1363,10 +1195,14 @@ impl StudioLiteApp {
                 }
             } else {
                 let btn = egui::Button::new(
-                    RichText::new("Stop Streaming")
-                        .color(Color32::WHITE)
-                        .strong()
-                        .size(11.5),
+                    RichText::new(if compact {
+                        "End LIVE"
+                    } else {
+                        "Stop Streaming"
+                    })
+                    .color(Color32::WHITE)
+                    .strong()
+                    .size(11.5),
                 )
                 .fill(Color32::from_rgb(56, 20, 28))
                 .stroke(Stroke::new(1.0_f32, ACCENT_CRIMSON))
@@ -1379,18 +1215,19 @@ impl StudioLiteApp {
             if ui
                 .add_sized(
                     [right_half_w, row_h],
-                    egui::Button::new(RichText::new("Manage Broadcast").size(11.5)),
+                    egui::Button::new(
+                        RichText::new(if compact {
+                            "Broadcast"
+                        } else {
+                            "Manage Broadcast"
+                        })
+                        .size(11.5),
+                    ),
                 )
                 .on_hover_text("Stream title, game category, and boost cards")
                 .clicked()
             {
-                self.show_manage_broadcast_modal = true;
-                if !self.game_tags_fetched_session || self.profile.cached_game_tags.is_empty() {
-                    self.fetch_game_tags();
-                }
-                if self.logged_in && !self.boost_cards_fetched_session {
-                    self.fetch_boost_cards(false);
-                }
+                self.open_broadcast();
             }
         });
 
@@ -1446,13 +1283,7 @@ impl StudioLiteApp {
             .on_hover_text("Dual Preview / Program mode")
             .clicked()
         {
-            self.studio_mode = !self.studio_mode;
-            if self.studio_mode {
-                self.program_scene_idx = self.profile.active_scene_idx;
-            } else {
-                self.program_scene_idx = self.profile.active_scene_idx;
-                self.mark_scene_dirty();
-            }
+            self.execute_hotkey_action(HotkeyAction::ToggleStudioMode);
         }
 
         // Row 4 (Ref Image 1): [Settings]
@@ -1498,10 +1329,7 @@ impl StudioLiteApp {
                 .on_hover_text("Boost cards")
                 .clicked()
             {
-                self.show_boost_cards_modal = true;
-                if self.logged_in && !self.boost_cards_fetched_session {
-                    self.fetch_boost_cards(false);
-                }
+                self.open_boost_cards();
             }
             if ui
                 .add_enabled_ui(self.busy_label.is_none(), |ui| {

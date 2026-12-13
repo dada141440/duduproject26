@@ -100,6 +100,16 @@ pub fn set_current_thread_below_normal() {
 pub fn augment_catalog_with_win32_windows(cat: &mut HardwareCatalog) {
     #[cfg(target_os = "windows")]
     {
+        let displays = win32_gdi::desktop_displays();
+        for monitor in &mut cat.monitors {
+            if let Some(display) = displays
+                .iter()
+                .find(|d| d.id.eq_ignore_ascii_case(&monitor.key))
+            {
+                let (x, y, w, h) = display.bounds;
+                monitor.label = format!("{} ({}x{}) · {}, {}", display.name, w, h, x, y);
+            }
+        }
         let discovered = win32_gdi::enumerate_live_desktop_windows();
         let mut seen_game_hwnds: HashSet<String> = cat
             .games
@@ -369,8 +379,100 @@ pub(super) mod win32_gdi {
         ) -> i32;
     }
 
+    #[repr(C)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: WinRect,
+        work: WinRect,
+        flags: u32,
+        device: [u16; 32],
+    }
+    #[repr(C)]
+    struct DisplayDevice {
+        size: u32,
+        name: [u16; 32],
+        description: [u16; 128],
+        flags: u32,
+        interface: [u16; 128],
+        key: [u16; 128],
+    }
+
+    pub(crate) struct DesktopDisplay {
+        pub id: String,
+        pub name: String,
+        pub bounds: (i32, i32, i32, i32),
+    }
+
+    pub(crate) fn desktop_displays() -> Vec<DesktopDisplay> {
+        fn text(s: &[u16]) -> String {
+            String::from_utf16_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())])
+        }
+        unsafe extern "system" fn collect(
+            handle: isize,
+            _dc: Hdc,
+            _rect: *mut WinRect,
+            data: isize,
+        ) -> Bool {
+            // SAFETY: EnumDisplayMonitors runs synchronously. The caller owns `out` throughout;
+            // both Win32 output records are plain integers with cbSize initialized before use.
+            unsafe {
+                let out = &mut *(data as *mut Vec<DesktopDisplay>);
+                let mut info: MonitorInfo = std::mem::zeroed();
+                info.size = std::mem::size_of::<MonitorInfo>() as u32;
+                if GetMonitorInfoW(handle, &mut info) == 0 {
+                    return 1;
+                }
+                let r = &info.monitor;
+                let adapter = text(&info.device);
+                for n in 0.. {
+                    let mut device: DisplayDevice = std::mem::zeroed();
+                    device.size = std::mem::size_of::<DisplayDevice>() as u32;
+                    // EDD_GET_DEVICE_INTERFACE_NAME yields the same path as ls_monitor.did.
+                    if EnumDisplayDevicesW(info.device.as_ptr(), n, &mut device, 1) == 0 {
+                        break;
+                    }
+                    let id = text(&device.interface);
+                    if id.is_empty() || device.flags & 1 == 0 {
+                        continue;
+                    }
+                    out.push(DesktopDisplay {
+                        id,
+                        name: format!("Display {}", adapter.trim_start_matches(r"\\.\DISPLAY")),
+                        bounds: (r.left, r.top, r.right - r.left, r.bottom - r.top),
+                    });
+                }
+            }
+            1
+        }
+        let _guard = ThreadDpiGuard::enter();
+        let mut out = Vec::new();
+        // SAFETY: null selects the complete virtual desktop. The callback cannot outlive `out`.
+        unsafe {
+            EnumDisplayMonitors(
+                0,
+                ptr::null(),
+                collect,
+                (&mut out as *mut Vec<DesktopDisplay>) as isize,
+            );
+        }
+        out
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn EnumDisplayMonitors(
+            dc: Hdc,
+            clip: *const WinRect,
+            callback: unsafe extern "system" fn(isize, Hdc, *mut WinRect, isize) -> Bool,
+            data: isize,
+        ) -> Bool;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> Bool;
+        fn EnumDisplayDevicesW(
+            adapter: *const u16,
+            index: u32,
+            device: *mut DisplayDevice,
+            flags: u32,
+        ) -> Bool;
         fn GetDC(hwnd: Hwnd) -> Hdc;
         fn ReleaseDC(hwnd: Hwnd, hdc: Hdc) -> i32;
         fn IsWindow(hwnd: Hwnd) -> Bool;
@@ -1178,7 +1280,12 @@ pub(super) mod win32_gdi {
             let mut captured = false;
             if ok != 0 {
                 let bgra = std::slice::from_raw_parts(bits_ptr, byte_len);
-                if bgra.iter().any(|&b| b != 0) {
+                if bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|px| px[0] | px[1] | px[2] != 0)
+                {
                     on_bgra(bgra);
                     captured = true;
                 }
@@ -1354,7 +1461,12 @@ pub(super) mod win32_gdi {
                     );
                     if sb_ok != 0 {
                         let bgra = std::slice::from_raw_parts(dst_bits, dst_len);
-                        if bgra.iter().any(|&b| b != 0) {
+                        if bgra
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .any(|px| px[0] | px[1] | px[2] != 0)
+                        {
                             on_bgra(bgra);
                             return true;
                         }

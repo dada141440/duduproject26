@@ -90,11 +90,10 @@ const {
 } = require('../app/protocol_core.js');
 const { ensureProtoJsonPathOrSkip } = require('../test_support/helpers.js');
 
-test('BLOAT_EXCLUSIONS explicitly excludes Lynx, AISDK, AR effects, static bundles, locales, and plugins', () => {
+test('BLOAT_EXCLUSIONS explicitly excludes Lynx, AISDK, static bundles, locales, and plugins', () => {
   for (const forbidden of [
     'lynx.dll',
     'aisdk',
-    'libeffect',
     'static',
     'plugins',
     'live_interaction_sdk_rs_nodejs',

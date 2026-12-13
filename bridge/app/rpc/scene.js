@@ -161,7 +161,11 @@ module.exports = function createSceneRpcHandlers(ctx) {
     // Browser Source spawns its offscreen BrowserWindow immediately without waiting on STService.
     const stSurfacePromise = ensureHeadlessSharedTextureSurface(width, height).catch(() => false);
 
-    const desiredLayers = Array.isArray(params.layers) ? params.layers : [];
+    // Detach hidden sources, including flattened group and nested scene children.
+    // A visibility flag alone can leave the last captured texture on the canvas.
+    const desiredLayers = Array.isArray(params.layers)
+      ? params.layers.filter((layer) => layer.visible !== false)
+      : [];
     const desiredIds = new Set(desiredLayers.map((l) => String(l.id)));
     const desiredAudios = Array.isArray(params.audioChannels) ? params.audioChannels : [];
 

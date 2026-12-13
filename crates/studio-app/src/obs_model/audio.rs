@@ -422,69 +422,75 @@ pub fn resolve_audio_channel_device_label(
         .map_or_else(|| ch.device_id.clone(), str::to_string)
 }
 
-pub fn maybe_build_auto_app_audio(
-    layer: &ObsLayer,
-    existing_channels: &[ObsAudioChannel],
-    app_audio_supported: bool,
-    new_channel_id: String,
-) -> Option<ObsAudioChannel> {
-    if !app_audio_supported || !matches!(layer.kind, LayerKind::Game | LayerKind::Window) {
-        return None;
-    }
-    let target = app_target_from_source_payload(&layer.payload, &layer.name)?;
-    let already_exists = existing_channels.iter().any(|ch| {
-        if ch.kind != AudioChannelKind::App {
-            return false;
+impl HardwareCatalog {
+    pub fn source_audio_channel(
+        &self,
+        layer: &ObsLayer,
+        existing_channels: &[ObsAudioChannel],
+        capture_audio: bool,
+        new_channel_id: impl FnOnce() -> String,
+    ) -> Option<ObsAudioChannel> {
+        if !capture_audio
+            || !self.app_audio_supported
+            || !matches!(layer.kind, LayerKind::Game | LayerKind::Window)
+        {
+            return None;
         }
-        let Some(existing) = ch.effective_app_target() else {
-            return false;
+        let target = app_target_from_source_payload(&layer.payload, &layer.name)?;
+        let already_exists = existing_channels.iter().any(|ch| {
+            if ch.kind != AudioChannelKind::App {
+                return false;
+            }
+            let Some(existing) = ch.effective_app_target() else {
+                return false;
+            };
+            if !target.exe_name.is_empty() && !existing.exe_name.is_empty() {
+                existing.exe_name.eq_ignore_ascii_case(&target.exe_name)
+            } else {
+                target.pid != 0 && existing.pid == target.pid
+            }
+        });
+        if already_exists {
+            return None;
+        }
+
+        let base_name = layer_display_name(&layer.name);
+        let channel_name = if base_name.is_empty() {
+            if !target.exe_name.is_empty() {
+                format!("{} Audio", target.exe_name)
+            } else {
+                "App Audio".to_string()
+            }
+        } else {
+            format!("{base_name} Audio")
         };
-        if !target.exe_name.is_empty() && !existing.exe_name.is_empty() {
-            existing.exe_name.eq_ignore_ascii_case(&target.exe_name)
+        let device_id = if !target.exe_name.is_empty() {
+            format!("app:{}", target.exe_name.to_ascii_lowercase())
         } else {
-            target.pid != 0 && existing.pid == target.pid
-        }
-    });
-    if already_exists {
-        return None;
+            target.pid.to_string()
+        };
+        let dev_name = if !target.window_title.is_empty() {
+            target.window_title.clone()
+        } else {
+            target.exe_name.clone()
+        };
+        let device_payload = json!({
+            "id": if target.pid > 0 { target.pid.to_string() } else { device_id.clone() },
+            "name": dev_name,
+            "exe": target.exe_name,
+            "pid": target.pid,
+            "exeName": target.exe_name,
+            "windowTitle": target.window_title,
+        });
+
+        Some(ObsAudioChannel {
+            id: new_channel_id(),
+            name: channel_name,
+            kind: AudioChannelKind::App,
+            device_id,
+            device_payload,
+            target: Some(target),
+            ..ObsAudioChannel::default()
+        })
     }
-
-    let base_name = layer_display_name(&layer.name);
-    let channel_name = if base_name.is_empty() {
-        if !target.exe_name.is_empty() {
-            format!("{} Audio", target.exe_name)
-        } else {
-            "App Audio".to_string()
-        }
-    } else {
-        format!("{base_name} Audio")
-    };
-    let device_id = if !target.exe_name.is_empty() {
-        format!("app:{}", target.exe_name.to_ascii_lowercase())
-    } else {
-        target.pid.to_string()
-    };
-    let dev_name = if !target.window_title.is_empty() {
-        target.window_title.clone()
-    } else {
-        target.exe_name.clone()
-    };
-    let device_payload = json!({
-        "id": if target.pid > 0 { target.pid.to_string() } else { device_id.clone() },
-        "name": dev_name,
-        "exe": target.exe_name,
-        "pid": target.pid,
-        "exeName": target.exe_name,
-        "windowTitle": target.window_title,
-    });
-
-    Some(ObsAudioChannel {
-        id: new_channel_id,
-        name: channel_name,
-        kind: AudioChannelKind::App,
-        device_id,
-        device_payload,
-        target: Some(target),
-        ..ObsAudioChannel::default()
-    })
 }

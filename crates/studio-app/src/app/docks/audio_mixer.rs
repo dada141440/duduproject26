@@ -1,6 +1,113 @@
 use super::*;
 
+const STRIP_GAP: f32 = 6.0;
+const STRIP_BUTTON: f32 = 24.0;
+const SCROLL_BAR: f32 = 6.0;
+
+fn mixer_body(inner: Rect) -> Rect {
+    let top = inner.top() + 22.0 + 4.0;
+    let bottom = (inner.bottom() - 32.0 - 4.0).max(top + 28.0);
+    Rect::from_min_max(
+        Pos2::new(inner.left(), top),
+        Pos2::new(inner.right(), bottom),
+    )
+}
+
+struct VerticalStrip {
+    frame: Rect,
+    name: Rect,
+    gain: Rect,
+    levels: Rect,
+    buttons: Rect,
+}
+
+impl VerticalStrip {
+    fn size(body: Vec2, count: usize) -> Vec2 {
+        let share = (body.x + STRIP_GAP) / count as f32 - STRIP_GAP;
+        let width = share.floor().clamp(76.0, 152.0);
+        // Keep the floating horizontal scrollbar below the button hit targets.
+        let bar = if share < width { SCROLL_BAR + 2.0 } else { 0.0 };
+        // Two 4-point insets, 30 points of text, two gaps and the widgets' 48-point minimum.
+        let min_height = 8.0 + 30.0 + 4.0 + STRIP_BUTTON + 48.0;
+        Vec2::new(width, (body.y - bar).max(min_height))
+    }
+
+    fn new(frame: Rect) -> Self {
+        let inner = frame.shrink(4.0);
+        let row = |top, width, height| {
+            Rect::from_min_size(
+                Pos2::new(inner.center().x - width * 0.5, top),
+                Vec2::new(width, height),
+            )
+        };
+        let name = row(inner.top(), inner.width(), 16.0);
+        let gain = row(name.bottom(), inner.width(), 14.0);
+        let buttons = row(
+            inner.bottom() - STRIP_BUTTON,
+            2.0 * STRIP_BUTTON + STRIP_GAP,
+            STRIP_BUTTON,
+        );
+        // Stereo meter (16) and fader (20) share the remaining height.
+        let levels = row(
+            gain.bottom() + 2.0,
+            16.0 + STRIP_GAP + 20.0,
+            buttons.top() - gain.bottom() - 4.0,
+        );
+        Self {
+            frame,
+            name,
+            gain,
+            levels,
+            buttons,
+        }
+    }
+}
+
+#[test]
+fn vertical_mixer_geometry() {
+    for (width, height, count, scroll) in [
+        (528.0, 247.0, 2, false),
+        (528.0, 247.0, 6, false),
+        (528.0, 247.0, 7, true),
+        (240.0, 206.0, 5, true),
+        (360.0, 366.0, 3, false),
+    ] {
+        let dock = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height));
+        let inner = dock.shrink(8.0);
+        let body = mixer_body(inner);
+        assert!(body.top() >= inner.top() + 22.0);
+        assert!(body.bottom() <= inner.bottom() - 32.0);
+        let size = VerticalStrip::size(body.size(), count);
+        let strip = VerticalStrip::new(Rect::from_min_size(body.min, size));
+        assert!(body.contains_rect(strip.frame));
+        for row in [strip.name, strip.gain, strip.levels, strip.buttons] {
+            assert!(strip.frame.contains_rect(row));
+        }
+        assert!(strip.name.bottom() <= strip.gain.top());
+        assert!(strip.gain.bottom() < strip.levels.top());
+        assert!(strip.levels.height() >= 48.0 && strip.levels.width() >= 42.0);
+        assert!(strip.levels.bottom() < strip.buttons.top());
+        assert!(strip.buttons.height() >= 24.0 && strip.buttons.width() >= 54.0);
+        let total = (size.x + STRIP_GAP) * count as f32 - STRIP_GAP;
+        if scroll {
+            assert!(total > body.width());
+            assert!(strip.frame.bottom() + SCROLL_BAR <= body.bottom());
+        } else {
+            assert!(total <= body.width());
+            assert_eq!(strip.frame.bottom(), body.bottom());
+        }
+    }
+}
+
 impl StudioLiteApp {
+    pub(in crate::app) fn toggle_mixer_layout(&mut self) {
+        self.profile.mixer_layout = match self.profile.mixer_layout {
+            AudioMixerLayout::Horizontal => AudioMixerLayout::Vertical,
+            AudioMixerLayout::Vertical => AudioMixerLayout::Horizontal,
+        };
+        self.save_profile();
+    }
+
     pub(in crate::app) fn ui_dock_audio_mixer(&mut self, ui: &mut egui::Ui, inner_rect: Rect) {
         let hidden_count = self
             .profile
@@ -26,8 +133,9 @@ impl StudioLiteApp {
             }
         });
 
-        let header_line_y = inner_rect.min.y + 22.0;
-        let footer_line_y = (inner_rect.max.y - 32.0).max(header_line_y + 36.0);
+        let body_rect = mixer_body(inner_rect);
+        let header_line_y = body_rect.top() - 4.0;
+        let footer_line_y = body_rect.bottom() + 4.0;
         ui.painter().line_segment(
             [
                 Pos2::new(inner_rect.min.x, header_line_y),
@@ -43,10 +151,6 @@ impl StudioLiteApp {
             Stroke::new(1.0_f32, BORDER_SUBTLE),
         );
 
-        let body_rect = Rect::from_min_max(
-            Pos2::new(inner_rect.min.x, header_line_y + 4.0),
-            Pos2::new(inner_rect.max.x, footer_line_y - 4.0),
-        );
         let mut updated_idx = None;
         let mut menu_action: Option<(usize, AudioMenuAction)> = None;
         let mut rename_done: Option<(String, bool)> = None;
@@ -74,103 +178,118 @@ impl StudioLiteApp {
                     .size(12.0),
             );
         } else if vertical_layout {
-            egui::ScrollArea::horizontal()
+            let size = VerticalStrip::size(body_rect.size(), visible_count);
+            body_ui.set_clip_rect(body_ui.clip_rect().intersect(body_rect));
+            body_ui.spacing_mut().scroll.floating = true;
+            body_ui.spacing_mut().scroll.bar_width = SCROLL_BAR;
+            egui::ScrollArea::new([true, size.y > body_rect.height()])
                 .id_salt("obs_audio_mixer_hscroll")
-                .max_height(body_rect.height())
+                .auto_shrink([false, false])
                 .show(&mut body_ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let strip_h = (body_rect.height() - 62.0).clamp(52.0, 140.0);
+                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.x = STRIP_GAP;
                         for (idx, ch) in self.profile.audio_channels.iter_mut().enumerate() {
                             if ch.hidden {
                                 continue;
                             }
                             let peaks = self.audio_peaks.get(&ch.id).copied().unwrap_or([0.0, 0.0]);
-                            egui::Frame::new()
-                                .fill(Color32::from_rgb(23, 28, 37))
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(4))
-                                .inner_margin(Margin::symmetric(6, 5))
-                                .show(ui, |ui| {
-                                    ui.set_width(72.0);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&ch.name).color(TEXT_PRIMARY).size(11.0),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.label(
-                                        RichText::new(linear_gain_to_db_label(ch.volume, ch.muted))
-                                            .size(10.0)
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                    ui.horizontal(|ui| {
-                                        paint_obs_db_meter_vertical(
-                                            ui, strip_h, peaks[0], peaks[1], ch.muted,
-                                        );
-                                        if obs_vertical_fader(
-                                            ui,
-                                            strip_h,
-                                            &mut ch.volume,
-                                            ch.muted,
-                                            ch.locked,
-                                        ) {
-                                            updated_idx = Some(idx);
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        let mute_icon = if ch.muted {
-                                            ObsIcon::SpeakerMuted
-                                        } else {
-                                            ObsIcon::SpeakerOn
-                                        };
-                                        let mute_col =
-                                            if ch.muted { STATE_RED } else { TEXT_PRIMARY };
-                                        if icon_button(
-                                            ui,
-                                            mute_icon,
-                                            24.0,
-                                            mute_col,
-                                            BG_ROW_HOVER,
-                                            if ch.muted { "Unmute" } else { "Mute" },
-                                        )
-                                        .clicked()
-                                        {
-                                            ch.muted = !ch.muted;
-                                            updated_idx = Some(idx);
-                                        }
-                                        let dots_id = Id::new(("aud_v_dots", &ch.id));
-                                        let dots_resp = icon_button(
-                                            ui,
-                                            ObsIcon::DotsVertical,
-                                            24.0,
-                                            ICON_IDLE,
-                                            BG_ROW_HOVER,
-                                            "Audio options",
-                                        );
-                                        if dots_resp.clicked() {
-                                            ui.memory_mut(|m| m.toggle_popup(dots_id));
-                                        }
-                                        egui::popup_above_or_below_widget(
-                                            ui,
-                                            dots_id,
-                                            &dots_resp,
-                                            egui::AboveOrBelow::Above,
-                                            egui::PopupCloseBehavior::CloseOnClickOutside,
-                                            |ui| {
-                                                if let Some(act) = audio_dots_menu_items(
-                                                    ui,
-                                                    ch,
-                                                    has_clip,
-                                                    hidden_count,
-                                                    vertical_layout,
-                                                ) {
-                                                    menu_action = Some((idx, act));
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
+                            let (frame, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                            let strip = VerticalStrip::new(frame);
+                            ui.painter().rect(
+                                strip.frame,
+                                CornerRadius::same(4),
+                                Color32::from_rgb(23, 28, 37),
+                                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                                egui::StrokeKind::Inside,
+                            );
+                            let row = |rect| {
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(Layout::left_to_right(Align::Center))
+                            };
+                            let mut title = ui.new_child(row(strip.name));
+                            title.add(
+                                egui::Label::new(
+                                    RichText::new(&ch.name).color(TEXT_PRIMARY).size(11.0),
+                                )
+                                .truncate(),
+                            );
+                            ui.painter().text(
+                                strip.gain.center(),
+                                egui::Align2::CENTER_CENTER,
+                                linear_gain_to_db_label(ch.volume, ch.muted),
+                                FontId::proportional(10.0),
+                                TEXT_SECONDARY,
+                            );
+                            let mut levels = ui.new_child(row(strip.levels));
+                            let h = strip.levels.height();
+                            paint_obs_db_meter_vertical(
+                                &mut levels,
+                                h,
+                                peaks[0],
+                                peaks[1],
+                                ch.muted,
+                            );
+                            if obs_vertical_fader(
+                                &mut levels,
+                                h,
+                                &mut ch.volume,
+                                ch.muted,
+                                ch.locked,
+                            ) {
+                                updated_idx = Some(idx);
+                            }
+                            let mut buttons = ui.new_child(row(strip.buttons));
+                            let ui = &mut buttons;
+                            let mute_icon = if ch.muted {
+                                ObsIcon::SpeakerMuted
+                            } else {
+                                ObsIcon::SpeakerOn
+                            };
+                            let mute_col = if ch.muted { STATE_RED } else { TEXT_PRIMARY };
+                            if icon_button(
+                                ui,
+                                mute_icon,
+                                STRIP_BUTTON,
+                                mute_col,
+                                BG_ROW_HOVER,
+                                if ch.muted { "Unmute" } else { "Mute" },
+                            )
+                            .clicked()
+                            {
+                                ch.muted = !ch.muted;
+                                updated_idx = Some(idx);
+                            }
+                            let dots_id = Id::new(("aud_v_dots", &ch.id));
+                            let dots_resp = icon_button(
+                                ui,
+                                ObsIcon::DotsVertical,
+                                STRIP_BUTTON,
+                                ICON_IDLE,
+                                BG_ROW_HOVER,
+                                "Audio options",
+                            );
+                            if dots_resp.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(dots_id));
+                            }
+                            egui::popup_above_or_below_widget(
+                                ui,
+                                dots_id,
+                                &dots_resp,
+                                egui::AboveOrBelow::Above,
+                                egui::PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    if let Some(act) = audio_dots_menu_items(
+                                        ui,
+                                        ch,
+                                        has_clip,
+                                        hidden_count,
+                                        vertical_layout,
+                                    ) {
+                                        menu_action = Some((idx, act));
+                                    }
+                                },
+                            );
                         }
                     });
                 });
@@ -457,6 +576,7 @@ impl StudioLiteApp {
             self.save_profile();
         }
         if let Some((idx, act)) = menu_action {
+            ui.memory_mut(|m| m.close_popup());
             match act {
                 AudioMenuAction::ToggleLockVolume => {
                     if let Some(ch) = self.profile.audio_channels.get_mut(idx) {
@@ -498,13 +618,7 @@ impl StudioLiteApp {
                         self.save_profile();
                     }
                 }
-                AudioMenuAction::ToggleVerticalLayout => {
-                    self.profile.mixer_layout = match self.profile.mixer_layout {
-                        AudioMixerLayout::Horizontal => AudioMixerLayout::Vertical,
-                        AudioMixerLayout::Vertical => AudioMixerLayout::Horizontal,
-                    };
-                    self.save_profile();
-                }
+                AudioMenuAction::ToggleVerticalLayout => self.toggle_mixer_layout(),
                 AudioMenuAction::OpenFilters => {
                     if let Some(ch) = self.profile.audio_channels.get(idx) {
                         self.edit_audio_filters_channel_id = Some(ch.id.clone());
@@ -580,12 +694,8 @@ impl StudioLiteApp {
                     unhide_all_now = true;
                     ui.close_menu();
                 }
-                let v_lbl = if vertical_layout {
-                    "[x]  Vertical Layout"
-                } else {
-                    "[ ]  Vertical Layout"
-                };
-                if ui.button(v_lbl).clicked() {
+                let mut vertical = vertical_layout;
+                if ui.checkbox(&mut vertical, "Vertical Layout").changed() {
                     toggle_vert_now = true;
                     ui.close_menu();
                 }
@@ -602,12 +712,11 @@ impl StudioLiteApp {
             }
             self.save_profile();
         }
+        if unhide_all_now || toggle_vert_now || open_add_audio_now {
+            footer_ui.memory_mut(|m| m.close_popup());
+        }
         if toggle_vert_now {
-            self.profile.mixer_layout = match self.profile.mixer_layout {
-                AudioMixerLayout::Horizontal => AudioMixerLayout::Vertical,
-                AudioMixerLayout::Vertical => AudioMixerLayout::Horizontal,
-            };
-            self.save_profile();
+            self.toggle_mixer_layout();
         }
         if open_add_audio_now {
             self.add_audio_kind_locked = false;

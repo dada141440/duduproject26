@@ -331,28 +331,7 @@ impl StudioLiteApp {
                                 .size(11.5),
                         );
                         ui.add_space(4.0);
-                        let modes: [(u8, &str); 4] = [
-                            (1, "iOS Wireless (AirPlay)"),
-                            (3, "iOS Wired (USB)"),
-                            (0, "Android Wireless"),
-                            (2, "Android Wired (USB)"),
-                        ];
-                        let cur_label = modes
-                            .iter()
-                            .find(|(p, _)| *p == self.add_source_mobile_proto)
-                            .map_or("iOS Wireless (AirPlay)", |(_, l)| *l);
-                        egui::ComboBox::from_id_salt("add_mobile_cast_proto_combo")
-                            .selected_text(cur_label)
-                            .width(inner_w)
-                            .show_ui(ui, |ui| {
-                                for (proto_id, lbl) in modes {
-                                    ui.selectable_value(
-                                        &mut self.add_source_mobile_proto,
-                                        proto_id,
-                                        lbl,
-                                    );
-                                }
-                            });
+                        mobile_connection_mode(ui, &mut self.add_source_mobile_proto, inner_w);
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("Cast Receiver Name")
@@ -451,6 +430,51 @@ impl StudioLiteApp {
                                 trigger_refresh = true;
                             }
                         });
+                        if matches!(self.add_source_kind, LayerKind::Game | LayerKind::Window) {
+                            ui.add_space(10.0);
+                            let label = if self.add_source_kind == LayerKind::Game {
+                                "Capture Game Audio"
+                            } else {
+                                "Capture Window Audio"
+                            };
+                            ui.add_enabled(
+                                self.catalog.app_audio_supported,
+                                egui::Checkbox::new(&mut self.add_source_capture_audio, label),
+                            )
+                            .on_disabled_hover_text("Application audio capture is unavailable.");
+                            ui.add_space(3.0);
+                            if self.add_source_capture_audio
+                                && self.profile.audio_channels.iter().any(|ch| {
+                                    ch.kind == AudioChannelKind::Speaker
+                                        && !ch.muted
+                                        && ch.volume > 0.0
+                                })
+                            {
+                                ui.label(RichText::new("Desktop Audio is active. Mute it in the mixer if it captures the same sound.").size(11.5).color(STATE_AMBER));
+                            } else {
+                                ui.small("Leave off if Desktop Audio already captures this app. Enable for a separate mixer channel.");
+                            }
+                        }
+                        if self.add_source_kind == LayerKind::Camera {
+                            ui.add_space(8.0);
+                            ui.label("Capture mode");
+                            ui.horizontal_wrapped(|ui| {
+                                for (w, h, hz) in [
+                                    (1280, 720, 30),
+                                    (1280, 720, 60),
+                                    (1920, 1080, 30),
+                                    (1920, 1080, 60),
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.camera_mode,
+                                        (w, h, hz),
+                                        format!("{h}p{hz}"),
+                                    );
+                                }
+                            });
+                            ui.small("Choose a mode supported by your camera. For a busy device, close other camera apps and refresh.");
+                            camera_privacy_hint(ui);
+                        }
                         !list.is_empty()
                     }
                 };
@@ -748,7 +772,22 @@ impl StudioLiteApp {
                         _ => &self.catalog.monitors,
                     };
                     if let Some(cand) = list.get(self.add_source_idx).cloned() {
-                        let layer = self.layer_from_candidate(cand, &self.add_source_name);
+                        let mut layer = self.layer_from_candidate(cand, &self.add_source_name);
+                        if layer.kind == LayerKind::Camera {
+                            let (w, h, hz) = self.camera_mode;
+                            layer.source_width = w as f32;
+                            layer.source_height = h as f32;
+                            layer.camera_fps = hz;
+                            layer.ratio_locked = true;
+                        }
+                        if let Some(channel) = self.catalog.source_audio_channel(
+                            &layer,
+                            &self.profile.audio_channels,
+                            self.add_source_capture_audio,
+                            || next_unique_id("aud_app"),
+                        ) {
+                            self.profile.audio_channels.push(channel);
+                        }
                         self.push_new_layer(layer);
                         should_close = true;
                     }

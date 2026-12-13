@@ -514,6 +514,15 @@ function buildClientAreaWindowCreateParams(rawWindowParam, options = {}) {
   };
 }
 
+function resolveMonitorParamForLayer(payload, monitors) {
+  const did = String(payload?.did || '').trim().toLowerCase();
+  const selected = did
+    ? monitors.find(m => String(m?.did || '').trim().toLowerCase() === did)
+    : monitors.find(m => m && payload?.index != null && Number(m.index) === Number(payload.index));
+  if (!selected) throw new Error('Selected display unavailable. Refresh devices and select the display again.');
+  return selected;
+}
+
 function resolveLayerWithLiveSourceSize(layer, entry = null) {
   const safeLayer = layer && typeof layer === 'object' ? { ...layer } : {};
   if (!entry || typeof entry !== 'object') {
@@ -931,6 +940,34 @@ function buildVisualFilterPayload(spec) {
 }
 
 
+// MediaSDK 1.41.2 ls_camera.CreateParam requires DShow + VideoCaptureFormat.
+// Keep the driver's pixel format and fractional rates; arbitrary dimensions are not capture modes.
+function buildCameraCreateParam(layer, formats) {
+  const width = Number(layer.sourceWidth) || 1280;
+  const height = Number(layer.sourceHeight) || 720;
+  const fps = Number(layer.cameraFps) || 30;
+  let best = null;
+  let bestCost = Infinity;
+  for (const mode of formats || []) {
+    const w = mode.size?.x;
+    const h = mode.size?.y;
+    const maxRate = mode.maxRate || mode.rate || mode.minRate;
+    const minRate = mode.minRate || (mode.maxRate ? 0 : maxRate);
+    if (!(w > 0 && h > 0 && maxRate > 0 && minRate <= maxRate)) continue;
+    const rate = Math.min(maxRate, Math.max(minRate, fps));
+    // Favor smooth capture over a nominal HD mode limited to a few frames per second.
+    const cost = Math.abs(w / width - 1) + Math.abs(h / height - 1)
+      + 2 * Math.abs(w * height / (h * width) - 1)
+      + 2 * Math.max(0, 1 - rate / Math.min(fps, 30)) + Math.abs(rate / fps - 1) * 0.25;
+    if (cost < bestCost) {
+      bestCost = cost;
+      best = { ...mode, rate };
+    }
+  }
+  if (!best) throw new Error('No usable video format reported by the camera');
+  return { videoDevice: layer.payload, videoCapFormat: best, limitFps: Math.min(fps, best.rate), enableCaptureAudio: false };
+}
+
 function buildFavCreateParam(layer = {}) {
   const filePath = String(layer.imagePath || layer.mediaPath || (layer.payload && layer.payload.path) || '').trim();
   const loop = layer.mediaLoop !== false;
@@ -1060,6 +1097,7 @@ module.exports = {
   normalizeClientCropFromVisualAttr,
   resolveVisualClientCropState,
   buildClientAreaWindowCreateParams,
+  resolveMonitorParamForLayer,
   resolveLayerWithLiveSourceSize,
   shouldResyncDynamicVisual,
   composeLayerTransformWithClientCrop,
@@ -1067,6 +1105,7 @@ module.exports = {
   analyzeBitmapPixels,
   VISUAL_FILTER_TYPE,
   buildVisualFilterPayload,
+  buildCameraCreateParam,
   buildFavCreateParam,
   buildCanvasTransitionFilterPayload,
   shouldUseMediaSdkSceneTransition,

@@ -13,6 +13,43 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod mobile_cast;
+
+// DirectShow cameras are attached with CreateCanvasItemWithFilter even when no beauty effects are selected.
+const CAMERA_FILTER: &str =
+    "resources/app/electron/sdk/lib/MediaSDK_V2/plugins/effect_universal_visual_filter.dll";
+const CAMERA_EFFECT: &str = "resources/app/electron/sdk/lib/MediaSDK_V2/libeffect/effect.dll";
+
+pub(crate) fn camera_support_ready(rt: &Path) -> bool {
+    rt.join(CAMERA_FILTER).is_file() && rt.join(CAMERA_EFFECT).is_file()
+}
+
+pub(crate) fn repair_camera_support(project_root: &Path) -> Result<(), String> {
+    let rt = project_root.join(".runtime");
+    if camera_support_ready(&rt) {
+        return Ok(());
+    }
+    let marker: Value = serde_json::from_slice(
+        &std::fs::read(rt.join(".staged_source.json")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let url = marker["sourceDir"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("cdn:"))
+        .ok_or("Camera runtime needs restaging from TikTok LIVE Studio")?;
+    let version = marker["version"]
+        .as_str()
+        .ok_or("Missing MediaSDK version")?;
+    if !url.contains(&format!("/{version}/"))
+        || staged_runtime_version(project_root).as_deref() != Some(version)
+    {
+        return Err("MediaSDK version mismatch".into());
+    }
+    mobile_cast::install_camera_files(&rt, url, version)?;
+    if !camera_support_ready(&rt) {
+        return Err("Camera filter was not found in the engine package".into());
+    }
+    Ok(())
+}
 mod nsis;
 mod winhttp;
 
@@ -31,6 +68,20 @@ pub use nsis::{
 };
 use nsis::{fetch_nsis_md5_manifest, inflate_raw_deflate};
 use winhttp::winhttp_client;
+
+/// Catalog data only; no executable content is fetched for Viewer Wishes.
+pub fn download_wishes_catalog(cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, String> {
+    let (status, data) = winhttp_client::https_get_bytes(
+        "https://raw.githubusercontent.com/WaGi-Coding/tiktok-gift-ids/main/gift-ids.json",
+        None,
+        Some(cancel),
+        |_| {},
+    )?;
+    if status != 200 {
+        return Err(format!("Gift catalog download failed (HTTP {status})"));
+    }
+    Ok(data)
+}
 
 const SETTINGS_HOSTS: &[&str] = &[
     "https://webcast.tiktokv.com",
@@ -68,7 +119,6 @@ const EXCLUDED_TOP_EXT: &[&str] = &[".pdb", ".log", ".backup", ".zip", ".html", 
 
 const EXCLUDED_MEDIASDK_PLUGINS: &[&str] = &[
     "effect_universal_canvas_filter.dll",
-    "effect_universal_visual_filter.dll",
     "browser_visual_source.dll",
     "graffiti_visual_source.dll",
 ];
@@ -362,6 +412,7 @@ pub fn classify_engine_file(rel_slash: &str) -> Option<bool> {
         if sub.starts_with("ttlh_module/")
             || sub.starts_with("camera/")
             || sub.starts_with("mediasdk_v2/rtcsdk_res/")
+            || sub.starts_with("mediasdk_v2/libeffect/")
         {
             return Some(false);
         }
@@ -958,10 +1009,9 @@ mod tests {
             classify_engine_file("resources/app/electron/aisdk/a.dll"),
             None
         );
-        assert_eq!(
-            classify_engine_file("resources/app/electron/sdk/lib/MediaSDK_V2/libeffect/effect.dll"),
-            None
-        );
+        for path in [CAMERA_FILTER, CAMERA_EFFECT] {
+            assert_eq!(classify_engine_file(path), Some(false));
+        }
         assert_eq!(
             classify_engine_file(
                 "resources/app/electron/sdk/lib/MediaSDK_V2/plugins/effect_universal_canvas_filter.dll"

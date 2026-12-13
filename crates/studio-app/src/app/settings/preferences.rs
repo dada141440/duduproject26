@@ -14,10 +14,7 @@ impl StudioLiteApp {
         let mut check_engine_now = false;
         let mut install_engine_rel: Option<EngineReleaseInfo> = None;
         let mut cancel_engine_dl = false;
-        let mut install_mobile_cast_now = false;
-        let mut cancel_mobile_cast_dl = false;
-        let mut remove_mobile_cast_now = false;
-        let mut run_usb_driver_once = false;
+        let mut open_hub = false;
 
         show_studio_modal(
             ctx,
@@ -205,88 +202,19 @@ impl StudioLiteApp {
                                 ui.add_space(12.0);
                                 ui.separator();
                                 ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new("Optional: Mobile Casting (iOS & Android)")
-                                        .color(TEXT_PRIMARY)
-                                        .strong()
-                                        .size(12.5),
+                                ui.label(RichText::new("Optional features").strong());
+                                ui.small(
+                                    "Manage Viewer Wishes and Mobile Casting in Extension Hub.",
                                 );
-                                ui.label(
-                                    RichText::new(if self.mobile_cast_installed {
-                                        "Installed · Wired USB & Wireless AirPlay/Cast"
-                                    } else {
-                                        "Not installed (~6.5 MB optional pack)"
-                                    })
-                                    .color(if self.mobile_cast_installed {
-                                        Color32::from_rgb(34, 197, 132)
-                                    } else {
-                                        TEXT_SECONDARY
-                                    })
-                                    .size(11.5),
-                                );
-                                if let Some(prog) = &self.mobile_cast_progress {
-                                    let frac = if prog.total_bytes > 0 {
-                                        (prog.downloaded_bytes as f32 / prog.total_bytes as f32)
-                                            .clamp(0.0, 1.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    ui.add_space(4.0);
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .desired_width(ui.available_width())
-                                            .text(format!("{:.0}%", frac * 100.0)),
-                                    );
-                                }
-                                if !self.mobile_cast_status.is_empty() {
-                                    ui.label(
-                                        RichText::new(&self.mobile_cast_status)
-                                            .color(TEXT_MUTED)
-                                            .size(11.0),
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    if self.mobile_cast_inflight {
-                                        if ui.button("Cancel").clicked() {
-                                            cancel_mobile_cast_dl = true;
-                                        }
-                                    } else if self.mobile_cast_installed {
-                                        if ui
-                                            .add_enabled(
-                                                !self.is_live,
-                                                egui::Button::new("Install USB Driver (1x)"),
-                                            )
-                                            .on_hover_text(
-                                                "Run USB driver setup once (asks admin permission once so future launches do not prompt)",
-                                            )
-                                            .clicked()
-                                        {
-                                            run_usb_driver_once = true;
-                                        }
-                                        if ui
-                                            .add_enabled(!self.is_live, egui::Button::new("Remove"))
-                                            .clicked()
-                                        {
-                                            remove_mobile_cast_now = true;
-                                        }
-                                    } else if ui
-                                        .add_enabled(
-                                            !self.is_live
-                                                && !self.engine_download_inflight
-                                                && self.engine_standalone,
-                                            egui::Button::new(
-                                                RichText::new("Download (~6.5 MB)")
-                                                    .color(Color32::WHITE)
-                                                    .strong(),
-                                            )
-                                            .fill(OBS_BLUE_SELECTED),
-                                        )
-                                        .clicked()
-                                    {
-                                        install_mobile_cast_now = true;
-                                    }
-                                });
+                                open_hub = icon_label_button(
+                                    ui,
+                                    ObsIcon::CloudDownload,
+                                    "Open Extension Hub",
+                                    0.0,
+                                    26.0,
+                                    true,
+                                )
+                                .clicked();
                             }
                             SettingsTab::Output => {
                                 ui.label(RichText::new("Streaming").strong().size(12.5));
@@ -739,32 +667,10 @@ impl StudioLiteApp {
         if let Some(rel) = install_engine_rel {
             self.start_engine_cdn_install(rel, ctx);
         }
-        if cancel_mobile_cast_dl {
-            self.mobile_cast_cancel.store(true, Ordering::SeqCst);
-        }
-        if install_mobile_cast_now {
-            self.start_mobile_cast_download(ctx);
-        }
-        if run_usb_driver_once {
-            self.mobile_cast_status = "Opening USB driver setup (1x)...".into();
-            let root = self.project_root.clone();
-            let tx = self.tx.clone();
-            thread::spawn(move || {
-                if let Err(err) = run_mobile_cast_usb_driver_once(&root) {
-                    let _ = tx.send(WorkerMsg::Error(err));
-                }
-            });
-        }
-        if remove_mobile_cast_now {
-            match uninstall_mobile_casting(&self.project_root) {
-                Ok(()) => {
-                    self.mobile_cast_installed = false;
-                    self.mobile_cast_status = "Mobile Casting removed".into();
-                }
-                Err(e) => {
-                    self.mobile_cast_status = e;
-                }
-            }
+        if open_hub {
+            self.hub.open = true;
+            open = false;
+            self.save_profile();
         }
         if changed_canvas {
             self.mark_scene_dirty();

@@ -81,7 +81,7 @@ impl StudioLiteApp {
             self.error_banner = Some("Studio is still starting.".into());
             return;
         };
-        let prog_layers = flatten_scene_layers(&self.profile.scenes, self.program_scene_idx_safe());
+        let prog_layers = self.available_layers(self.program_scene_idx_safe());
         if !prog_layers.iter().any(|l| l.visible) {
             self.error_banner = Some("Add a visible source before recording.".into());
             return;
@@ -197,7 +197,7 @@ impl StudioLiteApp {
             .map(|s| s.id.clone())
             .unwrap_or_else(|| format!("scene_{prog_idx}"));
         let transition_json = self.transition_bridge_json();
-        let flat_live_layers = flatten_scene_layers(&self.profile.scenes, prog_idx);
+        let flat_live_layers = self.available_layers(prog_idx);
         let layers_json: Vec<Value> = flat_live_layers
             .iter()
             .map(ObsLayer::to_bridge_json)
@@ -671,6 +671,10 @@ impl StudioLiteApp {
                         .or_else(|| ping["version"].as_str().map(str::to_string));
                     self.check_staged_runtime_version_guard(bridge_ready_ver.as_deref());
                     self.bridge = Some(client);
+                    if !self.wish_session.cache_misses.is_empty() {
+                        self.wish_session.cache_misses.clear();
+                        self.invalidate_visible_wishes();
+                    }
                     if let Some(auth_val) = auth {
                         self.apply_auth_json(&auth_val);
                     }
@@ -747,6 +751,7 @@ impl StudioLiteApp {
                     self.populate_defaults_if_first_run();
                     self.trigger_scene_sync();
                 }
+                WorkerMsg::GiftsLoaded(scope, gifts) => self.accept_gifts(scope, gifts),
                 WorkerMsg::GameTagsLoaded(tags) => {
                     self.game_tags_fetched_session = true;
                     if !tags.is_empty() {
@@ -1078,6 +1083,7 @@ impl StudioLiteApp {
                     self.health_drop_delta = 0;
                     self.avatar_failed.clear();
                     self.live_feed.reset_for_new_room();
+                    self.reset_wishes();
                     self.start_live_im_feed(room_id);
                     self.fetch_boost_cards(false);
                 }
@@ -1125,6 +1131,15 @@ impl StudioLiteApp {
                         self.error_banner = Some(err);
                     }
                 }
+                WorkerMsg::GiftCacheMiss(url) => {
+                    // A disk miss before BridgeReady isn't a failed network request.
+                    self.avatar_pending.remove(&url);
+                    if self.bridge.is_some() {
+                        self.wish_image_ready(&url);
+                    } else {
+                        self.wish_session.cache_misses.insert(url);
+                    }
+                }
                 WorkerMsg::AvatarLoaded { url, image } => {
                     self.avatar_pending.remove(&url);
                     if let Some(img) = image {
@@ -1145,6 +1160,7 @@ impl StudioLiteApp {
                         let tex_name = format!("live_avatar_{}", self.avatar_tex_seq);
                         let tex = ctx.load_texture(tex_name, img, TextureOptions::LINEAR);
                         self.avatar_textures.insert(url.clone(), tex);
+                        self.wish_image_ready(&url);
                         if self
                             .active_alert
                             .as_ref()
@@ -1238,8 +1254,9 @@ impl StudioLiteApp {
                                     .or(Some(ver.clone()));
                             self.engine_standalone =
                                 is_standalone_runtime_ready(&self.project_root);
-                            self.mobile_cast_installed =
-                                is_mobile_casting_installed(&self.project_root);
+                            let present = is_mobile_casting_installed(&self.project_root);
+                            self.mobile_cast_installed &= present;
+                            self.hub.mobile_pending = present && !self.mobile_cast_installed;
                             self.engine_bootstrap_open = false;
                             self.engine_update_info = None;
                             if !self.check_staged_runtime_version_guard(None) {
@@ -1268,6 +1285,11 @@ impl StudioLiteApp {
                         }
                     }
                 }
+                WorkerMsg::WishesInstalled(result) => {
+                    self.hub.wishes_busy = false;
+                    self.hub.wishes_pending = result.is_ok();
+                    self.hub.message = result.err().unwrap_or_default();
+                }
                 WorkerMsg::MobileCastProgress(prog) => {
                     self.mobile_cast_status = prog.stage.clone();
                     self.mobile_cast_progress = Some(prog);
@@ -1276,11 +1298,14 @@ impl StudioLiteApp {
                     self.mobile_cast_inflight = false;
                     self.mobile_cast_progress = None;
                     match res {
-                        Ok(files) => {
-                            self.mobile_cast_installed =
+                        Ok(_) => {
+                            self.hub.mobile_pending =
                                 is_mobile_casting_installed(&self.project_root);
-                            self.mobile_cast_status =
-                                format!("Installed ({files} files) · iOS & Android ready");
+                            self.mobile_cast_status = if self.hub.mobile_pending {
+                                String::new()
+                            } else {
+                                "Incomplete download. Try again.".into()
+                            };
                         }
                         Err(err) => {
                             self.mobile_cast_status = err;
@@ -1333,6 +1358,7 @@ impl StudioLiteApp {
                     let host_uid = self.uid.clone();
                     let prev_len = self.live_feed.items.len();
                     let added = self.live_feed.ingest_im_events(&data, &host_uid);
+                    self.receive_wishes(&data);
                     // Visual & audio alerts only fire when at least one visible Alert Box source
                     // exists in the active scene with that event kind enabled.
                     let mut allow_follow = false;
@@ -1392,6 +1418,24 @@ impl StudioLiteApp {
                                 &self.profile.live_feed_settings,
                             );
                         }
+                    }
+                } else if evt == "bridge.warn" && data["stage"] == "createVisual" {
+                    if let Some(layer) = self
+                        .profile
+                        .scenes
+                        .iter()
+                        .flat_map(|s| &s.layers)
+                        .find(|l| Some(l.id.as_str()) == data["layerId"].as_str())
+                    {
+                        let hint = if layer.kind == LayerKind::Camera {
+                            data["message"]
+                                .as_str()
+                                .unwrap_or("Camera unavailable")
+                                .trim_start_matches("Error: ")
+                        } else {
+                            "Open Properties and select the source again."
+                        };
+                        self.error_banner = Some(format!("Cannot capture {}: {hint}", layer.name));
                     }
                 } else if evt == "browser.status" {
                     let layer_id = data["layerId"].as_str().unwrap_or("").trim();
@@ -1754,7 +1798,7 @@ impl StudioLiteApp {
                     }
                 }
 
-                if self.show_canvas_grid {
+                if self.profile.show_canvas_grid {
                     let grid_stroke =
                         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
                     let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
@@ -1831,10 +1875,10 @@ impl StudioLiteApp {
                         ppp,
                     );
                     painter.rect_filled(prog_stage, CornerRadius::ZERO, BG_CANVAS);
-                    let prog_stage_empty =
-                        flatten_scene_layers(&self.profile.scenes, self.program_scene_idx_safe())
-                            .iter()
-                            .all(|l| !l.visible || !l.kind.is_visual_renderable());
+                    let prog_stage_empty = self
+                        .available_layers(self.program_scene_idx_safe())
+                        .iter()
+                        .all(|l| !l.visible || !l.kind.is_visual_renderable());
                     let mut prog_transition_drawn = false;
                     let mut clear_prog_transition = false;
                     if let Some(tr) = &mut self.active_transition
@@ -1982,7 +2026,7 @@ impl StudioLiteApp {
                             .active_scene()
                             .layers
                             .iter()
-                            .find(|l| &l.id == sel_id && l.visible && !l.locked)
+                            .find(|l| &l.id == sel_id && l.visible)
                     {
                         let lr = canvas_to_screen_rect(
                             stage_rect,
@@ -1993,7 +2037,9 @@ impl StudioLiteApp {
                             sel_layer.width,
                             sel_layer.height,
                         );
-                        if let Some(handle) = hit_test_handles(lr, pos, 9.0) {
+                        if let Some(handle) = hit_test_handles(lr, pos, 9.0)
+                            && sel_layer.allows_drag(handle)
+                        {
                             started_drag = Some((sel_layer.id.clone(), handle));
                         }
                     }
@@ -2064,7 +2110,7 @@ impl StudioLiteApp {
                             .scenes
                             .get_mut(self.profile.active_scene_idx)
                             .and_then(|s| s.layers.iter_mut().find(|l| l.id == target_id))
-                            && !l.locked
+                            && l.allows_drag(handle)
                         {
                             guides = apply_drag_step(raw, l, handle, delta_canvas, cw, ch, 12.0);
                             updated_clone = Some(l.clone());
@@ -2120,8 +2166,8 @@ impl StudioLiteApp {
                             StrokeKind::Outside,
                         );
 
-                        if !layer.locked {
-                            for (_, hp) in handle_positions(lr) {
+                        for (handle, hp) in handle_positions(lr) {
+                            if layer.allows_drag(handle) {
                                 let hrect = Rect::from_center_size(hp, Vec2::splat(8.0));
                                 painter.rect_filled(hrect, CornerRadius::same(1), Color32::WHITE);
                                 painter.rect_stroke(
@@ -2186,22 +2232,33 @@ impl StudioLiteApp {
                     }
                 }
 
-                if !stage_empty && self.active_drag.is_none() {
-                    let has_vflt_clip = !self.visual_filter_clipboard.is_empty();
-                    let menu_target = self.selected_layer_id.as_ref().and_then(|id| {
+                if self.active_drag.is_none() {
+                    let mut source = None;
+                    let mut edit = None;
+                    vp_resp.context_menu(|ui| {
                         let layers = &self.active_scene().layers;
-                        let pos = layers.iter().position(|l| &l.id == id)?;
-                        Some((layers[pos].clone(), pos + 1 < layers.len(), pos > 0))
+                        if let Some(id) = &self.selected_layer_id
+                            && let Some(pos) = layers.iter().position(|l| &l.id == id)
+                        {
+                            if let Some(action) = layer_menu_items(
+                                ui,
+                                &layers[pos],
+                                pos + 1 < layers.len(),
+                                pos > 0,
+                                !self.visual_filter_clipboard.is_empty(),
+                                &self.profile.hotkeys,
+                            ) {
+                                edit = Some((id.clone(), action));
+                            }
+                        } else {
+                            source = sources_add_popup_menu(ui, |k| self.source_available(k));
+                        }
                     });
-                    let mut menu_action = None;
-                    if let Some((layer, can_up, can_down)) = &menu_target {
-                        vp_resp.context_menu(|ui| {
-                            menu_action =
-                                layer_menu_items(ui, layer, *can_up, *can_down, has_vflt_clip);
-                        });
+                    if let Some((id, action)) = edit {
+                        self.apply_layer_action(&id, action);
                     }
-                    if let (Some(action), Some((layer, _, _))) = (menu_action, menu_target) {
-                        self.apply_layer_action(&layer.id, action);
+                    if let Some(choice) = source {
+                        self.choose_source(choice);
                     }
                 }
 
@@ -2449,40 +2506,7 @@ impl StudioLiteApp {
                         if is_visual {
                             if bar_w >= 930.0 {
                                 ui.separator();
-                                ui.label(RichText::new("X").color(TEXT_MUTED).size(11.0));
-                                modified |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut layer.x)
-                                            .speed(2.0)
-                                            .fixed_decimals(0),
-                                    )
-                                    .changed();
-                                ui.label(RichText::new("Y").color(TEXT_MUTED).size(11.0));
-                                modified |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut layer.y)
-                                            .speed(2.0)
-                                            .fixed_decimals(0),
-                                    )
-                                    .changed();
-                                ui.label(RichText::new("W").color(TEXT_MUTED).size(11.0));
-                                modified |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut layer.width)
-                                            .range(32.0..=7680.0)
-                                            .speed(2.0)
-                                            .fixed_decimals(0),
-                                    )
-                                    .changed();
-                                ui.label(RichText::new("H").color(TEXT_MUTED).size(11.0));
-                                modified |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut layer.height)
-                                            .range(32.0..=7680.0)
-                                            .speed(2.0)
-                                            .fixed_decimals(0),
-                                    )
-                                    .changed();
+                                modified |= transform_fields(ui, layer, 4);
                             } else {
                                 ui.menu_button(RichText::new("Pos").size(11.5), |ui| {
                                     ui.set_min_width(150.0);
@@ -2490,52 +2514,7 @@ impl StudioLiteApp {
                                         .num_columns(2)
                                         .spacing([8.0, 5.0])
                                         .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("X").color(TEXT_MUTED).size(11.5),
-                                            );
-                                            modified |= ui
-                                                .add(
-                                                    egui::DragValue::new(&mut layer.x)
-                                                        .speed(2.0)
-                                                        .fixed_decimals(0),
-                                                )
-                                                .changed();
-                                            ui.end_row();
-                                            ui.label(
-                                                RichText::new("Y").color(TEXT_MUTED).size(11.5),
-                                            );
-                                            modified |= ui
-                                                .add(
-                                                    egui::DragValue::new(&mut layer.y)
-                                                        .speed(2.0)
-                                                        .fixed_decimals(0),
-                                                )
-                                                .changed();
-                                            ui.end_row();
-                                            ui.label(
-                                                RichText::new("W").color(TEXT_MUTED).size(11.5),
-                                            );
-                                            modified |= ui
-                                                .add(
-                                                    egui::DragValue::new(&mut layer.width)
-                                                        .range(32.0..=7680.0)
-                                                        .speed(2.0)
-                                                        .fixed_decimals(0),
-                                                )
-                                                .changed();
-                                            ui.end_row();
-                                            ui.label(
-                                                RichText::new("H").color(TEXT_MUTED).size(11.5),
-                                            );
-                                            modified |= ui
-                                                .add(
-                                                    egui::DragValue::new(&mut layer.height)
-                                                        .range(32.0..=7680.0)
-                                                        .speed(2.0)
-                                                        .fixed_decimals(0),
-                                                )
-                                                .changed();
-                                            ui.end_row();
+                                            modified |= transform_fields(ui, layer, 1);
                                         });
                                 });
                             }
@@ -2548,7 +2527,8 @@ impl StudioLiteApp {
                                     .rev()
                                 {
                                     if ui
-                                        .add(
+                                        .add_enabled(
+                                            action.enabled_for(layer),
                                             egui::Button::new(RichText::new(*lbl).size(11.5))
                                                 .min_size(Vec2::new(0.0, DOCK_BUTTON_H)),
                                         )

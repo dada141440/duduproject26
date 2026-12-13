@@ -169,7 +169,8 @@ test('createWebcastImCodec round-trips gzipped PushFrame, ack/hb frames, and Cha
     repeat_end: 0,
     group_id: 'grp_9',
     user: { id: '77', nickname: 'Nadia', display_id: 'nadia_live' },
-    gift: { id: '5655', name: 'Rose', diamond_count: 1, combo: true },
+    gift: { id: '5655', name: 'Rose', diamond_count: 1, combo: true,
+      image: { url_list: ['https://p16-sign-sg.tiktokcdn.com/rose.png'] } },
   }).finish();
 
   const followBuf = codec.SocialMessage.encode({
@@ -261,6 +262,7 @@ test('createWebcastImCodec round-trips gzipped PushFrame, ack/hb frames, and Cha
   assert.equal(norm.events[0].fanTier, 'IV');
   assert.equal(norm.events[1].kind, 'gift');
   assert.equal(norm.events[1].giftName, 'Rose');
+  assert.equal(norm.events[1].giftIcon, 'https://p16-sign-sg.tiktokcdn.com/rose.png');
   assert.equal(norm.events[1].count, 5);
   assert.equal(norm.events[1].diamonds, 5);
   assert.equal(norm.events[2].kind, 'follow');
@@ -394,6 +396,21 @@ test('selectPreferredImageUrl prefers JPEG/PNG over WebP/HEIC and preserves sign
   assert.equal(mixed[3], 'https://p16-sign-sg.tiktokcdn.com/avt/f.gif?sig=6');
   assert.equal(mixed[4], 'https://p16-sign-sg.tiktokcdn.com/avt/b.avif?sig=2');
   assert.equal(mixed[5], 'https://p16-sign-sg.tiktokcdn.com/avt/a.heic?sig=1');
+});
+
+test('catalog uses the current room, retains distinct same-name Gifts and drops duplicate IDs', async () => {
+  const createHandlers = require('../app/rpc/feed');
+  const roomId = '7634219819388228373';
+  const url = 'https://p16-webcast.tiktokcdn.com/new.webp';
+  const handlers = createHandlers({selectPreferredImageUrl, state: {webcastBaseUrl: 'https://webcast.tiktokv.com'},
+    ttFetchJson: async (endpoint) => {
+      assert.equal(endpoint, `https://webcast.tiktokv.com/webcast/gift/list/?room_id=${roomId}`);
+      return {status_code:0, data:{gifts:[{id:1,name:'Same',diamond_count:20},
+        {id_str:'300000', name:'Same',diamond_count:2,image:{url_list:[url]}},
+        {id:1,name:'Repeat'}, null]}};
+    }});
+  assert.deepEqual(await handlers['webcast.getGifts']({roomId}),[
+    {id:'300000',name:'Same',coins:2,icon:url},{id:'1',name:'Same',coins:20,icon:''}]);
 });
 
 test('im.fetchAvatar decodes AVIF/WebP via offscreen Chromium canvas fallback and redacts failure warnings', async () => {

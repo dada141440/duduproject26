@@ -11,6 +11,7 @@ pub enum ObsIcon {
     Plus,
     Trash,
     Gear,
+    CloudDownload,
     Up,
     Down,
     ChevronRight,
@@ -44,10 +45,11 @@ pub enum ObsIcon {
 
 impl ObsIcon {
     #[cfg(test)]
-    pub const ALL: [ObsIcon; 32] = [
+    pub const ALL: [ObsIcon; 33] = [
         Self::Plus,
         Self::Trash,
         Self::Gear,
+        Self::CloudDownload,
         Self::Up,
         Self::Down,
         Self::ChevronRight,
@@ -87,7 +89,7 @@ impl ObsIcon {
             LayerKind::Camera => Self::Camera,
             LayerKind::MobileCast => Self::Phone,
             LayerKind::Browser => Self::Browser,
-            LayerKind::AlertBox => Self::AlertBox,
+            LayerKind::AlertBox | LayerKind::ViewerWishes => Self::AlertBox,
             LayerKind::Image => Self::Image,
             LayerKind::ImageSlideshow => Self::Slideshow,
             LayerKind::Media => Self::Media,
@@ -520,6 +522,16 @@ fn eval_icon_sdf(icon: ObsIcon, x: f32, y: f32) -> IconSample {
             let b2 = sd_segment(p, Pt(0.0, -0.38), Pt(0.0, 0.38), 0.096);
             let b3 = sd_segment(p, Pt(0.36, -0.26), Pt(0.36, 0.26), 0.096);
             IconSample::with_fill(border.min(b1).min(b2).min(b3), outer)
+        }
+        ObsIcon::CloudDownload => {
+            let crown = sd_circle(p, Pt(-0.12, -0.14), 0.55);
+            let shoulder = sd_circle(p, Pt(0.42, 0.01), 0.35);
+            let base = sd_segment(p, Pt(-0.53, 0.20), Pt(0.53, 0.20), 0.40);
+            let cloud = op_smooth_union(crown, shoulder, 0.08).min(base);
+            // Cut the arrow out so it stays legible in both the menu and title bar.
+            let stem = sd_segment(p, Pt(0.0, -0.32), Pt(0.0, 0.25), 0.105);
+            let head = sd_segment(Pt(x.abs(), y), Pt(0.0, 0.30), Pt(0.28, 0.02), 0.105);
+            IconSample::fg_only(op_sub(cloud, stem.min(head)))
         }
         ObsIcon::Refresh => {
             // Bold 277-degree clockwise circular arrow + solid tangential triangle head at top-right

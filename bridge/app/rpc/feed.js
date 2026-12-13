@@ -11,6 +11,7 @@ module.exports = function createFeedRpcHandlers(ctx) {
     liveIm,
     nativeImage,
     redactUrl,
+    selectPreferredImageUrl,
     sendEvent,
     state,
     ttFetchJson,
@@ -140,6 +141,25 @@ module.exports = function createFeedRpcHandlers(ctx) {
   'im.stop': async () => {
     liveIm.stop();
     return { ok: true };
+  },
+
+  'webcast.getGifts': async ({ roomId = '' } = {}) => {
+    const url = new URL('/webcast/gift/list/', state.webcastBaseUrl);
+    url.searchParams.set('room_id', String(roomId || '0'));
+    const response = await ttFetchJson(url.href, { timeoutMs: 12000 });
+    if (Number(response?.status_code) !== 0 || !Array.isArray(response.data?.gifts)) {
+      throw new Error('TikTok Gift catalog unavailable');
+    }
+    const gifts = new Map();
+    for (const g of response.data.gifts) {
+      const id = String(g?.id_str || g?.id || '').trim();
+      const name = String(g?.name || '').trim();
+      if (!/^\d+$/.test(id) || id === '0' || !name || gifts.has(id)) continue;
+      const price = Number(g.diamond_count ?? g.diamondCount);
+      gifts.set(id, { id, name, coins: Number.isSafeInteger(price) && price >= 0 ? price : 0,
+        icon: selectPreferredImageUrl(g.image, g.icon, g.gift_image) });
+    }
+    return [...gifts.values()].sort((a,b) => a.coins - b.coins);
   },
 
   'im.fetchAvatar': async (params) => {

@@ -29,6 +29,10 @@ function ensureProtoJsonPathOrSkip(t) {
   if (fs.existsSync(protoPath)) {
     return protoPath;
   }
+  if (process.env.TTL_PROJECT_ROOT) {
+    const staged = path.join(process.env.TTL_PROJECT_ROOT, '.runtime', 'resources', 'app', 'proto', 'mediasdk_proto.json');
+    if (fs.existsSync(staged)) return staged;
+  }
   const bundlePath = findMainBundlePath();
   if (!bundlePath) {
     t.skip(

@@ -70,6 +70,8 @@ pub(in crate::app) fn spawn_preview_worker(
         .spawn(move || {
             set_current_thread_below_normal();
             let mut last_mediasdk_snap = Instant::now() - Duration::from_secs(10);
+            let mut sdk_preview_gen = None;
+            let mut sdk_program_gen = None;
             let mut last_preview_sig: Option<(u64, usize, usize, u64)> = None;
             let mut last_program_sig: Option<(u64, usize, usize, u64)> = None;
             type BoundsCacheVal = ((i32, i32, i32, i32), (u32, u32, u32, u32, u32, u32));
@@ -81,13 +83,8 @@ pub(in crate::app) fn spawn_preview_worker(
                     .unwrap_or((1280, 720));
 
                 let mut frame_img = None;
-                let local_res = if job.has_camera_or_media
-                    && !job.is_dragging
-                    && !job.studio_mode
-                    && job.client_opt.is_some()
-                {
-                    None
-                } else if let Ok(mut guard) = cache.lock() {
+                let compose = || {
+                    let mut guard = cache.lock().ok()?;
                     compose_local_obs_preview(
                         job.canvas_w,
                         job.canvas_h,
@@ -97,16 +94,20 @@ pub(in crate::app) fn spawn_preview_worker(
                         job.fast_scale || job.is_dragging,
                         Some(job.userdata_dir.as_path()),
                     )
-                } else {
-                    None
                 };
+                // The local GDI compositor has no camera, video or phone frames. Switching
+                // to it during a drag drops those sources even when the SDK is still healthy.
+                let prefer_sdk =
+                    job.has_camera_or_media && !job.studio_mode && job.client_opt.is_some();
+                let local_res = if prefer_sdk { None } else { compose() };
 
-                // MediaSDK GPU-to-disk snapshot is only a fallback for camera/media/mobile-cast
-                // or occluded windows where local GDI capture failed. During active mouse drag,
-                // skip slow disk JPEG round-trips so moving/resizing sources stays fluid at 60 FPS.
-                let snap_cooldown_ms = if job.has_camera_or_media { 16 } else { 33 };
-                let snap_cooldown_ok = !job.is_dragging
-                    && (job.allow_mediasdk_snapshot || job.has_camera_or_media)
+                let snap_cooldown_ms = if prefer_sdk && !job.is_dragging {
+                    16
+                } else {
+                    33
+                };
+                let snap_cooldown_ok = (prefer_sdk
+                    || (!job.is_dragging && job.allow_mediasdk_snapshot))
                     && last_mediasdk_snap.elapsed() >= Duration::from_millis(snap_cooldown_ms);
                 let should_query_mediasdk = snap_cooldown_ok
                     && !job.studio_mode
@@ -123,7 +124,7 @@ pub(in crate::app) fn spawn_preview_worker(
                     if let Ok(snap) = client.call(
                         "mediasdk.capturePreviewFrame",
                         json!({ "maxWidth": snap_w, "maxHeight": snap_h, "jpegQuality": 65 }),
-                        Duration::from_millis(1200),
+                        Duration::from_millis(2200),
                     ) && snap["ok"].as_bool().unwrap_or(false)
                         && let Some(p) = snap["path"].as_str()
                     {
@@ -132,23 +133,40 @@ pub(in crate::app) fn spawn_preview_worker(
                     }
                 }
 
-                if frame_img.is_none()
-                    && let Some(res) = local_res
-                    && (job.is_dragging
-                        || !res.needs_mediasdk_fallback
-                        || !job.has_mediasdk_capture_layer
-                        || job.studio_mode)
+                // Keep a successful SDK frame between snapshots, but never drop a valid
+                // local composition when capture fails or the scene generation changes.
+                if frame_img.is_some() {
+                    sdk_preview_gen = Some(job.preview_gen);
+                } else if should_query_mediasdk
+                    || sdk_preview_gen != Some(job.preview_gen)
+                    || (job.is_dragging && !prefer_sdk)
+                    || job.studio_mode
+                    || job.client_opt.is_none()
+                    || !job.allow_mediasdk_snapshot && !prefer_sdk
+                    || local_res
+                        .as_ref()
+                        .is_some_and(|r| !r.needs_mediasdk_fallback)
                 {
-                    frame_img = Some(res.image);
+                    sdk_preview_gen = None;
+                    frame_img = local_res.or_else(compose).map(|r| r.image);
                 }
 
                 let mut sent_any = false;
                 if let Some(p_layers) = job.prog_layers {
                     let mut prog_img = None;
-                    if job.allow_mediasdk_snapshot
-                        && last_mediasdk_snap.elapsed() >= Duration::from_millis(300)
+                    let has_video = p_layers.iter().any(|l| {
+                        l.visible
+                            && matches!(
+                                l.kind,
+                                LayerKind::Camera | LayerKind::Media | LayerKind::MobileCast
+                            )
+                    });
+                    if (job.allow_mediasdk_snapshot || has_video)
+                        && last_mediasdk_snap.elapsed()
+                            >= Duration::from_millis(if has_video { 33 } else { 300 })
                         && let Some(client) = &job.client_opt
                     {
+                        sdk_program_gen = None;
                         last_mediasdk_snap = Instant::now();
                         if let Ok(snap) = client.call(
                             "mediasdk.capturePreviewFrame",
@@ -161,7 +179,11 @@ pub(in crate::app) fn spawn_preview_worker(
                                 load_image_file_to_color_image(Path::new(p), job.target_phys_size);
                         }
                     }
-                    if prog_img.is_none()
+                    if prog_img.is_some() {
+                        sdk_program_gen = Some(job.program_gen);
+                    } else if (sdk_program_gen != Some(job.program_gen)
+                        || job.client_opt.is_none()
+                        || !(job.allow_mediasdk_snapshot || has_video))
                         && let Ok(mut guard) = cache.lock()
                         && let Some(res) = compose_local_obs_preview(
                             job.canvas_w,
@@ -262,6 +284,69 @@ pub(in crate::app) fn spawn_preview_worker(
     job_tx
 }
 
+#[test]
+fn unavailable_capture_does_not_freeze_or_discard_other_sources() {
+    let (tx, rx) = mpsc::channel();
+    let mut cache = PreviewImageCache::default();
+    cache.put_original(
+        "mem://visible".into(),
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([7, 210, 60, 255])),
+    );
+    let worker = spawn_preview_worker(
+        Arc::new(std::sync::Mutex::new(cache)),
+        Arc::new(AtomicBool::new(false)),
+        tx,
+        egui::Context::default(),
+    );
+    for (generation, visible) in [(1, true), (2, false), (3, true)] {
+        let layers = vec![
+            ObsLayer {
+                kind: LayerKind::Window,
+                payload: json!({"hwnd":"0"}),
+                ..Default::default()
+            },
+            ObsLayer {
+                kind: LayerKind::Image,
+                image_path: "mem://visible".into(),
+                visible,
+                ..Default::default()
+            },
+        ];
+        worker
+            .send(PreviewJob {
+                preview_gen: generation,
+                program_gen: 0,
+                canvas_w: 160,
+                canvas_h: 90,
+                target_phys_size: Some((160, 90)),
+                userdata_dir: PathBuf::new(),
+                studio_mode: false,
+                layers,
+                prog_layers: None,
+                has_camera_or_media: false,
+                has_mediasdk_capture_layer: true,
+                allow_mediasdk_snapshot: true,
+                fast_scale: true,
+                is_dragging: false,
+                client_opt: None,
+            })
+            .unwrap();
+        let WorkerMsg::PreviewFrameReady { scene_gen, image } =
+            rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected a newly composed frame");
+        };
+        assert_eq!(scene_gen, generation);
+        assert_eq!(
+            image.pixels[0].to_array(),
+            if visible {
+                [7, 210, 60, 255]
+            } else {
+                [11, 13, 17, 255]
+            }
+        );
+    }
+}
 pub(in crate::app) fn spawn_audio_peaks_worker(
     inflight: Arc<AtomicBool>,
     tx: mpsc::Sender<WorkerMsg>,
@@ -307,11 +392,61 @@ pub(in crate::app) fn spawn_audio_peaks_worker(
     req_tx
 }
 
+pub(in crate::app) struct ImageRequest {
+    pub client: Option<Arc<BridgeClient>>,
+    pub url: String,
+    pub fallbacks: Vec<String>,
+    pub gift_cache: Option<PathBuf>,
+}
+
+fn cached_gift(
+    cache: &Path,
+    url: &str,
+    fetch: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<ColorImage> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    // Renewed signatures on the same CDN asset must not force another download.
+    let mut hash = DefaultHasher::new();
+    url.split('?').next()?.hash(&mut hash);
+    let file = cache.join(format!("{:016x}.img", hash.finish()));
+    if let Ok(bytes) = std::fs::read(&file)
+        && let Some(image) = decode_avatar_bytes_to_color_image(&bytes)
+    {
+        return Some(image);
+    }
+    let bytes = fetch()?;
+    let image = decode_avatar_bytes_to_color_image(&bytes)?;
+    if std::fs::create_dir_all(cache).is_ok() {
+        let _ = std::fs::write(file, bytes);
+    }
+    Some(image)
+}
+
+#[test]
+fn gift_cache_skips_download_on_reopen_and_does_not_cache_invalid_images() {
+    let dir = std::env::temp_dir().join(next_unique_id("gift_cache"));
+    let url = "https://p16-webcast.tiktokcdn.com/img/rose.webp";
+    assert!(cached_gift(&dir, url, || Some(vec![0, 1, 2])).is_none());
+    assert!(!dir.exists());
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(3, 3, image::Rgba([7, 30, 45, 255]))
+        .write_to(&mut bytes, image::ImageFormat::WebP)
+        .unwrap();
+    let first = cached_gift(&dir, url, || Some(bytes.into_inner())).unwrap();
+    let offline = cached_gift(&dir, &format!("{url}?expires=123"), || {
+        panic!("already cached")
+    })
+    .unwrap();
+    assert_eq!(first.pixels, offline.pixels);
+    assert_eq!(offline.pixels[0].to_array(), [7, 30, 45, 255]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 pub(in crate::app) fn spawn_avatar_worker(
     tx: mpsc::Sender<WorkerMsg>,
     egui_ctx: egui::Context,
-) -> mpsc::SyncSender<(Arc<BridgeClient>, String, Vec<String>)> {
-    let (req_tx, req_rx) = mpsc::sync_channel::<(Arc<BridgeClient>, String, Vec<String>)>(96);
+) -> mpsc::SyncSender<ImageRequest> {
+    let (req_tx, req_rx) = mpsc::sync_channel::<ImageRequest>(96);
     let shared_rx = Arc::new(std::sync::Mutex::new(req_rx));
     for idx in 0..3 {
         let worker_rx = Arc::clone(&shared_rx);
@@ -326,21 +461,40 @@ pub(in crate::app) fn spawn_avatar_worker(
                         Ok(guard) => guard.recv().ok(),
                         Err(_) => None,
                     };
-                    let Some((client, url, fallback_urls)) = next_item else {
+                    let Some(ImageRequest {
+                        client,
+                        url,
+                        fallbacks,
+                        gift_cache,
+                    }) = next_item
+                    else {
                         break;
                     };
-                    let image = client
-                        .call(
-                            "im.fetchAvatar",
-                            json!({ "url": url, "fallbackUrls": fallback_urls }),
-                            Duration::from_millis(12_000),
-                        )
-                        .ok()
-                        .filter(|res| res["ok"].as_bool().unwrap_or(false))
-                        .and_then(|res| res["pngBase64"].as_str().map(str::to_string))
-                        .and_then(|b64| decode_base64_bytes(&b64))
-                        .and_then(|bytes| decode_avatar_bytes_to_color_image(&bytes));
-                    let _ = worker_tx.send(WorkerMsg::AvatarLoaded { url, image });
+                    let fetch = || {
+                        let res = client
+                            .as_ref()?
+                            .call(
+                                "im.fetchAvatar",
+                                json!({"url":url,"fallbackUrls":fallbacks}),
+                                Duration::from_millis(12_000),
+                            )
+                            .ok()?;
+                        if !res["ok"].as_bool()? {
+                            return None;
+                        }
+                        decode_base64_bytes(res["pngBase64"].as_str()?)
+                    };
+                    let image = if let Some(cache) = gift_cache {
+                        cached_gift(&cache, &url, fetch)
+                    } else {
+                        fetch().and_then(|bytes| decode_avatar_bytes_to_color_image(&bytes))
+                    };
+                    let response = if client.is_none() && image.is_none() {
+                        WorkerMsg::GiftCacheMiss(url)
+                    } else {
+                        WorkerMsg::AvatarLoaded { url, image }
+                    };
+                    let _ = worker_tx.send(response);
                     worker_ctx.request_repaint();
                 }
             });

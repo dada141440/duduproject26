@@ -6,11 +6,67 @@ mod preferences;
 mod source_edit;
 mod sources;
 
+fn camera_privacy_hint(ui: &mut egui::Ui) {
+    ui.add(egui::Label::new(RichText::new("Camera light on but showing a crossed-out camera? Check the lens shutter and camera privacy key. Close Lite before testing in Windows Camera.").size(11.5).color(TEXT_SECONDARY)).wrap());
+}
+
+fn mobile_connection_mode(ui: &mut egui::Ui, proto: &mut u8, width: f32) -> bool {
+    let modes = [
+        "Android Wireless",
+        "iOS Wireless (AirPlay)",
+        "Android Wired (USB)",
+        "iOS Wired (USB)",
+    ];
+    let prev = *proto;
+    egui::ComboBox::from_id_salt("mobile_cast_protocol")
+        .selected_text(
+            modes
+                .get(*proto as usize)
+                .copied()
+                .unwrap_or("Select a mode"),
+        )
+        .width(width)
+        .show_ui(ui, |ui| {
+            for id in [1, 3, 0, 2] {
+                ui.selectable_value(proto, id, modes[id as usize]);
+            }
+        });
+    let help = match *proto {
+        0 => {
+            "Use the same Wi-Fi as this PC. In TikTok, tap + > LIVE Studio > Cast > Wireless cast, then select this receiver."
+        }
+        2 => {
+            "Use a USB data cable. In TikTok, tap + > LIVE Studio > Cast > Wired cast and approve the connection. For the USB driver, open Settings > Stream."
+        }
+        1 => {
+            "Connect to the same Wi-Fi, then open Screen Mirroring in Control Center and select this receiver."
+        }
+        _ => "Connect with a USB data cable, unlock the iPhone and trust this PC when prompted.",
+    };
+    ui.add(egui::Label::new(RichText::new(help).color(TEXT_SECONDARY).size(11.5)).wrap());
+    *proto != prev
+}
+
 impl StudioLiteApp {
     pub(in crate::app) fn ui_modals(&mut self, ctx: &egui::Context) {
+        let editing = self
+            .edit_source_layer_id
+            .as_ref()
+            .and_then(|id| self.active_scene().layers.iter().find(|l| &l.id == id))
+            .map(|l| l.kind);
+        if editing.is_some_and(|kind| !self.source_available(kind))
+            || (self.show_add_source_modal && !self.source_available(self.add_source_kind))
+        {
+            self.edit_source_layer_id = None;
+            self.show_add_source_modal = false;
+            self.hub.open = true;
+        }
+        self.ui_extension_hub(ctx);
         self.ui_modal_account_and_qr(ctx);
-        self.ui_modal_add_source(ctx);
-        self.ui_modal_edit_source(ctx);
+        if !self.ui_wish_dialog(ctx) {
+            self.ui_modal_add_source(ctx);
+            self.ui_modal_edit_source(ctx);
+        }
         self.ui_modal_source_filters(ctx);
         self.ui_modal_add_audio(ctx);
         self.ui_modal_edit_audio(ctx);

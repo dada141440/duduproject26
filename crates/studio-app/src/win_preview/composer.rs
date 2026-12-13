@@ -34,6 +34,74 @@ pub fn map_source_rect_for_dc_dpi(
     }
 }
 
+#[cfg(target_os = "windows")]
+fn monitor_region(
+    layer: &ObsLayer,
+    displays: &[win32_gdi::DesktopDisplay],
+) -> Option<(i32, i32, i32, i32)> {
+    // SDK rect.left/top can be zero on *every* output. Never guess the primary monitor.
+    let did = layer.payload["did"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&layer.source_key);
+    let (left, top, width, height) = displays
+        .iter()
+        .find(|d| d.id.eq_ignore_ascii_case(did))?
+        .bounds;
+    let (x, y, w, h) = compute_cropped_source_rect(
+        width,
+        height,
+        layer.source_width,
+        layer.source_height,
+        (
+            layer.crop_left,
+            layer.crop_top,
+            layer.crop_right,
+            layer.crop_bottom,
+        ),
+    );
+    Some((left + x, top + y, w, h))
+}
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn display_two_stays_bound_while_dragging_another_source() {
+    let displays = [
+        win32_gdi::DesktopDisplay {
+            id: "primary".into(),
+            name: "Display 1".into(),
+            bounds: (0, 0, 1920, 1080),
+        },
+        win32_gdi::DesktopDisplay {
+            id: "secondary".into(),
+            name: "Display 2".into(),
+            bounds: (-1920, 72, 1920, 1080),
+        },
+    ];
+    let mut display = ObsLayer {
+        kind: LayerKind::Monitor,
+        payload: json!({"did":"SECONDARY","index":0,"rect":{"left":0,"top":0}}),
+        source_width: 1920.0,
+        source_height: 1080.0,
+        crop_left: 20.0,
+        crop_top: 8.0,
+        ..Default::default()
+    };
+    for x in [0.0, 620.0, -25.0] {
+        display.x = x;
+        assert_eq!(
+            monitor_region(&display, &displays),
+            Some((-1900, 80, 1900, 1072))
+        );
+    }
+    assert_eq!(monitor_region(&display, &displays[..1]), None);
+    display.payload["did"] = json!("primary");
+    assert_eq!(
+        monitor_region(&display, &displays),
+        Some((20, 8, 1900, 1072))
+    );
+}
+
 pub fn compute_cropped_source_rect(
     buf_w: i32,
     buf_h: i32,
@@ -71,9 +139,6 @@ pub fn is_valid_print_window_bgra(bgra: &[u8], width: usize, height: usize) -> b
     if width == 0 || height == 0 || bgra.len() < expected_len {
         return false;
     }
-    if !bgra[..expected_len].iter().any(|&b| b != 0) {
-        return false;
-    }
 
     let x_start = (width * 15 / 100).min(width.saturating_sub(1));
     let x_end = (width * 85 / 100).max(x_start + 1).min(width);
@@ -85,6 +150,7 @@ pub fn is_valid_print_window_bgra(bgra: &[u8], width: usize, height: usize) -> b
 
     let mut total_sampled = 0usize;
     let mut white_sampled = 0usize;
+    let mut has_color = false;
     let mut y = y_start;
     while y < y_end {
         let row_offset = y * width;
@@ -95,6 +161,7 @@ pub fn is_valid_print_window_bgra(bgra: &[u8], width: usize, height: usize) -> b
             let g = bgra[idx + 1];
             let r = bgra[idx + 2];
             total_sampled += 1;
+            has_color |= r != 0 || g != 0 || b != 0;
             if r >= 252 && g >= 252 && b >= 252 {
                 white_sampled += 1;
             }
@@ -103,7 +170,7 @@ pub fn is_valid_print_window_bgra(bgra: &[u8], width: usize, height: usize) -> b
         y += step_y;
     }
 
-    !(total_sampled > 0 && (white_sampled as f64) / (total_sampled as f64) > 0.97)
+    has_color && white_sampled * 100 <= total_sampled * 97
 }
 
 pub struct LocalPreviewResult {
@@ -124,6 +191,8 @@ pub struct PreviewImageCache {
     gdi_primary: win32_gdi::GdiScratchDib,
     #[cfg(target_os = "windows")]
     gdi_window_full: win32_gdi::GdiScratchDib,
+    #[cfg(target_os = "windows")]
+    displays: Option<(std::time::Instant, Vec<win32_gdi::DesktopDisplay>)>,
 }
 
 /// Computes the tight non-transparent bounding box `(min_x, min_y, max_x_excl, max_y_excl)` of an
@@ -517,17 +586,25 @@ pub fn compose_local_obs_preview(
             LayerKind::Monitor => {
                 #[cfg(target_os = "windows")]
                 {
-                    let mon_x = layer.payload["rect"]["left"].as_f64().unwrap_or(0.0) as i32
-                        + layer.crop_left as i32;
-                    let mon_y = layer.payload["rect"]["top"].as_f64().unwrap_or(0.0) as i32
-                        + layer.crop_top as i32;
-                    let mon_w =
-                        (layer.source_width - layer.crop_left - layer.crop_right).max(16.0) as i32;
-                    let mon_h =
-                        (layer.source_height - layer.crop_top - layer.crop_bottom).max(16.0) as i32;
+                    if image_cache
+                        .displays
+                        .as_ref()
+                        .is_none_or(|(time, _)| time.elapsed() >= std::time::Duration::from_secs(2))
+                    {
+                        image_cache.displays =
+                            Some((std::time::Instant::now(), win32_gdi::desktop_displays()));
+                    }
+                    let Some(region) = image_cache
+                        .displays
+                        .as_ref()
+                        .and_then(|(_, displays)| monitor_region(layer, displays))
+                    else {
+                        needs_mediasdk_fallback = true;
+                        continue;
+                    };
                     let ok = win32_gdi::capture_desktop_region_into(
                         &mut image_cache.gdi_primary,
-                        (mon_x, mon_y, mon_w, mon_h),
+                        region,
                         dst_w as u32,
                         dst_h as u32,
                         fast_scale,
@@ -609,7 +686,8 @@ pub fn compose_local_obs_preview(
             | LayerKind::Text
             | LayerKind::ImageSlideshow
             | LayerKind::Browser
-            | LayerKind::AlertBox => {
+            | LayerKind::AlertBox
+            | LayerKind::ViewerWishes => {
                 let runtime_browser_path = if layer.kind == LayerKind::Browser {
                     userdata_dir.map(|dir| {
                         browser_frame_latest_path(dir, &layer.id)

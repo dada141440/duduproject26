@@ -63,6 +63,12 @@ pub struct ObsProfile {
     #[serde(default = "default_true")]
     pub show_live_feed: bool,
     #[serde(default)]
+    pub hidden_docks: [bool; 5],
+    #[serde(default = "default_true")]
+    pub download_gift_images: bool,
+    #[serde(default)]
+    pub show_canvas_grid: bool,
+    #[serde(default)]
     pub live_feed_settings: LiveFeedSettings,
     #[serde(default)]
     pub hotkeys: HotkeyMap,
@@ -103,6 +109,9 @@ impl Default for ObsProfile {
             record_bitrate_kbps: 0,
             eco_mode: false,
             show_live_feed: true,
+            hidden_docks: [false; 5],
+            download_gift_images: true,
+            show_canvas_grid: false,
             live_feed_settings: LiveFeedSettings::default(),
             hotkeys: HotkeyMap::default(),
         }
@@ -585,12 +594,10 @@ impl<T> UndoHistory<T> {
         Some(next)
     }
 
-    #[cfg(test)]
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
 
-    #[cfg(test)]
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }

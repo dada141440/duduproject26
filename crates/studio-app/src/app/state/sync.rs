@@ -31,6 +31,10 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn trigger_scene_sync(&mut self) {
+        // HardwareLoaded issues the first sync after listSources initializes MediaSDK.
+        if !self.mediasdk_ready {
+            return;
+        }
         let Some(client) = self.bridge.clone() else {
             return;
         };
@@ -52,7 +56,7 @@ impl StudioLiteApp {
             .map(|s| s.id.clone())
             .unwrap_or_else(|| format!("scene_{prog_idx}"));
         let transition_json = self.transition_bridge_json();
-        let flat_layers = flatten_scene_layers(&self.profile.scenes, prog_idx);
+        let flat_layers = self.available_layers(prog_idx);
         let layers_json: Vec<Value> = flat_layers.iter().map(ObsLayer::to_bridge_json).collect();
         let audios_json: Vec<Value> = self
             .profile
@@ -202,12 +206,9 @@ impl StudioLiteApp {
                 cadence.max_preview_dim,
             );
             let studio_mode = self.studio_mode;
-            let layers = flatten_scene_layers(&self.profile.scenes, self.profile.active_scene_idx);
+            let layers = self.available_layers(self.profile.active_scene_idx);
             let prog_layers = if studio_mode {
-                Some(flatten_scene_layers(
-                    &self.profile.scenes,
-                    self.program_scene_idx_safe(),
-                ))
+                Some(self.available_layers(self.program_scene_idx_safe()))
             } else {
                 None
             };
@@ -230,7 +231,9 @@ impl StudioLiteApp {
                             | LayerKind::Media
                     )
             });
-            let remote_ready = self.mediasdk_ready && !self.sync_inflight.load(Ordering::SeqCst);
+            let remote_ready = self.mediasdk_ready
+                && (self.studio_mode || !self.scene_dirty)
+                && !self.sync_inflight.load(Ordering::SeqCst);
             let client_opt = if remote_ready {
                 self.bridge.clone()
             } else {

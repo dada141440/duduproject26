@@ -315,24 +315,6 @@ pub(in crate::app) fn paint_telemetry_pill(ui: &mut egui::Ui, text: &str, text_c
     );
 }
 
-pub(in crate::app) fn compact_toggle_pill(
-    ui: &mut egui::Ui,
-    active: bool,
-    label: &str,
-) -> egui::Response {
-    let (bg, border, fg) = if active {
-        (BG_ROW_SELECTED, BORDER_SELECTED, TEXT_PRIMARY)
-    } else {
-        (BG_DOCK, BORDER_DOCK, TEXT_MUTED)
-    };
-    ui.add(
-        egui::Button::new(RichText::new(label).color(fg).size(12.0))
-            .fill(bg)
-            .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(CornerRadius::same(4)),
-    )
-}
-
 pub(in crate::app) fn text_input_focused(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.focused())
         .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
@@ -374,65 +356,86 @@ pub(in crate::app) fn layer_menu_items(
     can_move_up: bool,
     can_move_down: bool,
     has_filter_clipboard: bool,
+    hotkeys: &HotkeyMap,
 ) -> Option<LayerAction> {
-    ui.set_min_width(176.0);
-    let is_visual = layer.kind.is_visual_renderable();
-    let entries = [
-        ("Properties", "", true, LayerAction::Properties),
-        ("Filters", "", is_visual, LayerAction::Filters),
-        (
-            "Copy Filters",
-            "",
-            is_visual && !layer.filters.is_empty(),
-            LayerAction::CopyFilters,
-        ),
-        (
-            "Paste Filters",
-            "",
-            is_visual && has_filter_clipboard,
-            LayerAction::PasteFilters,
-        ),
-        ("Fit", "", is_visual, LayerAction::Fit),
-        ("Fill", "F", is_visual, LayerAction::Fill),
-        ("Stretch", "", is_visual, LayerAction::Stretch),
-        ("Center", "", is_visual, LayerAction::Center),
-        ("Duplicate", "Ctrl+D", true, LayerAction::Duplicate),
-        (
-            if layer.visible { "Hide" } else { "Show" },
-            "H",
-            true,
-            LayerAction::ToggleVisible,
-        ),
-        (
-            if layer.locked { "Unlock" } else { "Lock" },
-            "L",
-            true,
-            LayerAction::ToggleLock,
-        ),
-        ("Move Up", "", can_move_up, LayerAction::MoveUp),
-        ("Move Down", "", can_move_down, LayerAction::MoveDown),
-        ("Remove", "Del", true, LayerAction::Remove),
-    ];
+    use LayerAction::*;
+    ui.set_min_width(213.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    ui.spacing_mut().interact_size.y = 25.0;
+    let visual = layer.kind.is_visual_renderable();
     let mut picked = None;
-    for (label, shortcut, enabled, action) in entries {
-        if matches!(
-            action,
-            LayerAction::CopyFilters
-                | LayerAction::Fit
-                | LayerAction::Duplicate
-                | LayerAction::MoveUp
-                | LayerAction::Remove
-        ) {
-            ui.separator();
-        }
-        let btn = egui::Button::new(RichText::new(label).size(12.0))
-            .shortcut_text(RichText::new(shortcut).size(11.0).color(TEXT_MUTED))
-            .min_size(Vec2::new(0.0, DOCK_BUTTON_H));
-        if ui.add_enabled(enabled, btn).clicked() {
+    let mut item = |ui: &mut egui::Ui, label: &str, action: LayerAction, enabled: bool| {
+        let binding = match action {
+            Duplicate => hotkeys.get(HotkeyAction::DuplicateSource),
+            ToggleVisible => hotkeys.get(HotkeyAction::ToggleSourceVisible),
+            ToggleLock => hotkeys.get(HotkeyAction::ToggleSourceLock),
+            Remove => hotkeys.get(HotkeyAction::RemoveSource),
+            Fill => hotkeys.get(HotkeyAction::FillSource),
+            _ => None,
+        };
+        if menu_command(ui, label, enabled && action.enabled_for(layer), binding) {
             picked = Some(action);
-            ui.close_menu();
         }
-    }
+    };
+    item(ui, "Properties...", Properties, true);
+    item(ui, "Filters...", Filters, visual);
+    item(
+        ui,
+        "Copy Filters",
+        CopyFilters,
+        visual && !layer.filters.is_empty(),
+    );
+    item(
+        ui,
+        "Paste Filters",
+        PasteFilters,
+        visual && has_filter_clipboard,
+    );
+    ui.separator();
+    ui.add_enabled_ui(visual, |ui| {
+        ui.menu_button("Transform", |ui| {
+            ui.set_min_width(190.0);
+            for ((_, label), action) in TRANSFORM_BAR_BUTTONS.into_iter().zip(TRANSFORM_BAR_ACTIONS)
+            {
+                item(ui, label, action, true);
+            }
+        });
+    });
+    ui.menu_button("Order", |ui| {
+        ui.set_min_width(140.0);
+        item(ui, "Move Up", MoveUp, can_move_up);
+        item(ui, "Move Down", MoveDown, can_move_down);
+    });
+    ui.separator();
+    item(ui, "Duplicate", Duplicate, true);
+    item(
+        ui,
+        if layer.visible { "Hide" } else { "Show" },
+        ToggleVisible,
+        true,
+    );
+    item(
+        ui,
+        if layer.locked {
+            "Unlock Position"
+        } else {
+            "Lock Position"
+        },
+        ToggleLock,
+        true,
+    );
+    item(
+        ui,
+        if layer.ratio_locked {
+            "Unlock Aspect Ratio"
+        } else {
+            "Lock Aspect Ratio"
+        },
+        ToggleRatioLock,
+        visual,
+    );
+    ui.separator();
+    item(ui, "Remove", Remove, true);
     picked
 }
 

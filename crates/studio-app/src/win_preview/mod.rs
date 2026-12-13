@@ -137,6 +137,8 @@ mod tests {
         let h = 120usize;
         let zero_buf = vec![0u8; w * h * 4];
         assert!(!is_valid_print_window_bgra(&zero_buf, w, h));
+        let opaque_black = [0, 0, 0, 255].repeat(w * h);
+        assert!(!is_valid_print_window_bgra(&opaque_black, w, h));
 
         let mut white_swapchain = vec![255u8; w * h * 4];
         for y in 0..12 {
@@ -205,6 +207,40 @@ mod tests {
         .expect("fallback preview result");
         assert_eq!(res.image.size, [960, 540]);
         assert!(res.needs_mediasdk_fallback);
+    }
+
+    #[test]
+    fn hiding_a_capture_restores_the_underlying_image_and_clears_the_last_frame() {
+        let mut cache = PreviewImageCache::default();
+        cache.put_original(
+            "mem://base".into(),
+            RgbaImage::from_pixel(64, 64, Rgba([10, 200, 120, 255])),
+        );
+        let mut layers = [
+            ObsLayer {
+                kind: LayerKind::Image,
+                image_path: "mem://base".into(),
+                ..Default::default()
+            },
+            ObsLayer {
+                kind: LayerKind::Camera,
+                ..Default::default()
+            },
+        ];
+        let mut render = |layers: &[ObsLayer]| {
+            compose_local_obs_preview(1920, 1080, layers, &mut cache, Some((160, 90)), true, None)
+                .unwrap()
+        };
+        assert!(render(&layers).needs_mediasdk_fallback);
+        layers[1].visible = false;
+        let frame = render(&layers);
+        assert!(!frame.needs_mediasdk_fallback);
+        assert_eq!(frame.image.pixels[0].to_array(), [10, 200, 120, 255]);
+        layers[0].visible = false;
+        assert_eq!(
+            render(&layers).image.pixels[0].to_array(),
+            [11, 13, 17, 255]
+        );
     }
 
     #[test]

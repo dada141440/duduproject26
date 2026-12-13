@@ -86,6 +86,7 @@ impl StudioLiteApp {
                 ui.separator();
 
                 match layer.kind {
+                    LayerKind::ViewerWishes => unreachable!("Viewer Wishes has its own editor"),
                     LayerKind::Monitor => {
                         let cur_lbl = catalog_snapshot
                             .monitors
@@ -198,6 +199,8 @@ impl StudioLiteApp {
                                     }
                                 }
                             });
+                        ui.small("The closest mode supported by your camera will be used.");
+                        camera_privacy_hint(ui);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Resolution").color(TEXT_SECONDARY).size(12.0));
                             if ui
@@ -663,32 +666,12 @@ impl StudioLiteApp {
                             .and_then(Value::as_str)
                             .unwrap_or("TikTok LIVE Studio Lite")
                             .to_string();
-                        let modes: [(u8, &str); 4] = [
-                            (1, "iOS Wireless (AirPlay)"),
-                            (3, "iOS Wired (USB)"),
-                            (0, "Android Wireless"),
-                            (2, "Android Wired (USB)"),
-                        ];
-                        let cur_lbl = modes
-                            .iter()
-                            .find(|(p, _)| *p == cur_proto)
-                            .map_or("iOS Wireless (AirPlay)", |(_, l)| *l);
                         ui.label(
                             RichText::new("Connection Mode")
                                 .color(TEXT_SECONDARY)
                                 .size(12.0),
                         );
-                        let mut changed = false;
-                        egui::ComboBox::from_id_salt("edit_mobile_proto_combo")
-                            .selected_text(cur_lbl)
-                            .width(360.0)
-                            .show_ui(ui, |ui| {
-                                for (pid, lbl) in modes {
-                                    if ui.selectable_value(&mut cur_proto, pid, lbl).changed() {
-                                        changed = true;
-                                    }
-                                }
-                            });
+                        let mut changed = mobile_connection_mode(ui, &mut cur_proto, 360.0);
                         ui.label(
                             RichText::new("Cast Receiver Name")
                                 .color(TEXT_SECONDARY)
@@ -984,38 +967,17 @@ impl StudioLiteApp {
                 ui.label(RichText::new("Transform & Crop").strong().size(12.5));
                 let mut t_mod = false;
                 let mut crop_mod = false;
+                ui.horizontal(|ui| {
+                    t_mod |= ui.checkbox(&mut layer.locked, "Lock position").changed();
+                    t_mod |= ui
+                        .checkbox(&mut layer.ratio_locked, "Lock aspect ratio")
+                        .changed();
+                });
                 egui::Grid::new("crop_transform_grid")
                     .num_columns(4)
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("X");
-                        t_mod |= ui
-                            .add(egui::DragValue::new(&mut layer.x).fixed_decimals(0))
-                            .changed();
-                        ui.label("Y");
-                        t_mod |= ui
-                            .add(egui::DragValue::new(&mut layer.y).fixed_decimals(0))
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Width");
-                        t_mod |= ui
-                            .add(
-                                egui::DragValue::new(&mut layer.width)
-                                    .range(32.0..=7680.0)
-                                    .fixed_decimals(0),
-                            )
-                            .changed();
-                        ui.label("Height");
-                        t_mod |= ui
-                            .add(
-                                egui::DragValue::new(&mut layer.height)
-                                    .range(32.0..=7680.0)
-                                    .fixed_decimals(0),
-                            )
-                            .changed();
-                        ui.end_row();
-
+                        t_mod |= transform_fields(ui, layer, 2);
                         ui.label("Crop Left");
                         crop_mod |= ui
                             .add(

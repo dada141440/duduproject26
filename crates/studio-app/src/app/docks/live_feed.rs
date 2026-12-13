@@ -1322,7 +1322,12 @@ impl StudioLiteApp {
                 if self.avatar_pending.insert(url.clone())
                     && self
                         .avatar_worker_tx
-                        .try_send((Arc::clone(&client), url.clone(), fallbacks))
+                        .try_send(ImageRequest {
+                            client: Some(Arc::clone(&client)),
+                            url: url.clone(),
+                            fallbacks,
+                            gift_cache: None,
+                        })
                         .is_err()
                 {
                     self.avatar_pending.remove(&url);
@@ -1349,10 +1354,7 @@ impl StudioLiteApp {
             ));
         }
         if toggle_popout {
-            self.live_feed_popped_out = !self.live_feed_popped_out;
-            self.live_feed_settings_open = false;
-            self.live_feed_applied_transparency = None;
-            self.live_feed_popout_icon_applied = false;
+            self.toggle_feed_popout();
         }
     }
 }

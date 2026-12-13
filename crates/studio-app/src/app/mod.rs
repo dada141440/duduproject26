@@ -19,11 +19,11 @@ use crate::obs_model::{
     effective_preview_target_size, egui_key_to_token, filter_game_tags, flatten_scene_layers,
     format_boost_duration, format_boost_expiry, format_compact_count, go_live_blocker,
     handle_positions, hit_test_handles, is_live_stream_genuinely_stressed, layer_display_name,
-    linear_gain_to_db_label, link_health, match_game_tag, maybe_build_auto_app_audio,
-    migrate_audio_defaults, move_item, nudge_layer, parse_boost_cards, parse_game_tags,
-    parse_hardware_catalog, parse_json_i64, parse_json_id, parse_scene_collection_with_assets,
-    parse_synced_layers, reset_layer_crop_preserving_visual_position,
-    resolve_audio_channel_device_label, resolve_streamlabs_manifest_name,
+    linear_gain_to_db_label, link_health, match_game_tag, migrate_audio_defaults, move_item,
+    nudge_layer, parse_boost_cards, parse_game_tags, parse_hardware_catalog, parse_json_i64,
+    parse_json_id, parse_scene_collection_with_assets, parse_synced_layers,
+    reset_layer_crop_preserving_visual_position, resolve_audio_channel_device_label,
+    resolve_streamlabs_manifest_name,
 };
 use crate::obs_widgets::{
     AddSourceChoice, AudioMenuAction, OBS_BLUE_ACCENT, OBS_BLUE_SELECTED, audio_dots_menu_items,
@@ -80,9 +80,44 @@ use studio_core::session_import::{
 mod docks;
 mod hotkeys;
 mod login;
+mod menu;
+use menu::menu_command;
+mod downloads;
+use downloads::ExtensionHub;
 mod settings;
 mod state;
 mod studio_mode;
+mod wishes;
+use crate::obs_model::ViewerWish;
+use wishes::{WishEditor, WishSession};
+
+fn transform_fields(ui: &mut egui::Ui, layer: &mut ObsLayer, per_row: usize) -> bool {
+    let (mut w, mut h) = (layer.width, layer.height);
+    let mut changed = false;
+    for (i, (label, value)) in [
+        ("X", &mut layer.x),
+        ("Y", &mut layer.y),
+        ("W", &mut w),
+        ("H", &mut h),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.label(RichText::new(label).color(TEXT_MUTED).size(11.5));
+        let mut drag = egui::DragValue::new(value).speed(2.0).fixed_decimals(0);
+        if i >= 2 {
+            drag = drag.range(32.0..=7680.0).clamp_existing_to_range(false);
+        }
+        changed |= ui.add_enabled(i >= 2 || !layer.locked, drag).changed();
+        if per_row < 4 && (i + 1) % per_row == 0 {
+            ui.end_row();
+        }
+    }
+    if changed {
+        layer.resize_by(w - layer.width, h - layer.height, 7680.0);
+    }
+    changed
+}
 
 pub(crate) use docks::configure_studio_theme;
 use docks::{
@@ -131,6 +166,7 @@ impl eframe::App for StudioLiteApp {
 
         self.drain_worker_messages(ctx);
         self.tick_alert_box_layers();
+        self.tick_wishes();
         self.poll_qr_if_needed();
 
         let (minimized, focused) = ctx.input(|i| {
@@ -162,6 +198,9 @@ impl eframe::App for StudioLiteApp {
             self.program_preview_texture = None;
             self.active_transition = None;
             if !self.preview_buffers_trimmed {
+                // Dropped textures must be uploaded again even if the scene is static.
+                self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+                self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
                 if let Ok(mut guard) = self.local_image_cache.lock() {
                     guard.trim_memory();
                 }
@@ -179,6 +218,7 @@ impl eframe::App for StudioLiteApp {
             ctx.request_repaint_after(Duration::from_millis(ms));
         }
 
+        self.ui_menu_bar(ctx);
         self.ui_bottom_status_bar(ctx);
         self.ui_obs_docks(ctx);
         self.ui_live_feed_dock(ctx);
@@ -205,7 +245,9 @@ impl eframe::App for StudioLiteApp {
                 && boost_ready
                 && avatars_ready
                 && elapsed >= Duration::from_secs(6);
-            if ready || elapsed >= Duration::from_secs(45) {
+            let offline_ready = std::env::var_os("TTL_OFFLINE_SCREENSHOT").is_some()
+                && elapsed >= Duration::from_secs(2);
+            if ready || offline_ready || elapsed >= Duration::from_secs(45) {
                 self.auto_screenshot_requested = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
                 ctx.request_repaint();
@@ -222,6 +264,12 @@ impl eframe::App for StudioLiteApp {
         }
         if let Some(client) = self.bridge.take() {
             client.shutdown();
+        }
+        if self.hub.restart
+            && let Err(err) =
+                std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())
+        {
+            eprintln!("Restart failed: {err}. Reopen Studio Lite manually.");
         }
     }
 }

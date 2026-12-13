@@ -31,124 +31,138 @@ pub enum AddSourceChoice {
     Audio(AudioChannelKind),
 }
 
-/// Renders a clean, OBS-style `+` popup menu for Sources grouped by workflow
-/// (Capture at top, Media/Overlay, Audio, Group).
-pub fn sources_add_popup_menu(ui: &mut egui::Ui) -> Option<AddSourceChoice> {
-    ui.set_min_width(232.0);
-    let entries: [Option<(ObsIcon, &str, AddSourceChoice)>; 18] = [
-        Some((
-            ObsIcon::Monitor,
-            "Display Capture",
-            AddSourceChoice::Layer(LayerKind::Monitor),
-        )),
-        Some((
-            ObsIcon::Game,
-            "Game Capture",
-            AddSourceChoice::Layer(LayerKind::Game),
-        )),
-        Some((
-            ObsIcon::Window,
-            "Window Capture",
-            AddSourceChoice::Layer(LayerKind::Window),
-        )),
-        Some((
-            ObsIcon::Camera,
-            "Video Capture Device",
-            AddSourceChoice::Layer(LayerKind::Camera),
-        )),
-        Some((
-            ObsIcon::Phone,
-            "Mobile Cast (iOS / Android)",
-            AddSourceChoice::Layer(LayerKind::MobileCast),
-        )),
-        Some((
-            ObsIcon::Browser,
-            "Browser",
-            AddSourceChoice::Layer(LayerKind::Browser),
-        )),
-        Some((
-            ObsIcon::AlertBox,
-            "Alert Box (Follow / Gift / Share)",
-            AddSourceChoice::Layer(LayerKind::AlertBox),
-        )),
-        None,
-        Some((
-            ObsIcon::Image,
-            "Image",
-            AddSourceChoice::Layer(LayerKind::Image),
-        )),
-        Some((
-            ObsIcon::Media,
-            "Media Source",
-            AddSourceChoice::Layer(LayerKind::Media),
-        )),
-        Some((
-            ObsIcon::Text,
-            "Text (GDI+)",
-            AddSourceChoice::Layer(LayerKind::Text),
-        )),
-        Some((
-            ObsIcon::Color,
-            "Color Source",
-            AddSourceChoice::Layer(LayerKind::Color),
-        )),
-        None,
-        Some((
-            ObsIcon::Mic,
-            "Audio Input Capture",
-            AddSourceChoice::Audio(AudioChannelKind::Mic),
-        )),
-        Some((
-            ObsIcon::SpeakerOn,
-            "Audio Output Capture",
-            AddSourceChoice::Audio(AudioChannelKind::Speaker),
-        )),
-        Some((
-            ObsIcon::AppAudio,
-            "App Audio Capture",
-            AddSourceChoice::Audio(AudioChannelKind::App),
-        )),
-        None,
-        Some((
-            ObsIcon::Group,
-            "Group",
-            AddSourceChoice::Layer(LayerKind::Group),
-        )),
+pub fn sources_add_popup_menu(
+    ui: &mut egui::Ui,
+    available: impl Fn(LayerKind) -> bool,
+) -> Option<AddSourceChoice> {
+    use AddSourceChoice::{Audio, Layer};
+    use LayerKind::*;
+    const GROUPS: &[(&str, &[AddSourceChoice])] = &[
+        (
+            "CAPTURE",
+            &[
+                Layer(Monitor),
+                Layer(Game),
+                Layer(Window),
+                Layer(Camera),
+                Layer(MobileCast),
+            ],
+        ),
+        (
+            "MEDIA",
+            &[
+                Layer(Browser),
+                Layer(Image),
+                Layer(ImageSlideshow),
+                Layer(Media),
+                Layer(Text),
+                Layer(Color),
+            ],
+        ),
+        ("LIVE WIDGETS", &[Layer(AlertBox), Layer(ViewerWishes)]),
+        (
+            "AUDIO",
+            &[
+                Audio(AudioChannelKind::Mic),
+                Audio(AudioChannelKind::Speaker),
+                Audio(AudioChannelKind::App),
+            ],
+        ),
+        ("ORGANIZE", &[Layer(Group), Layer(NestedScene)]),
     ];
-
+    let id = ui.make_persistent_id("source_search");
+    let frame = ui.ctx().cumulative_pass_nr();
+    let (last, mut query) = ui
+        .data_mut(|d| d.remove_temp::<(u64, String)>(id))
+        .unwrap_or_default();
+    if last + 1 < frame {
+        query.clear();
+    }
+    ui.set_width(258.0);
+    ui.spacing_mut().item_spacing.y = 1.0;
+    ui.add(
+        egui::TextEdit::singleline(&mut query)
+            .hint_text("Search sources...")
+            .desired_width(f32::INFINITY),
+    );
     let mut picked = None;
-    for entry in entries {
-        let Some((icon, label, choice)) = entry else {
-            ui.separator();
-            continue;
-        };
-        let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
-        if resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(4), OBS_BLUE_SELECTED);
-        }
-        let icon_rect = Rect::from_min_size(
-            Pos2::new(rect.min.x + 8.0, rect.center().y - 9.0),
-            Vec2::splat(18.0),
-        );
-        let fg = if resp.hovered() {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(232, 237, 246)
-        };
-        paint_icon(ui.painter(), icon_rect, icon, fg);
-        ui.painter().text(
-            Pos2::new(rect.min.x + 33.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(12.5),
-            fg,
-        );
-        if resp.clicked() {
-            picked = Some(choice);
-            ui.close_menu();
-        }
+    let filter = query.trim().to_ascii_lowercase();
+    egui::ScrollArea::vertical()
+        .max_height(370.0)
+        .min_scrolled_height(370.0)
+        .show(ui, |ui| {
+            let mut any = false;
+            for &(section, items) in GROUPS {
+                let mut header = false;
+                for &choice in items {
+                    if let Layer(kind) = choice
+                        && !available(kind)
+                    {
+                        continue;
+                    }
+                    let (icon, label) = match choice {
+                        Layer(k) => (ObsIcon::for_layer(k), k.obs_name()),
+                        Audio(AudioChannelKind::Mic) => {
+                            (ObsIcon::Mic, "Audio Input Capture (Microphone)")
+                        }
+                        Audio(AudioChannelKind::Speaker) => {
+                            (ObsIcon::SpeakerOn, "Audio Output Capture (Desktop)")
+                        }
+                        Audio(AudioChannelKind::App) => (ObsIcon::AppAudio, "App Audio Capture"),
+                    };
+                    if !filter.is_empty()
+                        && !label.to_ascii_lowercase().contains(&filter)
+                        && !section.to_ascii_lowercase().contains(&filter)
+                    {
+                        continue;
+                    }
+                    if !header {
+                        ui.add_space(5.0);
+                        ui.label(
+                            egui::RichText::new(section)
+                                .size(10.5)
+                                .strong()
+                                .color(Color32::from_rgb(151, 175, 218)),
+                        );
+                        header = true;
+                        any = true;
+                    }
+                    let (r, resp) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
+                    if resp.hovered() || resp.has_focus() {
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(3), OBS_BLUE_SELECTED);
+                    }
+                    let fg = Color32::from_gray(236);
+                    paint_icon(
+                        ui.painter(),
+                        Rect::from_center_size(
+                            Pos2::new(r.left() + 14.0, r.center().y),
+                            Vec2::splat(16.0),
+                        ),
+                        icon,
+                        fg,
+                    );
+                    ui.painter().text(
+                        Pos2::new(r.left() + 30.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        label,
+                        FontId::proportional(12.5),
+                        fg,
+                    );
+                    if resp.clicked() {
+                        picked = Some(choice);
+                        ui.close_menu();
+                    }
+                }
+            }
+            if !any {
+                ui.add_space(8.0);
+                ui.weak("No matching sources");
+            }
+        });
+    if picked.is_none() {
+        ui.data_mut(|d| d.insert_temp(id, (frame, query)));
     }
     picked
 }
@@ -165,14 +179,14 @@ pub fn audio_dots_menu_items(
     let mut picked = None;
 
     let item = |ui: &mut egui::Ui, label: &str, enabled: bool, checked: Option<bool>| -> bool {
-        let text = match checked {
-            Some(true) => format!("[x]  {label}"),
-            Some(false) => format!("[ ]  {label}"),
-            None => label.to_string(),
+        let clicked = if let Some(mut on) = checked {
+            ui.add_enabled(enabled, egui::Checkbox::new(&mut on, label))
+                .changed()
+        } else {
+            let btn = egui::Button::new(egui::RichText::new(label).size(12.0))
+                .min_size(Vec2::new(ui.available_width(), 24.0));
+            ui.add_enabled(enabled, btn).clicked()
         };
-        let btn = egui::Button::new(egui::RichText::new(text).size(12.0))
-            .min_size(Vec2::new(ui.available_width(), 24.0));
-        let clicked = ui.add_enabled(enabled, btn).clicked();
         if clicked {
             ui.close_menu();
         }

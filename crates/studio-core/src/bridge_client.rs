@@ -291,7 +291,11 @@ pub fn runtime_needs_restage(project_root: &Path, source_dir: &Path) -> bool {
         return true;
     }
     // Upgrade legacy junction-based `.runtime` to full standalone once when local OG is available
-    if !is_standalone_flag || !is_standalone_runtime_ready(project_root) {
+    if !is_standalone_flag
+        || !is_standalone_runtime_ready(project_root)
+        || (!staged_dir.starts_with("cdn:")
+            && !crate::engine_updater::camera_support_ready(&project_root.join(".runtime")))
+    {
         return true;
     }
 
@@ -642,6 +646,10 @@ impl BridgeClient {
             return Err(ENGINE_NOT_INSTALLED_ERR.into());
         };
 
+        // Patch pre-camera standalone engines in place, without replacing the installed USB pack.
+        if let Err(err) = crate::engine_updater::repair_camera_support(project_root) {
+            eprintln!("Camera support unavailable: {err}");
+        }
         let userdata_dir = crate::session_import::resolve_userdata_dir(project_root);
         let current_path = std::env::var("PATH").unwrap_or_default();
         let merged_path = format!("{};{current_path}", path_extra.display());
@@ -1105,6 +1113,17 @@ mod tests {
         std::fs::write(rt_app.join("bridge.js"), b"js").unwrap();
         std::fs::write(rt_app.join("proto").join("mediasdk_proto.json"), b"{}").unwrap();
         std::fs::write(rt_sdk_lib.join("MediaSDK_Server.exe"), b"ms").unwrap();
+        let v2 = rt_sdk_lib.join("MediaSDK_V2");
+        std::fs::create_dir_all(v2.join("plugins")).unwrap();
+        std::fs::create_dir_all(v2.join("libeffect")).unwrap();
+        std::fs::write(
+            v2.join("plugins/effect_universal_visual_filter.dll"),
+            b"filter",
+        )
+        .unwrap();
+        assert!(!crate::engine_updater::camera_support_ready(&rt_root));
+        std::fs::write(v2.join("libeffect/effect.dll"), b"effect").unwrap();
+        assert!(crate::engine_updater::camera_support_ready(&rt_root));
         assert!(!is_standalone_runtime_ready(&proj));
         std::fs::write(rt_root.join("tt_crash_reporter_dylib.dll"), b"dll").unwrap();
         assert!(is_standalone_runtime_ready(&proj));

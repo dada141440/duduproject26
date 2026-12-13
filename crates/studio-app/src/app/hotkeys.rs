@@ -104,7 +104,7 @@ impl StudioLiteApp {
             return;
         }
 
-        if text_input_focused(ctx) {
+        if text_input_focused(ctx) || ctx.memory(|m| m.any_popup_open()) {
             return;
         }
         // A keyboard-focused button keeps arrow keys for focus movement.
@@ -134,7 +134,7 @@ impl StudioLiteApp {
                 if self.scene_rename_idx.is_some() {
                     continue;
                 }
-                if !self.close_top_modal() && !ctx.memory(|m| m.any_popup_open()) {
+                if !self.close_top_modal() {
                     self.selected_layer_id = None;
                 }
                 continue;
@@ -193,8 +193,7 @@ impl StudioLiteApp {
                     self.pending_confirm = Some(ConfirmAction::EndLive);
                 } else {
                     let engine_ready = self.bridge.as_ref().is_some_and(|b| b.is_connected());
-                    let prog_layers =
-                        flatten_scene_layers(&self.profile.scenes, self.program_scene_idx_safe());
+                    let prog_layers = self.available_layers(self.program_scene_idx_safe());
                     if go_live_blocker(
                         engine_ready,
                         self.busy_label.is_some(),
@@ -295,7 +294,13 @@ impl StudioLiteApp {
                     self.apply_layer_action(&id, LayerAction::Remove);
                 }
             }
-            HotkeyAction::RenameScene => self.begin_scene_rename(self.profile.active_scene_idx),
+            HotkeyAction::RenameScene => {
+                if self.profile.hidden_docks[0] {
+                    self.profile.hidden_docks[0] = false;
+                    self.save_profile();
+                }
+                self.begin_scene_rename(self.profile.active_scene_idx);
+            }
             HotkeyAction::Undo => self.undo(),
             HotkeyAction::Redo => self.redo(),
         }

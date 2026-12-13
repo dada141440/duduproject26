@@ -437,6 +437,9 @@ function buildSceneLayerSignature(layer) {
       normKind === 'browser' ? String((payload && payload.url) || (layer && layer.sourceKey) || '') : '',
     browserMuted: normKind === 'browser' ? Boolean(payload && payload.muted) : false,
     browserCss: normKind === 'browser' ? String((payload && payload.customCss) || '') : '',
+    cameraMode: normKind === 'camera'
+      ? [Number(layer.sourceWidth) || 1280, Number(layer.sourceHeight) || 720, Number(layer.cameraFps) || 30]
+      : undefined,
     browserDims:
       normKind === 'browser'
         ? `${Number(layer && layer.sourceWidth) || 800}x${Number(layer && layer.sourceHeight) || 600}@${Number(layer && layer.cameraFps) || 20}`
@@ -679,7 +682,20 @@ function shouldSkipStSurfaceRetry(
 // and renders on top). MediaSDK `ls_layout.ResetOrder` expects front-to-back (`visualIds[0]`
 // renders on top), so we reverse before sending.
 
+// MS_API_Initialize accepts only one startup dispatch per server. Keep the same promise
+// until preview setup finishes, including the interval after the native reply arrives.
+function createMediaSdkInitializer(start) {
+  let pending;
+  return (params) => {
+    if (!pending) {
+      pending = start(params).finally(() => { pending = undefined; });
+    }
+    return pending;
+  };
+}
+
 module.exports = {
+  createMediaSdkInitializer,
   createProtoCodec,
   dispatchRpcLine,
   verifyPipeHelloLine,

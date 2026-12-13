@@ -534,6 +534,7 @@ const WEBCAST_IM_PROTO_JSON = {
             },
             GiftStruct: {
               fields: {
+                image: { type: 'Image', id: 1 },
                 describe: { type: 'string', id: 2 },
                 id: { type: 'int64', id: 5 },
                 combo: { type: 'bool', id: 10 },
@@ -944,6 +945,7 @@ function createWebcastImCodec() {
             ...user,
             giftId,
             giftName,
+            giftIcon: selectPreferredImageUrl(gift.image),
             count: repeatCount,
             diamonds: diamondEach * repeatCount,
             repeatEnd: repeatEnd !== 0,

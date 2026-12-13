@@ -7,8 +7,6 @@ const BLOAT_EXCLUSIONS = Object.freeze([
   'AISDK_Client.node',
   'ggml-vulkan.dll',
   'onnxruntime.dll',
-  'libeffect',
-  'effect.dll',
   'static',
   'locales',
   'plugins',

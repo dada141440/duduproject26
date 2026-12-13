@@ -66,123 +66,20 @@ pub fn install_mobile_casting_from_cdn(
     });
     let check = check_latest_tiktok_engine(project_root)?;
     let release = check.latest;
-    if !is_allowed_tiktok_release_url(&release.url) {
-        return Err(format!("Refused non-TikTok release URL: {}", release.url));
-    }
-    validate_runtime_version(Some(&release.version))?;
-
-    let (st_pre, prefix) =
-        winhttp_client::https_get_bytes(&release.url, Some((0, 262_143)), Some(cancel), |_| {})?;
-    if st_pre != 206 && st_pre != 200 {
-        return Err(format!("TikTok CDN prefix probe failed (HTTP {st_pre})"));
-    }
-    let (hdr_abs_off, hdr_comp_len, hdr_compressed, db_abs_base, total_archive_len) =
-        find_nsis_firstheader(&prefix)?;
-
-    let (st_hdr, raw_hdr) = winhttp_client::https_get_bytes(
+    let pack = install_verified_pack(
+        &runtime_dir,
         &release.url,
-        Some((hdr_abs_off, hdr_abs_off + hdr_comp_len - 1)),
-        Some(cancel),
-        |_| {},
-    )?;
-    if st_hdr != 206 && st_hdr != 200 {
-        return Err(format!("TikTok CDN header fetch failed (HTTP {st_hdr})"));
-    }
-    let inflated_hdr = if hdr_compressed {
-        inflate_raw_deflate(&raw_hdr)?
-    } else {
-        raw_hdr
-    };
-    let manifest = parse_nsis_manifest_with_filter(
-        &inflated_hdr,
-        db_abs_base,
-        total_archive_len,
-        hdr_comp_len,
-        |p| classify_mobile_casting_file(p).then_some(false),
-    )?;
-    let md5_manifest = fetch_nsis_md5_manifest(
-        &release.url,
-        &inflated_hdr,
-        db_abs_base,
-        total_archive_len,
-        hdr_comp_len,
+        &release.version,
+        "Mobile Casting",
+        classify_mobile_casting_file,
         cancel,
+        &mut on_progress,
     )?;
-
-    let batches = coalesce_range_batches(&manifest, 192 * 1024, 12 * 1024 * 1024);
-    let total_batch_bytes: u64 = batches
-        .iter()
-        .map(|b| (b.abs_end_inclusive - b.abs_start) + 1)
-        .sum();
-    let files_total = manifest.files.len();
-    let mut downloaded_bytes: u64 = 0;
-    let mut files_done: usize = 0;
-    let mut verified_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(files_total);
-
-    for batch in &batches {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("Mobile Casting download cancelled".into());
-        }
-        let mut accum: u64 = 0;
-        let (status, chunk) = winhttp_client::https_get_bytes(
-            &release.url,
-            Some((batch.abs_start, batch.abs_end_inclusive)),
-            Some(cancel),
-            |n| {
-                downloaded_bytes += n as u64;
-                accum += n as u64;
-                if accum >= 128 * 1024 {
-                    accum = 0;
-                    on_progress(EngineDownloadProgress {
-                        stage: format!(
-                            "Downloading Mobile Casting ({:.1} / {:.1} MB)...",
-                            downloaded_bytes as f64 / (1024.0 * 1024.0),
-                            total_batch_bytes as f64 / (1024.0 * 1024.0)
-                        ),
-                        downloaded_bytes,
-                        total_bytes: total_batch_bytes,
-                        files_done,
-                        files_total,
-                    });
-                }
-            },
-        )?;
-        if status != 206 && status != 200 {
-            return Err(format!(
-                "TikTok CDN mobile casting download failed (HTTP {status})"
-            ));
-        }
-
-        for &fidx in &batch.file_indices {
-            let f = &manifest.files[fidx];
-            let entry_abs = manifest.db_abs_base + f.db_offset;
-            let rel_off = (entry_abs - batch.abs_start) as usize;
-            let file_bytes =
-                extract_and_verify_nsis_entry(&chunk, rel_off, f.comp_span, &f.rel_path)?;
-            // MD5 against the in-archive `md5.json` catches transport/decompression corruption,
-            // NOT publisher forgery (an attacker controlling the archive can regenerate `md5.json`).
-            // Cryptographic authenticity of all staged `.exe`/`.dll` binaries is enforced via
-            // Windows Authenticode right after extraction, BEFORE any binary is executed or committed.
-            md5_manifest.verify_file_bytes(&f.rel_path, &file_bytes)?;
-            verified_files.push((f.rel_path.clone(), file_bytes));
-            files_done += 1;
-        }
-    }
-
-    // Verify Windows Authenticode signatures fail-closed on EVERY `.exe` and `.dll` in the
-    // Mobile Casting payload BEFORE committing any file into `.runtime`.
-    on_progress(EngineDownloadProgress {
-        stage: "Verifying Mobile Casting digital signatures...".into(),
-        downloaded_bytes: total_batch_bytes,
-        total_bytes: total_batch_bytes,
-        files_done,
-        files_total,
-    });
-    let usb_driver_signer = verify_mobile_cast_binaries_authenticode(&verified_files)?;
-
-    // All Mobile Casting files passed NSIS size + MD5 + Authenticode verification; commit
-    // atomically via `*.tmp` and verify MD5 of any locked existing DLL before allowing it to stay.
-    commit_verified_mobile_cast_files(&runtime_dir, &verified_files, &md5_manifest)?;
+    let verified_files = pack.files;
+    let usb_driver_signer = pack.signer;
+    let total_batch_bytes = pack.bytes;
+    let files_done = verified_files.len();
+    let files_total = files_done;
 
     // Record per-file MD5 hashes and the already-verified USB driver Authenticode signer thumbprint
     // before parking zadig*.exe as `.disabled`, so on-demand driver launches verify offline without
@@ -225,6 +122,160 @@ pub fn install_mobile_casting_from_cdn(
         files_total,
     });
     Ok(files_done)
+}
+
+struct VerifiedPack {
+    files: Vec<(String, Vec<u8>)>,
+    bytes: u64,
+    signer: Option<String>,
+}
+
+pub(super) fn install_camera_files(rt: &Path, url: &str, version: &str) -> Result<(), String> {
+    install_verified_pack(
+        rt,
+        url,
+        version,
+        "Camera",
+        |path| {
+            let p = path.trim_start_matches('/').to_ascii_lowercase();
+            !p.contains("..")
+                && (p.eq_ignore_ascii_case(CAMERA_FILTER)
+                    || p.starts_with("resources/app/electron/sdk/lib/mediasdk_v2/libeffect/"))
+        },
+        &AtomicBool::new(false),
+        |_| {},
+    )?;
+    Ok(())
+}
+
+fn install_verified_pack(
+    runtime_dir: &Path,
+    url: &str,
+    version: &str,
+    name: &str,
+    keep: fn(&str) -> bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(EngineDownloadProgress),
+) -> Result<VerifiedPack, String> {
+    if !is_allowed_tiktok_release_url(url) {
+        return Err(format!("Refused non-TikTok release URL: {url}"));
+    }
+    validate_runtime_version(Some(version))?;
+    let (st_pre, prefix) =
+        winhttp_client::https_get_bytes(url, Some((0, 262_143)), Some(cancel), |_| {})?;
+    if st_pre != 206 && st_pre != 200 {
+        return Err(format!("TikTok CDN prefix probe failed (HTTP {st_pre})"));
+    }
+    let (hdr_abs_off, hdr_comp_len, hdr_compressed, db_abs_base, total_archive_len) =
+        find_nsis_firstheader(&prefix)?;
+
+    let (st_hdr, raw_hdr) = winhttp_client::https_get_bytes(
+        url,
+        Some((hdr_abs_off, hdr_abs_off + hdr_comp_len - 1)),
+        Some(cancel),
+        |_| {},
+    )?;
+    if st_hdr != 206 && st_hdr != 200 {
+        return Err(format!("TikTok CDN header fetch failed (HTTP {st_hdr})"));
+    }
+    let inflated_hdr = if hdr_compressed {
+        inflate_raw_deflate(&raw_hdr)?
+    } else {
+        raw_hdr
+    };
+    let manifest = parse_nsis_manifest_with_filter(
+        &inflated_hdr,
+        db_abs_base,
+        total_archive_len,
+        hdr_comp_len,
+        |p| keep(p).then_some(false),
+    )?;
+    let md5_manifest = fetch_nsis_md5_manifest(
+        url,
+        &inflated_hdr,
+        db_abs_base,
+        total_archive_len,
+        hdr_comp_len,
+        cancel,
+    )?;
+
+    let batches = coalesce_range_batches(&manifest, 192 * 1024, 12 * 1024 * 1024);
+    let total_batch_bytes: u64 = batches
+        .iter()
+        .map(|b| (b.abs_end_inclusive - b.abs_start) + 1)
+        .sum();
+    let files_total = manifest.files.len();
+    let mut downloaded_bytes: u64 = 0;
+    let mut files_done: usize = 0;
+    let mut verified_files: Vec<(String, Vec<u8>)> = Vec::with_capacity(files_total);
+
+    for batch in &batches {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(format!("{name} download cancelled"));
+        }
+        let mut accum: u64 = 0;
+        let (status, chunk) = winhttp_client::https_get_bytes(
+            url,
+            Some((batch.abs_start, batch.abs_end_inclusive)),
+            Some(cancel),
+            |n| {
+                downloaded_bytes += n as u64;
+                accum += n as u64;
+                if accum >= 128 * 1024 {
+                    accum = 0;
+                    on_progress(EngineDownloadProgress {
+                        stage: format!(
+                            "Downloading {name} ({:.1} / {:.1} MB)...",
+                            downloaded_bytes as f64 / (1024.0 * 1024.0),
+                            total_batch_bytes as f64 / (1024.0 * 1024.0)
+                        ),
+                        downloaded_bytes,
+                        total_bytes: total_batch_bytes,
+                        files_done,
+                        files_total,
+                    });
+                }
+            },
+        )?;
+        if status != 206 && status != 200 {
+            return Err(format!("TikTok CDN {name} download failed (HTTP {status})"));
+        }
+
+        for &fidx in &batch.file_indices {
+            let f = &manifest.files[fidx];
+            let entry_abs = manifest.db_abs_base + f.db_offset;
+            let rel_off = (entry_abs - batch.abs_start) as usize;
+            let file_bytes =
+                extract_and_verify_nsis_entry(&chunk, rel_off, f.comp_span, &f.rel_path)?;
+            // MD5 against the in-archive `md5.json` catches transport/decompression corruption,
+            // NOT publisher forgery (an attacker controlling the archive can regenerate `md5.json`).
+            // Cryptographic authenticity of all staged `.exe`/`.dll` binaries is enforced via
+            // Windows Authenticode right after extraction, BEFORE any binary is executed or committed.
+            md5_manifest.verify_file_bytes(&f.rel_path, &file_bytes)?;
+            verified_files.push((f.rel_path.clone(), file_bytes));
+            files_done += 1;
+        }
+    }
+
+    // Verify Windows Authenticode signatures fail-closed on EVERY `.exe` and `.dll` in the
+    // pack BEFORE committing any file into `.runtime`.
+    on_progress(EngineDownloadProgress {
+        stage: format!("Verifying {name} digital signatures..."),
+        downloaded_bytes: total_batch_bytes,
+        total_bytes: total_batch_bytes,
+        files_done,
+        files_total,
+    });
+    let usb_driver_signer = verify_mobile_cast_binaries_authenticode(&verified_files)?;
+
+    // All pack files passed NSIS size + MD5 + Authenticode verification; commit
+    // atomically via `*.tmp` and verify MD5 of any locked existing DLL before allowing it to stay.
+    commit_verified_mobile_cast_files(runtime_dir, &verified_files, &md5_manifest)?;
+    Ok(VerifiedPack {
+        files: verified_files,
+        bytes: total_batch_bytes,
+        signer: usb_driver_signer,
+    })
 }
 
 /// Verifies Windows Authenticode signatures fail-closed on every `.exe` and `.dll` in a

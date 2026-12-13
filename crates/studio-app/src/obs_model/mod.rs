@@ -129,6 +129,42 @@ mod tests {
     }
 
     #[test]
+    fn independent_locks_preserve_geometry_across_drag_and_reload() {
+        let mut l = ObsLayer {
+            width: 640.0,
+            height: 360.0,
+            x: 50.0,
+            y: 20.0,
+            ratio_locked: true,
+            ..Default::default()
+        };
+        apply_handle_drag(
+            &mut l,
+            DragHandle::Left,
+            Vec2::new(-160.0, 0.0),
+            1920.0,
+            1080.0,
+            0.0,
+        );
+        assert_eq!((l.x, l.width, l.height), (-110.0, 800.0, 450.0));
+        l.locked = true;
+        let mut l: ObsLayer = serde_json::from_value(serde_json::to_value(l).unwrap()).unwrap();
+        for handle in [DragHandle::MoveInside, DragHandle::TopLeft] {
+            apply_handle_drag(&mut l, handle, Vec2::splat(100.0), 1920.0, 1080.0, 0.0);
+        }
+        nudge_layer(&mut l, 1, 1, true);
+        l.center_on_canvas(1920.0, 1080.0);
+        l.stretch_to_canvas(1920.0, 1080.0);
+        assert_eq!((l.x, l.y, l.width, l.height), (-110.0, 20.0, 800.0, 450.0));
+        l.resize_by(0.0, -900.0, 7680.0);
+        assert!((l.height - 32.0).abs() < 0.001);
+        assert!((l.width / l.height - 16.0 / 9.0).abs() < 0.001);
+        l.ratio_locked = false;
+        l.resize_by(0.0, 100.0, 7680.0);
+        assert!((l.height - 132.0).abs() < 0.001 && l.width < 60.0);
+    }
+
+    #[test]
     fn profile_deserializes_legacy_json_and_persists_cached_account() {
         let mut legacy = serde_json::to_value(ObsProfile::default()).expect("to_value");
         if let Some(obj) = legacy.as_object_mut() {
@@ -415,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn app_audio_auto_add_binds_process_dedupes_exe_and_respects_support_flag() {
+    fn source_audio_requires_opt_in_and_support_and_deduplicates_processes() {
         let mut game = test_layer("g1", 0.0, 0.0, 1920.0, 1080.0);
         game.kind = LayerKind::Game;
         game.name = "Minecraft (1920x1080)".into();
@@ -425,12 +461,27 @@ mod tests {
             "titleName": "Minecraft 1.21.4"
         });
 
-        // Disabled when app audio is unsupported.
-        assert!(maybe_build_auto_app_audio(&game, &[], false, "aud_app_1".into()).is_none());
-
-        // Created for Game source.
-        let ch = maybe_build_auto_app_audio(&game, &[], true, "aud_app_1".into())
-            .expect("auto app audio channel");
+        let mut catalog = HardwareCatalog::default();
+        let desktop = ObsAudioChannel {
+            kind: AudioChannelKind::Speaker,
+            ..Default::default()
+        };
+        let channels = std::slice::from_ref(&desktop);
+        let new_id = || "aud_app_1".into();
+        assert!(
+            catalog
+                .source_audio_channel(&game, channels, true, new_id)
+                .is_none()
+        );
+        catalog.app_audio_supported = true;
+        assert!(
+            catalog
+                .source_audio_channel(&game, channels, false, new_id)
+                .is_none()
+        );
+        let ch = catalog
+            .source_audio_channel(&game, channels, true, new_id)
+            .expect("opted-in game audio channel");
         assert_eq!(ch.name, "Minecraft Audio");
         assert_eq!(ch.kind, AudioChannelKind::App);
         let target = ch.target.as_ref().expect("app target");
@@ -453,13 +504,10 @@ mod tests {
             "titleName": "Minecraft Launcher"
         });
         assert!(
-            maybe_build_auto_app_audio(
-                &second_mc,
-                std::slice::from_ref(&ch),
-                true,
-                "aud_app_2".into()
-            )
-            .is_none()
+            catalog
+                .source_audio_channel(&second_mc, std::slice::from_ref(&ch), true, || "aud_app_2"
+                    .into())
+                .is_none()
         );
 
         // Allowed for a different Window source exe.
@@ -471,13 +519,16 @@ mod tests {
             "executeName": "notepad.exe",
             "titleName": "notes.txt - Notepad"
         });
-        let win_ch = maybe_build_auto_app_audio(
-            &notepad,
-            std::slice::from_ref(&ch),
-            true,
-            "aud_app_3".into(),
-        )
-        .expect("window app audio");
+        assert!(
+            catalog
+                .source_audio_channel(&notepad, &[], false, new_id)
+                .is_none()
+        );
+        let win_ch = catalog
+            .source_audio_channel(&notepad, std::slice::from_ref(&ch), true, || {
+                "aud_app_3".into()
+            })
+            .expect("window app audio");
         assert_eq!(win_ch.name, "Notepad Audio");
         assert_eq!(
             win_ch.target.as_ref().expect("target").exe_name,
@@ -486,7 +537,11 @@ mod tests {
 
         // Monitor / Camera / Image never auto-add app audio.
         let mon = test_layer("m1", 0.0, 0.0, 1920.0, 1080.0);
-        assert!(maybe_build_auto_app_audio(&mon, &[], true, "aud_app_4".into()).is_none());
+        assert!(
+            catalog
+                .source_audio_channel(&mon, &[], true, new_id)
+                .is_none()
+        );
     }
 
     #[test]

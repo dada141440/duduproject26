@@ -100,7 +100,7 @@ impl StudioLiteApp {
         release: EngineReleaseInfo,
         ctx: &egui::Context,
     ) {
-        if self.engine_download_inflight || self.is_live {
+        if self.engine_download_inflight || self.mobile_cast_inflight || self.is_live {
             return;
         }
         // Gracefully shut down current engine so `.runtime` can be swapped cleanly
@@ -419,14 +419,6 @@ impl StudioLiteApp {
         let id = layer.id.clone();
         if matches!(layer.kind, LayerKind::Game | LayerKind::Window) {
             self.pending_auto_frame_layers.insert(id.clone());
-            if let Some(app_ch) = maybe_build_auto_app_audio(
-                &layer,
-                &self.profile.audio_channels,
-                self.catalog.app_audio_supported,
-                next_unique_id("aud_app"),
-            ) {
-                self.profile.audio_channels.push(app_ch);
-            }
         }
         if layer.kind == LayerKind::Game {
             self.try_auto_select_game_tag(&layer);
@@ -446,6 +438,9 @@ impl StudioLiteApp {
             return;
         }
         self.open_add_source_modal_for(kind);
+        if kind == LayerKind::Camera {
+            self.refresh_sources_silent();
+        }
     }
 
     pub(in crate::app) fn snapshot(&self) -> SceneSnapshot {
@@ -625,8 +620,10 @@ impl StudioLiteApp {
                     layer.payload = json!({ "path": p_str });
                     layer.source_width = rw as f32;
                     layer.source_height = rh as f32;
-                    layer.width = rw as f32;
-                    layer.height = rh as f32;
+                    if !layer.ratio_locked && !layer.locked {
+                        layer.width = rw as f32;
+                        layer.height = rh as f32;
+                    }
                     return true;
                 }
             }
@@ -1011,7 +1008,8 @@ impl StudioLiteApp {
         } else {
             self.profile.active_scene_idx
         };
-        let incoming_has_visuals = flatten_scene_layers(&self.profile.scenes, incoming_idx)
+        let incoming_has_visuals = self
+            .available_layers(incoming_idx)
             .iter()
             .any(|l| l.visible && l.kind.is_visual_renderable());
 
@@ -1079,6 +1077,9 @@ impl StudioLiteApp {
             return;
         }
         self.profile.active_scene_idx = idx;
+        if self.hub.wishes_active && self.profile.download_gift_images {
+            self.invalidate_visible_wishes();
+        }
         self.active_drag = None;
         self.scene_rename_idx = None;
         self.selected_layer_id = self.active_scene().layers.last().map(|l| l.id.clone());
@@ -1184,11 +1185,8 @@ impl StudioLiteApp {
             | LayerAction::Center
             | LayerAction::FlipH
             | LayerAction::FlipV
-            | LayerAction::Reset
-            | LayerAction::ToggleVisible => {
-                if !matches!(action, LayerAction::ToggleVisible) {
-                    self.pending_auto_frame_layers.remove(id);
-                }
+            | LayerAction::Reset => {
+                self.pending_auto_frame_layers.remove(id);
                 let layer = &mut self.active_scene_mut().layers[pos];
                 match action {
                     LayerAction::Fit => layer.fit_to_canvas(cw, ch),
@@ -1198,15 +1196,34 @@ impl StudioLiteApp {
                     LayerAction::FlipH => layer.flip_h = !layer.flip_h,
                     LayerAction::FlipV => layer.flip_v = !layer.flip_v,
                     LayerAction::Reset => layer.reset_crop_and_transform(cw, ch),
-                    _ => layer.visible = !layer.visible,
+                    _ => unreachable!(),
                 }
                 let updated = layer.clone();
                 self.push_single_layer_transform(&updated);
                 self.save_profile();
             }
-            LayerAction::ToggleLock => {
+            LayerAction::ToggleVisible => {
                 let layer = &mut self.active_scene_mut().layers[pos];
-                layer.locked = !layer.locked;
+                layer.visible = !layer.visible;
+                // Reject in-flight images of the old scene, including hidden group children.
+                self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+                self.preview_texture = None;
+                self.last_preview_tick = Instant::now() - Duration::from_secs(1);
+                if !self.studio_mode {
+                    self.active_transition = None;
+                    self.scene_dirty = true;
+                    self.trigger_scene_sync();
+                }
+                self.save_profile();
+            }
+            LayerAction::ToggleLock | LayerAction::ToggleRatioLock => {
+                let layer = &mut self.active_scene_mut().layers[pos];
+                if action == LayerAction::ToggleLock {
+                    layer.locked = !layer.locked;
+                } else {
+                    layer.ratio_locked = !layer.ratio_locked;
+                }
+                self.pending_auto_frame_layers.remove(id);
                 self.save_profile();
             }
             LayerAction::Duplicate => {
@@ -1214,6 +1231,9 @@ impl StudioLiteApp {
                     duplicate_layer(&self.active_scene().layers[pos], next_unique_id("layer"));
                 let new_id = copy.id.clone();
                 self.active_scene_mut().layers.insert(pos + 1, copy);
+                if self.active_scene().layers[pos + 1].kind == LayerKind::ViewerWishes {
+                    self.refresh_wishes(&new_id);
+                }
                 self.selected_layer_id = Some(new_id);
                 self.mark_scene_dirty();
             }
@@ -1229,6 +1249,7 @@ impl StudioLiteApp {
             }
             LayerAction::Remove => {
                 self.active_scene_mut().layers.remove(pos);
+                self.wish_session.rounds.remove(id);
                 self.pending_auto_frame_layers.remove(id);
                 if self.edit_source_layer_id.as_deref() == Some(id) {
                     self.edit_source_layer_id = None;
@@ -1252,6 +1273,10 @@ impl StudioLiteApp {
 
     pub(in crate::app) fn any_modal_open(&self) -> bool {
         self.pending_confirm.is_some()
+            || self.hub.open
+            || self.show_obs_import_modal
+            || self.engine_bootstrap_open
+            || self.show_unsupported_runtime_modal
             || self.edit_source_layer_id.is_some()
             || self.edit_source_filters_layer_id.is_some()
             || self.edit_audio_channel_id.is_some()
@@ -1282,6 +1307,8 @@ impl StudioLiteApp {
             return true;
         }
         for flag in [
+            &mut self.hub.open,
+            &mut self.show_obs_import_modal,
             &mut self.show_add_source_modal,
             &mut self.show_add_audio_modal,
             &mut self.show_advanced_audio_modal,
@@ -1301,6 +1328,7 @@ impl StudioLiteApp {
 
     pub(in crate::app) fn open_add_source_modal(&mut self) {
         self.add_source_idx = 0;
+        self.add_source_capture_audio = false;
         self.add_source_name = format!(
             "{} {}",
             self.add_source_kind.obs_name(),

@@ -287,7 +287,7 @@ if (-not (Test-Path $ProtobufPkgDst)) {
     Copy-Item -Recurse -Force -Path (Join-Path $ProjectRoot "bridge\app\node_modules") -Destination $NodeModulesDst
 }
 
-# Stage isolated electron\sdk\lib without libeffect\effect.dll, vcredist, wired, or AR effect filter plugins.
+# DirectShow requires the universal visual filter and its libeffect runtime even for raw camera frames.
 # Also isolates MediaSDK_V2\plugins\game_detour.dat inside .runtime so SourceDir receives zero writes.
 $SdkSrcLib = Join-Path $SourceDir "resources\app\electron\sdk\lib"
 $SdkDstRoot = Join-Path $AppDst "electron\sdk"
@@ -318,10 +318,10 @@ foreach ($f in (Get-ChildItem $V2Src -File)) {
 }
 
 Copy-DirStandalone (Join-Path $V2Src "RTCSDK_RES") (Join-Path $V2Dst "RTCSDK_RES") $NeedsCleanRefresh
+Copy-DirStandalone (Join-Path $V2Src "libeffect") (Join-Path $V2Dst "libeffect") $NeedsCleanRefresh
 
 $ExcludedPlugins = @(
     "effect_universal_canvas_filter.dll",
-    "effect_universal_visual_filter.dll",
     "browser_visual_source.dll",
     "graffiti_visual_source.dll"
 )
