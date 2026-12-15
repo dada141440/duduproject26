@@ -52,7 +52,7 @@ For **iOS Wireless (AirPlay)**, add Mobile Cast to the active scene and leave it
 - **Web video is choppy on an older install**: keep **Install TikTok LIVE core engine if needed** checked during Setup. Alternatively, when not live or recording, choose **Settings > Stream > Check Update > Repair Browser Source** if offered. This adds native browser capture without removing Mobile Casting. Set the source FPS to match your stream; try 30 FPS on slower PCs. Minimizing Lite pauses the editor preview, not the output.
 - **Browser Source overlay (SociaBuzz / Saweria / Mediashare) does not trigger or stays blank**:
   - Add **Browser** under Sources and paste the full provider overlay URL, not the dashboard URL. A transparent overlay is normal between events. In Studio Mode, transition the scene to Program before sending a test from the provider.
-  - Selection handles follow the visible overlay, not the transparent page margins. When the overlay is empty, select it in **Sources**. This does not crop the next alert.
+  - Between alerts, select the Browser in **Sources** to move or resize its full frame. A click through an empty overlay still selects the source underneath. When an alert appears, the handles follow its visible content. This does not crop the next alert.
   - If a previous crop cuts off part of an alert, click **Reset Border** in Properties. Leave **Auto-fit border to content** off for changing animations.
   - Click **Refresh Cache** in the Browser Source properties panel and trigger a test alert.
   - Inspect `.userdata/browser_frames/browser_<layer_id>_debug.log` (URL query tokens are automatically redacted).

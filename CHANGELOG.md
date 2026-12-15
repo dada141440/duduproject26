@@ -18,6 +18,8 @@ The 2026-12-15 test build reports 1.6.1 in the app and Windows. Build from `main
 
 ### Source editing
 
+- Move and resize a selected Browser between alerts, even when the page is fully transparent.
+
 - Hold Ctrl while resizing to preserve proportions. Alt-drag a Media Source handle to crop it. Reset Crop restores the full image.
 - Copy sources independently, choose initial visibility, filter devices and cancel property edits.
 

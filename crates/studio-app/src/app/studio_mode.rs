@@ -55,6 +55,16 @@ fn browser_hit_uv(layer: &ObsLayer, bounds: Rect) -> Rect {
     uv
 }
 
+// Only the selected source gets a fallback frame. Canvas picking must still
+// pass through an empty browser to the sources underneath it.
+fn selected_frame_uv(layer: &ObsLayer, content: Rect) -> Rect {
+    if layer.kind == LayerKind::Browser && !content.is_positive() {
+        FULL_VIEWPORT
+    } else {
+        content
+    }
+}
+
 fn selection_rect(layer: &ObsLayer, uv: Rect) -> Rect {
     Rect::from_min_size(
         Pos2::new(
@@ -2517,8 +2527,8 @@ impl StudioLiteApp {
                             .iter()
                             .find(|l| &l.id == sel_id && l.visible)
                     {
-                        let uv = self.selection_uv(sel_layer);
- let lr = on_screen(selection_rect(sel_layer, uv));
+                        let uv = selected_frame_uv(sel_layer, self.selection_uv(sel_layer));
+                        let lr = on_screen(selection_rect(sel_layer, uv));
                         if uv.is_positive() && let Some(handle) = hit_test_handles(lr, pos, 9.0)
                             && sel_layer.allows_drag(handle)
                         {
@@ -2617,7 +2627,7 @@ impl StudioLiteApp {
                         continue;
                     }
                     if self.selected_layer_id.as_deref() == Some(layer.id.as_str()) {
-                        let uv = self.selection_uv(layer);
+                        let uv = selected_frame_uv(layer, self.selection_uv(layer));
                         if !uv.is_positive() { continue; }
                         let bounds = selection_rect(layer, uv);
                         let lr = on_screen(bounds);
@@ -3110,6 +3120,38 @@ mod tests {
         let old = l.clone();
         l.drag_media_crop(DragHandle::Right, Vec2::new(40., 0.));
         assert_eq!(l, old);
+    }
+
+    #[test]
+    fn idle_browser_is_click_through_but_has_a_selected_transform_frame() {
+        for (width, height) in [(1080.0, 1920.0), (1920.0, 1080.0)] {
+            let layer = ObsLayer {
+                kind: LayerKind::Browser,
+                width,
+                height,
+                source_width: width,
+                source_height: height,
+                ..Default::default()
+            };
+            let idle = browser_hit_uv(&layer, Rect::from_min_max(Pos2::ZERO, Pos2::ZERO));
+            assert!(!idle.is_positive());
+            let frame = selected_frame_uv(&layer, idle);
+            assert_eq!(frame, FULL_VIEWPORT);
+            let bounds = selection_rect(&layer, frame);
+            assert_eq!(bounds.size(), Vec2::new(width, height));
+            assert_eq!(
+                hit_test_handles(bounds, bounds.center(), 9.0),
+                Some(DragHandle::MoveInside)
+            );
+            for (handle, point) in handle_positions(bounds) {
+                assert_eq!(hit_test_handles(bounds, point, 9.0), Some(handle));
+            }
+            let alert = Rect::from_min_max(Pos2::ZERO, Pos2::new(0.5, 0.25));
+            assert_eq!(
+                selected_frame_uv(&layer, browser_hit_uv(&layer, alert)),
+                alert
+            );
+        }
     }
 
     #[test]
