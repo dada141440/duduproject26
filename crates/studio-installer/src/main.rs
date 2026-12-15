@@ -128,6 +128,7 @@ struct SetupApp {
     status_text: String,
     install_started: Instant,
     transfer: Option<Transfer>,
+    suggested_folder: bool,
     error_text: Option<String>,
     installed_exe: Option<PathBuf>,
     cancel_flag: Arc<AtomicBool>,
@@ -550,6 +551,7 @@ impl SetupApp {
             status_text: String::new(),
             install_started: Instant::now(),
             transfer: None,
+            suggested_folder: false,
             error_text: None,
             installed_exe: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
@@ -561,8 +563,15 @@ impl SetupApp {
     }
 
     fn start_install(&mut self, ctx: &egui::Context) {
-        let target_dir = match validate_install_dir(&self.install_dir) {
-            Ok(p) => p,
+        self.suggested_folder = false;
+        let target_dir = match bundle::install_location(&self.install_dir) {
+            Ok(bundle::InstallLocation::Ready(p)) => p,
+            Ok(bundle::InstallLocation::Suggested(p)) => {
+                self.install_dir = p.to_string_lossy().into_owned();
+                self.error_text = None;
+                self.suggested_folder = true;
+                return;
+            }
             Err(e) => {
                 self.error_text = Some(e);
                 return;
@@ -760,6 +769,8 @@ impl eframe::App for SetupApp {
                     }
                 }
                 WorkerEvent::FolderPicked(dir) => {
+                    self.suggested_folder = false;
+                    self.error_text = None;
                     let p = PathBuf::from(&dir);
                     let ends_with_name = p
                         .file_name()
@@ -864,6 +875,10 @@ impl eframe::App for SetupApp {
                                 }
                             });
 
+                        if self.suggested_folder {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("The original folder contains other files. Click Install Now to use the new folder above, or Browse to choose another.").color(TIKTOK_CYAN).size(12.0));
+                        }
                         if let Some(err) = &self.error_text {
                             ui.add_space(10.0);
                             Frame::new()
@@ -1013,12 +1028,18 @@ impl SetupApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let input_w = (ui.available_width() - 94.0).max(180.0);
-            ui.add_enabled(
-                enabled,
-                egui::TextEdit::singleline(&mut self.install_dir)
-                    .desired_width(input_w)
-                    .margin(Margin::symmetric(10, 7)),
-            );
+            if ui
+                .add_enabled(
+                    enabled,
+                    egui::TextEdit::singleline(&mut self.install_dir)
+                        .desired_width(input_w)
+                        .margin(Margin::symmetric(10, 7)),
+                )
+                .changed()
+            {
+                self.suggested_folder = false;
+                self.error_text = None;
+            }
             ui.add_space(4.0);
             if ui
                 .add_enabled(

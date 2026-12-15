@@ -7,15 +7,17 @@
 
 TikTok LIVE Studio Lite is an unofficial Windows client for streaming and recording with TikTok's MediaSDK. The Rust editor uses an OBS-style layout with separate landscape and portrait scenes.
 
-**Windows 10/11 x64** | [Download v1.6.2](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) | [Changelog](CHANGELOG.md) · [User guide](docs/USER_GUIDE.md)
+**Windows 10/11 x64** | [Download v1.6.3](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) | [Changelog](CHANGELOG.md) · [User guide](docs/USER_GUIDE.md)
 
-**Which build should I use?** The latest published installer is v1.6.2. To try the Smooth preview updates, Program overlay checks, scene backups, media cropping or OBS Virtual Camera, [build from the current main branch](#build-from-source). The Smooth test build reports 1.6.1 in the app and Windows. The older Git tag `v1.6.1` predates these changes.
+**New in v1.6.3**  Move a Browser source between alerts, back up both scene layouts and check overlays on Program. Portrait and landscape now use the same preview frame rate targets.
 
 ## Installation
 
 1. Download **`TikTok-LIVE-Studio-Lite-Setup.exe`** (and verify against **`SHA256SUMS.txt`**) from the [latest release](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest).
-2. Run the installer, choose the install folder and shortcuts, and click **Install Now**.
+2. Close Studio Lite. Run the installer, choose the install folder and shortcuts, then click **Install Now**.
 3. Open **TikTok LIVE Studio Lite** from Start Menu or Desktop, sign in, and go LIVE.
+
+To update, install over your existing copy. You can keep your scenes and settings without uninstalling first. If Setup suggests a new folder, check the location and click **Install Now** again to accept it. Files in the original folder stay there.
 
 To uninstall, close Studio Lite and select **TikTok LIVE Studio Lite** in Windows **Installed apps**. For a clean removal, check **Also remove Studio Lite login, profiles and cache**, then click **Uninstall** and **Finish**. The uninstaller removes itself after closing and deletes the installation folder only if empty.
 

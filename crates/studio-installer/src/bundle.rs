@@ -74,7 +74,73 @@ pub fn is_installation(dir: &Path) -> bool {
             && dir.join("bridge/app/bridge.js").is_file())
 }
 
+pub enum InstallLocation {
+    Ready(PathBuf),
+    Suggested(PathBuf),
+}
+
+// Only recognize the exact tree left when Windows keeps the capture plugin open.
+// Reject extra entries, links and junctions at every level.
+const CAPTURE_PLUGIN: &str =
+    "resources/app/electron/sdk/lib/MediaSDK_V2/plugins/game_detour_64.dll";
+
+fn capture_remnant(runtime: &Path) -> bool {
+    let mut dir = runtime.to_owned();
+    for name in CAPTURE_PLUGIN.split('/') {
+        if reject_link(&dir).is_err() {
+            return false;
+        }
+        let Ok(mut entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        let Some(Ok(item)) = entries.next() else {
+            return false;
+        };
+        if entries.next().is_some() || item.file_name() != name {
+            return false;
+        }
+        dir = item.path();
+    }
+    reject_link(&dir).is_ok() && dir.is_file()
+}
+
+fn save_remnant(root: &Path) -> bool {
+    let runtime = root.join(".runtime");
+    if !capture_remnant(&runtime) {
+        return false;
+    }
+    let Some(parent) = root.parent() else {
+        return false;
+    };
+    for number in 1..=100 {
+        let backup = parent.join(format!("Studio Lite runtime backup {number}"));
+        match fs::create_dir(&backup) {
+            Ok(()) => {
+                if fs::rename(&runtime, backup.join(".runtime")).is_ok() {
+                    return true;
+                }
+                let _ = fs::remove_dir(&backup);
+                return false;
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 pub fn validate_install_dir(raw: &str) -> Result<PathBuf, String> {
+    match inspect_location(raw, false)? {
+        InstallLocation::Ready(path) => Ok(path),
+        InstallLocation::Suggested(_) => Err("Choose another folder using Browse.".into()),
+    }
+}
+
+pub fn install_location(raw: &str) -> Result<InstallLocation, String> {
+    inspect_location(raw, true)
+}
+
+fn inspect_location(raw: &str, installing: bool) -> Result<InstallLocation, String> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
         return Err("Please choose an installation folder.".into());
@@ -101,25 +167,50 @@ pub fn validate_install_dir(raw: &str) -> Result<PathBuf, String> {
     }
     let entries = match fs::read_dir(&path) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(InstallLocation::Ready(path)),
         Err(e) => return Err(format!("Checking installation folder: {e}")),
     };
     if !is_installation(&path) {
-        // A previous uninstall may have intentionally retained these account files.
+        let mut runtime = false;
+        let mut occupied = false;
         for entry in entries {
             let entry = entry.map_err(|e| format!("Checking installation folder: {e}"))?;
-            if !matches!(
-                entry.file_name().to_str(),
-                Some(".userdata" | "obs_profile.json")
-            ) {
-                return Err(
-                    "Choose an empty folder or an existing Studio Lite installation.".into(),
-                );
+            match entry.file_name().to_str() {
+                Some(".userdata" | "obs_profile.json") => reject_link(&entry.path())?,
+                Some(".runtime") => runtime = true,
+                _ => occupied = true,
             }
-            reject_link(&entry.path())?;
+        }
+        let named = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(super::APP_NAME));
+        if occupied || (runtime && !(installing && named && save_remnant(&path))) {
+            if installing {
+                let parent = if named {
+                    path.parent().unwrap_or(&path)
+                } else {
+                    &path
+                };
+                for n in 1..=100 {
+                    let name = if n == 1 {
+                        super::APP_NAME.to_string()
+                    } else {
+                        format!("{} ({n})", super::APP_NAME)
+                    };
+                    let candidate = parent.join(name);
+                    if matches!(fs::symlink_metadata(&candidate), Err(e) if e.kind() == ErrorKind::NotFound)
+                    {
+                        return Ok(InstallLocation::Suggested(candidate));
+                    }
+                }
+            }
+            return Err(
+                "This folder contains other files. Click Browse to choose another location.".into(),
+            );
         }
     }
-    Ok(path)
+    Ok(InstallLocation::Ready(path))
 }
 
 /// Encodes `(relative_path, bytes)` entries into a raw-deflate `TTLB` bundle.
@@ -317,6 +408,65 @@ pub fn remove_bundle(compressed: &[u8], root: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use studio_core::engine_updater::INSTALL_MARKER;
+
+    #[test]
+    fn reinstall_preserves_accounts_and_isolates_capture_remnant() {
+        let parent = std::env::temp_dir().join(format!("ttl_remnant_{}", std::process::id()));
+        fs::create_dir(&parent).unwrap();
+        let root = parent.join(crate::APP_NAME);
+        let plugin = root.join(".runtime").join(CAPTURE_PLUGIN);
+        fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        fs::write(&plugin, b"plugin").unwrap();
+        fs::create_dir(root.join(".userdata")).unwrap();
+        let profile = root.join(".userdata/obs_studio_profile.json");
+        fs::write(&profile, b"profile").unwrap();
+        let first = parent.join("Studio Lite runtime backup 1");
+        fs::create_dir(&first).unwrap();
+        fs::write(first.join("keep"), b"existing").unwrap();
+        let raw = root.to_str().unwrap();
+        assert!(validate_install_dir(raw).is_err());
+        assert!(plugin.is_file());
+        assert!(matches!(install_location(raw), Ok(InstallLocation::Ready(p)) if p == root));
+        assert!(!root.join(".runtime").exists());
+        assert_eq!(
+            fs::read(
+                parent
+                    .join("Studio Lite runtime backup 2/.runtime")
+                    .join(CAPTURE_PLUGIN)
+            )
+            .unwrap(),
+            b"plugin"
+        );
+        assert_eq!(fs::read(first.join("keep")).unwrap(), b"existing");
+        assert_eq!(fs::read(profile).unwrap(), b"profile");
+        assert_eq!(validate_install_dir(raw).unwrap(), root);
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn unknown_contents_offer_an_unused_folder_without_writing() {
+        let parent = std::env::temp_dir().join(format!("ttl_offer_{}", std::process::id()));
+        fs::create_dir(&parent).unwrap();
+        let root = parent.join(crate::APP_NAME);
+        let plugin = root.join(".runtime").join(CAPTURE_PLUGIN);
+        fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        fs::write(&plugin, b"plugin").unwrap();
+        let extra = plugin.with_file_name("personal.txt");
+        fs::write(&extra, b"keep").unwrap();
+        fs::create_dir(parent.join(format!("{} (2)", crate::APP_NAME))).unwrap();
+        let Ok(InstallLocation::Suggested(next)) = install_location(root.to_str().unwrap()) else {
+            panic!("expected a suggestion");
+        };
+        assert_eq!(next, parent.join(format!("{} (3)", crate::APP_NAME)));
+        assert!(!next.exists());
+        assert_eq!(fs::read(&extra).unwrap(), b"keep");
+        assert!(plugin.exists());
+        assert!(
+            matches!(install_location(next.to_str().unwrap()),Ok(InstallLocation::Ready(p)) if p == next)
+        );
+        assert!(install_location("relative/path").is_err());
+        fs::remove_dir_all(parent).unwrap();
+    }
 
     #[test]
     fn upgrade_and_removal_preserve_unowned_and_edited_files() {

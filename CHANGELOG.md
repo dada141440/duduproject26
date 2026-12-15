@@ -2,9 +2,12 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
-## Unreleased changes since v1.6.2
+## [1.6.3] - 2026-12-15
 
-The 2026-12-15 test build reports 1.6.1 in the app and Windows. Build from `main` to try these changes. The original `v1.6.1` tag remains unchanged.
+### Installation
+
+- During reinstall, move a leftover MediaSDK game capture plugin to a separate backup folder when it is the only file in the old runtime. Keep saved profiles in place.
+- If Setup finds other files or cannot move the plugin, suggest an unused folder. Review the location and click Install Now again to confirm.
 
 ### Program and overlays
 
@@ -19,7 +22,6 @@ The 2026-12-15 test build reports 1.6.1 in the app and Windows. Build from `main
 ### Source editing
 
 - Move and resize a selected Browser between alerts, even when the page is fully transparent.
-
 - Hold Ctrl while resizing to preserve proportions. Alt-drag a Media Source handle to crop it. Reset Crop restores the full image.
 - Copy sources independently, choose initial visibility, filter devices and cancel property edits.
 
@@ -31,7 +33,6 @@ The 2026-12-15 test build reports 1.6.1 in the app and Windows. Build from `main
 
 - Draw the visible Windows cursor in local display, window and game previews when Show Cursor is enabled. Detect small changes across the entire frame.
 - Use the same live preview cadence for both orientations. Retry transient shared texture failures up to three times and discard stale browser bounds when the scene changes.
-
 - Enable Low Power Preview by default. Reduce editor work in portrait, in the background and under load while keeping encoder settings unchanged.
 - Reuse confirmed SDK textures, combine pending requests and retry at native size if compact preview fails. Limit JPEG fallback requests.
 - Pause browser selection readbacks when preview sleeps. Apply Browser page and Media playback edits on Done to avoid repeated decoder restarts.
