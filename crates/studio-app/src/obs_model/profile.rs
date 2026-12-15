@@ -35,13 +35,21 @@ impl Default for DockLayout {
     }
 }
 
+fn deserialize_scene_index<'de, D: serde::Deserializer<'de>>(de: D) -> Result<usize, D::Error> {
+    // A negative selection means no active scene, not an invalid scene collection.
+    i64::deserialize(de).map(|idx| usize::try_from(idx).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObsProfile {
     pub scenes: Vec<ObsScene>,
+    #[serde(default, deserialize_with = "deserialize_scene_index")]
     pub active_scene_idx: usize,
     pub audio_channels: Vec<ObsAudioChannel>,
     #[serde(default)]
     pub audio_default_migrated: bool,
+    #[serde(default)]
+    pub mic_mono_migrated: bool,
     pub room_title: String,
     pub is_game_topic: bool,
     pub game_tag_id: String,
@@ -91,6 +99,70 @@ pub struct ObsProfile {
     pub hotkeys: HotkeyMap,
 }
 
+impl ObsProfile {
+    pub(crate) fn normalize_video_settings(&mut self) {
+        if self.width <= 0 || self.height <= 0 {
+            (self.width, self.height) = if self.is_portrait {
+                (1080, 1920)
+            } else {
+                (1920, 1080)
+            };
+        }
+        self.is_portrait = self.height > self.width;
+        if self.fps <= 0 {
+            self.fps = 60;
+        }
+        for layer in self.scenes.iter_mut().flat_map(|scene| &mut scene.layers) {
+            // Jaga agar layer tidak mati saat ganti ukuran canvas.
+            if layer.width <= 0.0 {
+                layer.width = 320.0;
+            }
+            if layer.height <= 0.0 {
+                layer.height = 240.0;
+            }
+            // Sociabuzz selalu di-auto-fit agar crop lama tidak sembunyikan alert.
+            if layer.kind == LayerKind::Browser
+                && is_sociabuzz_url(layer.payload["url"].as_str().unwrap_or(&layer.source_key))
+            {
+                layer.payload["autoFitBounds"] = Value::Bool(true);
+                layer.payload["autoFitExplicit"] = json!(true);
+                reset_layer_crop_preserving_visual_position(layer);
+            }
+        }
+    }
+
+    pub(crate) fn resize_canvas(&mut self, width: i32, height: i32) -> bool {
+        let old_size = (self.width, self.height);
+        if old_size == (width, height) || width <= 0 || height <= 0 {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.is_portrait = height > width;
+        for scene in &mut self.scenes {
+            scene.resize_canvas(old_size, (width, height));
+        }
+        true
+    }
+}
+
+fn is_sociabuzz_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.trim().split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = host_port.split(':').next().unwrap_or_default();
+    let mut labels = host.trim_end_matches('.').rsplit('.');
+    labels.next().is_some_and(|s| s.eq_ignore_ascii_case("com"))
+        && labels
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("sociabuzz"))
+}
+
 impl Default for ObsProfile {
     fn default() -> Self {
         Self {
@@ -102,6 +174,7 @@ impl Default for ObsProfile {
             active_scene_idx: 0,
             audio_channels: Vec::new(),
             audio_default_migrated: false,
+            mic_mono_migrated: false,
             room_title: "Live Stream".into(),
             is_game_topic: true,
             game_tag_id: String::new(),
@@ -147,6 +220,9 @@ pub struct RuntimePowerInput {
     pub is_recording: bool,
     pub eco_mode: bool,
     pub busy_or_polling: bool,
+    /// Another process owns a fullscreen foreground window (a game covering a monitor).
+    /// The editor preview then yields the GPU to it instead of snapshotting at full rate.
+    pub fullscreen_game_foreground: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,10 +237,45 @@ pub struct RuntimeCadence {
     pub max_preview_dim: u32,
 }
 
-/// Computes adaptive polling and repaint intervals so preview stays fluid and comfortable to
-/// watch (50-60 FPS focused, 30-36 FPS on a 2nd monitor via 2ms fast CPU GDI BitBlt), while
-/// skipping GPU-stalling MediaSDK snapshot readbacks during unfocused live gaming.
+pub const MAX_PREVIEW_DIM: u32 = 1920;
+
+/// Focus is independent of visibility: a second monitor can show the live stage.
 pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
+    let preview_paused_by_eco =
+        input.eco_mode && input.preview_enabled && (input.is_live || input.is_recording);
+    let drop_preview_buffers = !input.preview_enabled || preview_paused_by_eco;
+
+    // A fullscreen game owns the GPU while Lite is unfocused. Offline, hand the GPU back
+    // entirely: pause the preview snapshot and audio meters like minimize (with a 1s repaint
+    // so the cadence recovers as soon as the player alt-tabs back). While LIVE or recording,
+    // the encoder keeps its own cadence — only the editor preview copy on the same GPU is
+    // throttled to a low refresh so games like Valorant keep their frame rate.
+    if input.fullscreen_game_foreground && !input.focused && !input.minimized {
+        if input.is_live || input.is_recording || input.busy_or_polling {
+            let snapshot_active = input.has_visible_layers && !drop_preview_buffers;
+            return RuntimeCadence {
+                preview_interval_ms: Some(250),
+                peaks_interval_ms: Some(500),
+                repaint_interval_ms: Some(250),
+                drop_preview_buffers: false,
+                preview_paused_by_eco,
+                allow_mediasdk_snapshot: snapshot_active,
+                fast_preview_scale: true,
+                max_preview_dim: 640,
+            };
+        }
+        return RuntimeCadence {
+            preview_interval_ms: None,
+            peaks_interval_ms: None,
+            repaint_interval_ms: Some(1000),
+            drop_preview_buffers: true,
+            preview_paused_by_eco,
+            allow_mediasdk_snapshot: false,
+            fast_preview_scale: true,
+            max_preview_dim: 0,
+        };
+    }
+
     if input.minimized {
         let repaint = if input.is_live || input.is_recording || input.busy_or_polling {
             Some(1000)
@@ -175,29 +286,22 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
             preview_interval_ms: None,
             peaks_interval_ms: None,
             repaint_interval_ms: repaint,
-            drop_preview_buffers: true,
-            preview_paused_by_eco: false,
+            // Keep the last texture across minimize/restore. Discarding it also
+            // forces a working-set trim while the encoder is still running.
+            drop_preview_buffers,
+            preview_paused_by_eco,
             allow_mediasdk_snapshot: false,
             fast_preview_scale: true,
             max_preview_dim: 0,
         };
     }
 
-    let preview_paused_by_eco =
-        input.eco_mode && input.preview_enabled && (input.is_live || input.is_recording);
-    let preview_active =
-        input.preview_enabled && input.has_visible_layers && !preview_paused_by_eco;
+    let preview_active = input.has_visible_layers && !drop_preview_buffers;
 
     let preview_interval_ms = if !preview_active {
         None
     } else if input.eco_mode {
         Some(if input.focused { 200 } else { 600 })
-    } else if input.is_live || input.is_recording {
-        // Fluid 50 FPS focused / ~36 FPS 2nd-monitor gaming using fast unoccluded GDI BitBlt (~2ms CPU, 0% GPU)
-        Some(if input.focused { 20 } else { 28 })
-    } else if !input.focused {
-        // Keep 2nd-monitor preview smooth (~30 FPS) even before going live
-        Some(33)
     } else {
         Some(16)
     };
@@ -233,22 +337,11 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         repaint_ms = Some(repaint_ms.map_or(candidate, |cur| cur.min(candidate)));
     }
 
-    let max_preview_dim = if input.eco_mode {
-        640
-    } else if input.is_live || input.is_recording {
-        if input.focused { 1024 } else { 960 }
-    } else if !input.focused {
-        1024
-    } else {
-        1280
-    };
-    let drop_preview_buffers = !input.preview_enabled || preview_paused_by_eco;
-    // Never trigger MediaSDK GPU-to-disk JPEG CreateSnapshot while unfocused during active
-    // streaming/recording (protects 3D games / heavy shaders from GPU pipeline stalls).
-    let allow_mediasdk_snapshot =
-        preview_active && (input.focused || !(input.is_live || input.is_recording));
-    // COLORONCOLOR GDI stretch + fast Triangle overlay scaling keeps 60 FPS preview & drag smooth.
-    let fast_preview_scale = true;
+    // Only Eco Mode reduces resolution. Focus changes affect scheduling, not
+    // the size of text or the number of pixels in an otherwise unchanged stage.
+    let max_preview_dim = if input.eco_mode { 640 } else { MAX_PREVIEW_DIM };
+    // Older adapters without a shared surface still need the canvas when visible.
+    let allow_mediasdk_snapshot = preview_active;
 
     RuntimeCadence {
         preview_interval_ms,
@@ -257,7 +350,7 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         drop_preview_buffers,
         preview_paused_by_eco,
         allow_mediasdk_snapshot,
-        fast_preview_scale,
+        fast_preview_scale: input.eco_mode,
         max_preview_dim,
     }
 }
@@ -451,7 +544,7 @@ pub struct AudioCandidate {
 #[derive(Debug, Clone)]
 pub struct EncoderCandidate {
     pub label: String,
-    pub codec: String,
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -467,6 +560,16 @@ pub struct HardwareCatalog {
     pub default_mic_id: String,
     pub default_speaker_id: String,
     pub app_audio_supported: bool,
+    pub bonjour_installed: Option<bool>,
+}
+
+impl HardwareCatalog {
+    pub fn video_encoder(&self, name: &str) -> Option<&EncoderCandidate> {
+        let name = name.trim();
+        self.encoders
+            .iter()
+            .find(|enc| enc.name.eq_ignore_ascii_case(name))
+    }
 }
 
 pub fn go_live_blocker(
@@ -587,6 +690,15 @@ impl<T> UndoHistory<T> {
             redo: Vec::new(),
             cap: cap.max(1),
         }
+    }
+
+    pub(crate) fn snapshots_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.undo.iter_mut().chain(&mut self.redo)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
     }
 
     pub fn record(&mut self, before: T) {
@@ -996,8 +1108,38 @@ pub fn is_self_studio_window(title: &str, execute_name: &str) -> bool {
         || base == "tiktok live studio.exe"
 }
 
+// Explorer folders and terminal titles can also contain "scrcpy". Only the
+// renderer belongs to scrcpy.exe; SDL_app alone also matches unrelated games.
+pub(crate) fn is_scrcpy_window(payload: &Value) -> bool {
+    let exe = payload["executeName"]
+        .as_str()
+        .or_else(|| payload["exeName"].as_str())
+        .unwrap_or("")
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    let class = payload["className"].as_str().unwrap_or("");
+    (exe.eq_ignore_ascii_case("scrcpy.exe") || exe.eq_ignore_ascii_case("scrcpy"))
+        && (class.is_empty()
+            || class
+                .get(..3)
+                .is_some_and(|s| s.eq_ignore_ascii_case("SDL")))
+}
+
+pub(crate) fn window_capture_label(payload: &Value, exe: &str, title: &str) -> String {
+    if is_scrcpy_window(payload) {
+        format!("Phone screen [scrcpy.exe] {title}")
+    } else if exe.is_empty() {
+        title.to_string()
+    } else {
+        format!("[{exe}] {title}")
+    }
+}
+
 pub fn parse_hardware_catalog(raw: &Value) -> HardwareCatalog {
     let mut cat = HardwareCatalog {
+        bonjour_installed: raw.get("bonjourInstalled").and_then(Value::as_bool),
         default_mic_id: raw
             .get("defaultMicId")
             .and_then(Value::as_str)
@@ -1083,11 +1225,7 @@ pub fn parse_hardware_catalog(raw: &Value) -> HardwareCatalog {
                 .or_else(|| wobj["hwnd"].as_u64().map(|n| n.to_string()))
                 .unwrap_or_else(|| format!("win_{i}"));
             let exe_short = exe.rsplit(['\\', '/']).next().unwrap_or(exe).trim();
-            let label = if exe_short.is_empty() {
-                title.to_string()
-            } else {
-                format!("[{exe_short}] {title}")
-            };
+            let label = window_capture_label(wobj, exe_short, title);
             cat.windows.push(SourceCandidate {
                 kind: LayerKind::Window,
                 key: format!("win_{hwnd}"),
@@ -1235,7 +1373,7 @@ pub fn parse_hardware_catalog(raw: &Value) -> HardwareCatalog {
             let name = e["name"].as_str().unwrap_or("").trim();
             let codec = e["codec"].as_str().unwrap_or("h264").trim();
             let hw = e["hardware"].as_bool().unwrap_or(false);
-            if !name.is_empty() {
+            if !name.is_empty() && cat.video_encoder(name).is_none() {
                 cat.encoders.push(EncoderCandidate {
                     label: format!(
                         "{} ({}, {})",
@@ -1243,11 +1381,39 @@ pub fn parse_hardware_catalog(raw: &Value) -> HardwareCatalog {
                         codec.to_uppercase(),
                         if hw { "Hardware" } else { "Software" }
                     ),
-                    codec: codec.to_string(),
+                    name: name.to_string(),
                 });
             }
         }
     }
 
     cat
+}
+
+#[cfg(test)]
+mod encoder_tests {
+    use super::*;
+
+    #[test]
+    fn same_codec_encoders_have_distinct_saved_selections() {
+        let catalog = parse_hardware_catalog(&json!({
+            "videoEncoders": [
+                {"name": "H264_NVENC_EX", "codec": "h264", "hardware": true},
+                {"name": "ByteVC0", "codec": "h264", "hardware": false},
+                {"name": " H264_NVENC_EX ", "codec": "h264", "hardware": true}
+            ]
+        }));
+        let mut profile = ObsProfile::default();
+        // The old codec-family preference is automatic, not either plugin.
+        assert!(catalog.video_encoder("h264").is_none());
+        assert_eq!(catalog.encoders.len(), 2);
+        for name in ["H264_NVENC_EX", "ByteVC0"] {
+            profile.video_codec_name = catalog.video_encoder(name).unwrap().name.clone();
+            let saved = serde_json::to_value(&profile).unwrap();
+            let loaded: ObsProfile = serde_json::from_value(saved).unwrap();
+            let selected = catalog.video_encoder(&loaded.video_codec_name).unwrap();
+            assert_eq!(selected.name, name);
+            assert!(selected.label.contains(name));
+        }
+    }
 }

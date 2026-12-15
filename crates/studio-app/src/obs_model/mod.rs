@@ -84,6 +84,111 @@ mod tests {
     }
 
     #[test]
+    fn portrait_resize_keeps_visible_capture_in_frame_and_respects_locks() {
+        let mut profile = ObsProfile {
+            width: 1920,
+            height: 1080,
+            ..ObsProfile::default()
+        };
+        let pip = ObsLayer {
+            kind: LayerKind::Window,
+            x: 1400.0,
+            y: 60.0,
+            width: 320.0,
+            height: 180.0,
+            ratio_locked: true,
+            ..ObsLayer::default()
+        };
+        profile.scenes[0].layers = vec![
+            ObsLayer {
+                locked: true,
+                ..pip.clone()
+            },
+            pip,
+            ObsLayer {
+                kind: LayerKind::Monitor,
+                source_width: 1920.0,
+                source_height: 1080.0,
+                ..ObsLayer::default()
+            },
+        ];
+        assert!(profile.resize_canvas(720, 1280));
+        let layers = &profile.scenes[0].layers;
+        assert!(layers[0].locked && layers[0].ratio_locked);
+        assert!(layers[0].x >= 0.0 && layers[0].x + layers[0].width <= 720.0);
+        assert_eq!((layers[0].width, layers[0].height), (320.0, 180.0));
+        assert_eq!((layers[1].x, layers[1].y), (200.0, 550.0));
+        assert_eq!((layers[1].width, layers[1].height), (320.0, 180.0));
+        assert_eq!((layers[2].width, layers[2].height), (720.0, 405.0));
+        assert!(profile.is_portrait);
+        profile.resize_canvas(1920, 1080);
+        assert!(!profile.is_portrait);
+        assert_eq!(profile.scenes[0].layers[2].width, 1920.0);
+    }
+
+    #[test]
+    fn canvas_resize_keeps_grouped_sources_and_manual_crops_visible() {
+        let mut profile = ObsProfile::default();
+        let mut group = test_layer("group", 0.0, 0.0, 1920.0, 1080.0);
+        group.kind = LayerKind::Group;
+        group.locked = true;
+        let mut alert = test_layer("alert", 900.0, 50.0, 800.0, 600.0);
+        alert.kind = LayerKind::Browser;
+        alert.group_id = Some(group.id.clone());
+        alert.locked = true;
+        alert.ratio_locked = true;
+        alert.crop_left = 23.0;
+        alert.crop_right = 17.0;
+        let mut game = test_layer("game", 10.0, 12.0, 340.0, 240.0);
+        game.kind = LayerKind::Game;
+        game.crop_top = 15.0;
+        let offstage = test_layer("offstage", 2000.0, 100.0, 180.0, 100.0);
+        profile.scenes[0].layers = vec![group, alert, game.clone(), offstage.clone()];
+        profile.resize_canvas(720, 1280);
+        let flat = flatten_scene_layers(&profile.scenes, 0);
+        let alert = &flat[0];
+        assert!(alert.visible && alert.locked && alert.ratio_locked);
+        assert_eq!((alert.crop_left, alert.crop_right), (23.0, 17.0));
+        assert_eq!((alert.width, alert.height), (720.0, 540.0));
+        assert_eq!(flat[1], game);
+        assert_eq!(flat[2], offstage);
+
+        profile.scenes[0].layers[1].y = 720.0;
+        profile.resize_canvas(1280, 720);
+        let alert = &profile.scenes[0].layers[1];
+        assert!(alert.y >= 0.0 && alert.y + alert.height <= 720.0);
+        assert_eq!(alert.crop_left, 23.0);
+    }
+
+    #[test]
+    fn canvas_resize_keeps_visible_slice_of_oversized_source_on_stage() {
+        let mut profile = ObsProfile::default();
+        profile.scenes[0].layers = vec![test_layer("inset", -1500.0, 0.0, 1920.0, 1080.0)];
+        profile.resize_canvas(720, 1280);
+        let inset = &profile.scenes[0].layers[0];
+        assert!(inset.x < 0.0 && inset.x + inset.width > 0.0);
+        assert_eq!(inset.width / inset.height, 16.0 / 9.0);
+    }
+
+    #[test]
+    fn canvas_resize_round_trips_full_sources_without_new_crop() {
+        for kind in [LayerKind::Browser, LayerKind::Media, LayerKind::Image] {
+            let mut profile = ObsProfile::default();
+            let mut layer = test_layer("overlay", 0.0, 0.0, 1920.0, 1080.0);
+            layer.kind = kind;
+            profile.scenes[0].layers.push(layer.clone());
+            profile.resize_canvas(1280, 720);
+            assert_eq!(profile.scenes[0].layers[0].width, 1280.0);
+            profile.resize_canvas(720, 1280);
+            let fit = &profile.scenes[0].layers[0];
+            assert_eq!((fit.width, fit.height), (720.0, 405.0));
+            assert_eq!((fit.x, fit.y), (0.0, 438.0));
+            profile.resize_canvas(1920, 1080);
+            assert_eq!(profile.scenes[0].layers[0], layer);
+        }
+    }
+
+    #[test]
     fn layer_fit_and_magnetic_snap_preserve_obs_canvas_geometry() {
         let mut layer = ObsLayer {
             id: "l1".into(),
@@ -340,6 +445,34 @@ mod tests {
     }
 
     #[test]
+    fn actual_size_preview_is_pixel_for_pixel_on_scaled_displays() {
+        let viewport = Rect::from_min_max(Pos2::new(10.3, 52.7), Pos2::new(1150.7, 651.9));
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            for (w, h) in [(1920, 1080), (1080, 1920)] {
+                let (_, physical, zoom) = compute_zoomed_stage_rect(
+                    viewport,
+                    w as f32,
+                    h as f32,
+                    CanvasZoomMode::Manual(1.0),
+                    Vec2::ZERO,
+                    ppp,
+                );
+                assert_eq!(physical, (w, h));
+                assert_eq!(zoom, 1.0);
+                let (_, fit, zoom) = compute_zoomed_stage_rect(
+                    viewport,
+                    w as f32,
+                    h as f32,
+                    CanvasZoomMode::ScaleToWindow,
+                    Vec2::ZERO,
+                    ppp,
+                );
+                assert!((fit.0 as f32 - zoom * w as f32).abs() <= 1.0);
+            }
+        }
+    }
+
+    #[test]
     fn physical_stage_rect_snaps_to_exact_device_pixels_across_dpi_scales() {
         let viewport = Rect::from_min_max(Pos2::new(10.3, 52.7), Pos2::new(1209.7, 468.3));
         for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
@@ -369,6 +502,29 @@ mod tests {
             device_payload: json!({ "id": dev_id, "name": format!("Dev {dev_id}") }),
             ..ObsAudioChannel::default()
         }
+    }
+
+    #[test]
+    fn mic_upgrade_centers_one_sided_inputs_once_without_changing_custom_stereo() {
+        let mut profile = ObsProfile {
+            audio_default_migrated: true,
+            audio_channels: vec![
+                test_audio_channel("aud_mic_default", AudioChannelKind::Mic, "default"),
+                test_audio_channel("aud_custom", AudioChannelKind::Mic, "stereo"),
+                test_audio_channel("aud_spk_default", AudioChannelKind::Speaker, "headphones"),
+            ],
+            ..Default::default()
+        };
+        assert!(migrate_audio_defaults(&mut profile));
+        assert_eq!(profile.audio_channels[0].to_bridge_json()["mono"], true);
+        assert!(!profile.audio_channels[1].mono);
+        assert!(!profile.audio_channels[2].mono);
+        assert_eq!(profile.audio_channels[2].device_id, "headphones");
+        profile.audio_channels[0].mono = false;
+        let mut saved: ObsProfile =
+            serde_json::from_value(serde_json::to_value(profile).unwrap()).unwrap();
+        assert!(!migrate_audio_defaults(&mut saved));
+        assert!(!saved.audio_channels[0].mono);
     }
 
     #[test]
@@ -622,13 +778,15 @@ mod tests {
         ]);
         let synced = parse_synced_layers(&json!({
             "layers": [
-                { "id": "g_near", "sourceWidth": 1280, "sourceHeight": 700, "method": "game" },
+                { "id": "g_near", "sourceWidth": 1280, "sourceHeight": 700, "method": "game", "previewHwnd": "123456" },
                 { "id": "g_far", "sourceWidth": 1024, "sourceHeight": 768, "method": "game" },
                 { "id": "w_new", "sourceWidth": 1000, "sourceHeight": 700, "method": "wgc" },
                 { "id": "w_old", "sourceWidth": 900, "sourceHeight": 650, "method": "wgc" }
             ]
         }));
 
+        assert_eq!(synced[0].preview_hwnd, Some(123456));
+        assert_eq!(synced[1].preview_hwnd, None);
         let updated =
             apply_synced_layer_sizes(&mut layers, &synced, &mut just_added, 1920.0, 1080.0);
         assert_eq!(updated.len(), 4);
@@ -925,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_cadence_pauses_when_minimized_and_throttles_for_eco_and_unfocused_gaming() {
+    fn runtime_cadence_preserves_visible_stage_and_pauses_when_minimized_or_eco_live() {
         let base = RuntimePowerInput {
             minimized: false,
             focused: true,
@@ -936,6 +1094,7 @@ mod tests {
             is_recording: false,
             eco_mode: false,
             busy_or_polling: false,
+            fullscreen_game_foreground: false,
         };
 
         // Focused offline: fluid ~60 FPS local preview
@@ -944,18 +1103,38 @@ mod tests {
         assert_eq!(normal.peaks_interval_ms, Some(100));
         assert!(normal.allow_mediasdk_snapshot);
         assert!(!normal.drop_preview_buffers);
+        for (focused, is_live) in [(false, false), (true, true)] {
+            let cadence = compute_runtime_cadence(RuntimePowerInput {
+                focused,
+                is_live,
+                ..base
+            });
+            assert_eq!(cadence.preview_interval_ms, normal.preview_interval_ms);
+        }
 
-        // Unfocused while live (2nd monitor gaming): fluid ~36 FPS fast GDI, zero MediaSDK GPU stalls
+        // The visible stage on a second monitor must not lose the SDK canvas.
         let gaming = compute_runtime_cadence(RuntimePowerInput {
             focused: false,
             is_live: true,
             ..base
         });
-        assert_eq!(gaming.preview_interval_ms, Some(28));
+        assert_eq!(gaming.preview_interval_ms, normal.preview_interval_ms);
         assert_eq!(gaming.peaks_interval_ms, Some(180));
-        assert!(!gaming.allow_mediasdk_snapshot);
-        assert!(gaming.fast_preview_scale);
-        assert_eq!(gaming.max_preview_dim, 960);
+        assert!(gaming.allow_mediasdk_snapshot);
+        for cadence in [gaming, normal] {
+            assert!(!cadence.fast_preview_scale);
+            for size in [(1080, 608), (1920, 1080), (1080, 1920)] {
+                assert_eq!(
+                    effective_preview_target_size(
+                        Some(size),
+                        size.0 as i32,
+                        size.1 as i32,
+                        cadence.max_preview_dim
+                    ),
+                    Some(size)
+                );
+            }
+        }
 
         // High 3D shader GPU usage alone must NOT trigger stress while NVENC holds steady FPS
         assert!(!is_live_stream_genuinely_stressed(
@@ -981,7 +1160,41 @@ mod tests {
         assert!(eco_live.drop_preview_buffers);
         assert!(eco_live.preview_paused_by_eco);
 
-        // Minimized offline: 0 polling, 0 repaint, buffers dropped
+        // A fullscreen game in the foreground hands the GPU back: offline the preview pauses
+        // like minimize (with a 1s repaint to recover on alt-tab), live only the editor
+        // preview copy is throttled while the encoder keeps its cadence.
+        let game_offline = compute_runtime_cadence(RuntimePowerInput {
+            fullscreen_game_foreground: true,
+            focused: false,
+            ..base
+        });
+        assert_eq!(game_offline.preview_interval_ms, None);
+        assert_eq!(game_offline.peaks_interval_ms, None);
+        assert_eq!(game_offline.repaint_interval_ms, Some(1000));
+        assert!(!game_offline.allow_mediasdk_snapshot);
+        assert!(game_offline.drop_preview_buffers);
+
+        let game_live = compute_runtime_cadence(RuntimePowerInput {
+            fullscreen_game_foreground: true,
+            focused: false,
+            is_live: true,
+            ..base
+        });
+        assert_eq!(game_live.preview_interval_ms, Some(250));
+        assert_eq!(game_live.peaks_interval_ms, Some(500));
+        assert_eq!(game_live.repaint_interval_ms, Some(250));
+        assert!(!game_live.drop_preview_buffers);
+        assert!(game_live.allow_mediasdk_snapshot);
+
+        // Focused on Lite (even if a fullscreen window exists elsewhere): unchanged.
+        let game_focused = compute_runtime_cadence(RuntimePowerInput {
+            fullscreen_game_foreground: true,
+            ..base
+        });
+        assert_eq!(game_focused.preview_interval_ms, Some(16));
+        assert!(game_focused.allow_mediasdk_snapshot);
+
+        // Minimize stops polling but keeps the last good frame for restore.
         let min_idle = compute_runtime_cadence(RuntimePowerInput {
             minimized: true,
             ..base
@@ -989,7 +1202,20 @@ mod tests {
         assert_eq!(min_idle.preview_interval_ms, None);
         assert_eq!(min_idle.peaks_interval_ms, None);
         assert_eq!(min_idle.repaint_interval_ms, None);
-        assert!(min_idle.drop_preview_buffers);
+        assert!(!min_idle.drop_preview_buffers);
+        assert!(!min_idle.allow_mediasdk_snapshot);
+        for is_recording in [false, true] {
+            let hidden = compute_runtime_cadence(RuntimePowerInput {
+                minimized: true,
+                focused: false,
+                is_recording,
+                is_live: !is_recording,
+                ..base
+            });
+            assert_eq!(hidden.preview_interval_ms, None);
+            assert!(!hidden.allow_mediasdk_snapshot);
+            assert!(!hidden.drop_preview_buffers);
+        }
 
         // Idle offline with preview off & no audio: 0 repaint
         let idle = compute_runtime_cadence(RuntimePowerInput {
@@ -1132,6 +1358,61 @@ mod tests {
         assert_eq!(format_compact_count(950), "950");
         assert_eq!(format_compact_count(2_450), "2.5K");
         assert_eq!(format_compact_count(1_250_000), "1.2M");
+    }
+
+    #[test]
+    fn native_media_size_fits_full_layers_and_leaves_custom_transforms_alone() {
+        let mut media = test_layer("movie", 0.0, 0.0, 720.0, 1280.0);
+        media.kind = LayerKind::Media;
+        let synced = parse_synced_layers(&json!({
+            "layers": [{"id":"movie", "sourceWidth":1920, "sourceHeight":1080}]
+        }));
+        let mut layers = [media.clone()];
+        apply_synced_layer_sizes(&mut layers, &synced, &mut HashSet::new(), 720.0, 1280.0);
+        assert_eq!(
+            (layers[0].width, layers[0].height, layers[0].y),
+            (720.0, 405.0, 438.0)
+        );
+        assert_eq!((layers[0].crop_left, layers[0].crop_right), (0.0, 0.0));
+
+        let mut late = media.clone();
+        late.source_width = 1280.0;
+        late.source_height = 720.0;
+        apply_runtime_layer_resize(&mut late, 1920.0, 1080.0, 720.0, 1280.0);
+        assert_eq!(late, layers[0]);
+
+        for mut custom in [
+            ObsLayer {
+                locked: true,
+                ..media.clone()
+            },
+            ObsLayer {
+                ratio_locked: true,
+                ..media.clone()
+            },
+            ObsLayer {
+                crop_top: 30.0,
+                ..media.clone()
+            },
+            ObsLayer {
+                x: 100.0,
+                width: 320.0,
+                height: 180.0,
+                ..media
+            },
+        ] {
+            let mut expected = custom.clone();
+            expected.source_width = 1920.0;
+            expected.source_height = 1080.0;
+            apply_synced_layer_sizes(
+                std::slice::from_mut(&mut custom),
+                &synced,
+                &mut HashSet::new(),
+                720.0,
+                1280.0,
+            );
+            assert_eq!(custom, expected);
+        }
     }
 
     #[test]
@@ -1345,8 +1626,53 @@ mod tests {
     fn default_browser_source_dimensions_matches_canvas_orientation() {
         assert_eq!(default_browser_source_dimensions(1080, 1920), (1080, 1920));
         assert_eq!(default_browser_source_dimensions(720, 1280), (1080, 1920));
-        assert_eq!(default_browser_source_dimensions(1920, 1080), (800, 600));
-        assert_eq!(default_browser_source_dimensions(1080, 1080), (800, 600));
+        assert_eq!(default_browser_source_dimensions(1920, 1080), (1920, 1080));
+        assert_eq!(default_browser_source_dimensions(1080, 1080), (1080, 1080));
+    }
+
+    #[test]
+    fn sociabuzz_always_auto_fits_and_crop_reset_preserves_visual_position() {
+        let mut profile = ObsProfile::default();
+        let base = ObsLayer {
+            kind: LayerKind::Browser,
+            payload: json!({"url":"https://WWW.SociaBuzz.com:443/pro/alert", "autoFitBounds":true}),
+            source_width: 800.0,
+            source_height: 600.0,
+            x: 125.0,
+            y: 100.0,
+            width: 350.0,
+            height: 300.0,
+            crop_left: 50.0,
+            crop_right: 50.0,
+            ..ObsLayer::default()
+        };
+        // Tanpa autoFitExplicit — harus dipaksa true oleh normalisasi.
+        let mut no_explicit = base.clone();
+        // Dengan autoFitExplicit true — tetap dipaksa (idempoten).
+        let mut explicit = base.clone();
+        explicit.payload["autoFitExplicit"] = json!(true);
+        // Manual override false — harus ditimpa karena sociabuzz selalu auto-fit.
+        let mut manual_off = base.clone();
+        manual_off.payload["autoFitBounds"] = json!(false);
+        // Bukan sociabuzz — tidak disentuh.
+        let mut other = base.clone();
+        other.payload["url"] = json!("https://notsociabuzz.com/sociabuzz.com");
+        profile.scenes[0].layers = vec![no_explicit, explicit, manual_off, other.clone()];
+        profile.normalize_video_settings();
+        let layers = &profile.scenes[0].layers;
+
+        // Semua layer sociabuzz dipaksa auto-fit.
+        for i in 0..3 {
+            assert!(browser_auto_fit_enabled(&layers[i]), "layer {i} harus auto-fit");
+            assert_eq!(
+                layers[i].payload["autoFitExplicit"], json!(true),
+                "layer {i} autoFitExplicit harus true"
+            );
+            // Crop direset sambil mempertahankan posisi visual: x=100, w=400, crop_left=0.
+            assert_eq!((layers[i].x, layers[i].width, layers[i].crop_left), (100.0, 400.0, 0.0));
+        }
+        // Layer non-sociabuzz tidak diubah.
+        assert_eq!(layers[3], other);
     }
 
     #[test]
@@ -1360,7 +1686,7 @@ mod tests {
             height: 600.0,
             source_width: 800.0,
             source_height: 600.0,
-            payload: json!({ "url": "https://sociabuzz.com/test" }),
+            payload: json!({ "url": "https://sociabuzz.com/test", "autoFitBounds": true, "autoFitExplicit": true }),
             ..ObsLayer::default()
         };
 
