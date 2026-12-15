@@ -80,7 +80,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     return { found: waitingWindows.some(w => resolveLiveWindowParam(w.payload, combinedWindows).matchedLive) };
   },
 
-  'mediasdk.listSources': async () => {
+  'mediasdk.listSources': async (params) => {
     await initMediaSdk();
     const [
       monitors,
@@ -102,7 +102,10 @@ module.exports = function createSceneRpcHandlers(ctx) {
         includeMinimized: true,
         showIcon: false,
       }).catch(() => ({ windowParams: [] })),
-      callMediaSdk('ls_camera.EnumInputs', {}).catch(() => ({ devices: [] })),
+      // Avoid starting the DirectShow helper for installs without Camera support.
+      params?.includeCameras === false
+        ? { devices: [] }
+        : callMediaSdk('ls_camera.EnumInputs', {}).catch(() => ({ devices: [] })),
       enumerateMediaEncoders(),
       callMediaSdk('ls_audio.EnumCaptureAudio', {}).catch(() => null),
       callMediaSdk('ls_audio.GetDefaultInput', {}).catch(() => null),
@@ -168,7 +171,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
   },
 
   // Full OBS Studio multi-layer scene + multi-channel audio mixer synchronizer
-  'mediasdk.syncObsScene': async (params) => {
+  'mediasdk.syncObsScene': async function syncScene(params, rebuilt = false) {
     const width = Number(params.width) || 1920;
     const height = Number(params.height) || 1080;
     const fps = Number(params.fps) || 60;
@@ -181,6 +184,11 @@ module.exports = function createSceneRpcHandlers(ctx) {
 
     await initMediaSdk({ width, height, fps });
     elevateMediaProcessPriorities();
+    // Select the display size before the first viewport request. Keep a confirmed
+    // surface stable during preflight so the editor's handle stays valid.
+    if (!params.prepareLive || !state.stTextureId) {
+      state.compactPreview = params.compactPreview === true;
+    }
     await ensureCanvasReady(width, height, fps, layoutMode);
 
     state.previewEnabled = previewEnabled;
@@ -526,15 +534,28 @@ module.exports = function createSceneRpcHandlers(ctx) {
           callMediaSdk, layoutCanvasInfo, state.usingLayoutScene, newlyAddedVisualIds
         );
         if (failures) {
+          const rebuild = !rebuilt && !state.usingLayoutScene && !pendingSceneSwitchTransition &&
+            !state.activeStreamId && !state.isStreaming && !state.activeRecordStreamId && !state.isRecording &&
+            failures.size === orderedVisualIds.length && failures.size === newlyAddedVisuals.length &&
+            [...failures.values()].every(e => !/timed out|dispatch failed|IPC disconnected/i.test(e.message));
           for (const { clientId, entry } of newlyAddedVisuals) {
             if (!failures.has(entry.visualId)) continue;
-            sourceFailed(entry.layer, failures.get(entry.visualId));
+            if (!rebuild) sourceFailed(entry.layer, failures.get(entry.visualId));
             state.visualLayerMap.delete(clientId);
             state.visualRuntimeState.delete(entry.visualId);
             if (entry.kind === 'browser') destroyBrowserSource(clientId);
           }
           await callMediaSdk('ls_visual.Remove', { visualIds: [...failures.keys()] })
             .catch(err => warnScene('removeUnattachedVisuals', err));
+          if (rebuild) {
+            await stSurfacePromise;
+            await callMediaSdk('ls_canvas.DestoryCanvas', {canvasId: state.activeCanvasId});
+            state.activeCanvasId = null;
+            state.displayCanvasId = null;
+            state.activeVisualIds = [];
+            state.activeClientSceneId = '';
+            return syncScene(params, true);
+          }
           for (let i = orderedVisualIds.length - 1; i >= 0; --i) {
             if (failures.has(orderedVisualIds[i])) orderedVisualIds.splice(i, 1);
           }
@@ -583,16 +604,57 @@ module.exports = function createSceneRpcHandlers(ctx) {
         }
       }
 
+      // Reconcile with the actual Program canvas before going live. A successful
+      // local preview or a cached visual ID alone does not prove attachment.
+      if ((params.prepareLive || pendingSceneSwitchTransition || (state.isStreaming && newlyAddedVisuals.length))
+          && state.usingLayoutScene && orderedVisualIds.length) {
+        const missing = await visuals.missingVisuals(callMediaSdk, layoutCanvasInfo, orderedVisualIds);
+        if (missing?.length) {
+          const errors = await visuals.attachVisuals(callMediaSdk, layoutCanvasInfo, true, missing);
+          const stillMissing = await visuals.missingVisuals(callMediaSdk, layoutCanvasInfo, missing);
+          const failed = stillMissing ?? [...(errors?.keys() ?? [])];
+          if (failed.length) {
+            const names = desiredLayers.filter(l => failed.includes(state.visualLayerMap.get(String(l.id))?.visualId))
+              .map(l => l.name || l.kind);
+            await discardIncomingScene();
+            throw new Error('Missing from LIVE canvas: ' + names.join(', ') + '. Check Sources and retry.');
+          }
+          state.orderDirty = true;
+        }
+      }
       const orderChanged = orderedVisualIds.length !== state.activeVisualIds.length ||
         orderedVisualIds.some((id, i) => id !== state.activeVisualIds[i]);
-      if (orderChanged && orderedVisualIds.length > 1 && state.usingLayoutScene) {
-        await callMediaSdk('ls_layout.ResetOrder', {
-          canvasInfo: layoutCanvasInfo,
-          visualIds: orderVisualIdsTopToBottom(orderedVisualIds),
-        }).catch((err) => warnScene('resetLayerOrder', err));
+      if ((orderChanged || params.prepareLive || state.orderDirty)
+          && orderedVisualIds.length > 1 && state.usingLayoutScene) {
+        try {
+          const result = await callMediaSdk('ls_layout.ResetOrder', {
+            canvasInfo: layoutCanvasInfo,
+            visualIds: orderVisualIdsTopToBottom(orderedVisualIds),
+          });
+          if (result?.lessVisualIds?.length || result?.moreVisualIds?.length) {
+            throw new Error('Program layer order does not match the scene.');
+          }
+          state.orderDirty = false;
+        } catch (err) {
+          state.orderDirty = true;
+          warnScene('resetLayerOrder', err);
+          if (params.prepareLive || pendingSceneSwitchTransition) {
+            await discardIncomingScene();
+            throw new Error('Cannot apply Program layer order: ' + err.message);
+          }
+        }
       }
     }
 
+    if (params.prepareLive || pendingSceneSwitchTransition) {
+      const missingOverlay = desiredLayers.find(l =>
+        ['image', 'text', 'browser', 'alert_box', 'slideshow', 'color'].includes(l.kind)
+        && sourceFailures.has(String(l.id)));
+      if (missingOverlay) {
+        await discardIncomingScene();
+        throw sourceFailures.get(String(missingOverlay.id));
+      }
+    }
     if (desiredLayers.length && !orderedVisualIds.length &&
         (sourceFailures.size || pendingSceneSwitchTransition || params.prepareLive)) {
       state.activeVisualIds = [];
@@ -612,6 +674,8 @@ module.exports = function createSceneRpcHandlers(ctx) {
         await discardIncomingScene();
         throw err;
       }
+      // SwitchScene can assign a new preview ID even when the dimensions match.
+      state.displayCanvasId = null;
       await applyLayoutCanvasViewport(width, height).catch((err) =>
         warnScene('applyLayoutCanvasViewport', err)
       );
@@ -1011,9 +1075,22 @@ module.exports = function createSceneRpcHandlers(ctx) {
     return lastResult;
   },
 
+  'mediasdk.setEditorSampling': async ({ interval, seq }) => {
+    // Focus changes may arrive out of order from separate UI tasks.
+    if (Number.isSafeInteger(seq) && seq > (state.editorSampleSeq || 0)
+        && [0, 250, 500, 1000].includes(interval)) {
+      state.editorSampleSeq = seq;
+      state.editorSampleMs = interval;
+      for (const rec of state.browserWindows.values()) rec.updateSampling?.();
+    }
+    return { interval: state.editorSampleMs ?? 250 };
+  },
+
   'mediasdk.setPreviewEnabled': async (params) => {
     state.previewEnabled = Boolean(params.enabled);
-    if (state.mediaSdkReady) {
+    // The encoder shares the SDK render clock. Hiding the editor must never
+    // stop that clock or re-enable it unnecessarily.
+    if (state.mediaSdkReady && state.previewEnabled) {
       await ensureHeadlessSharedTextureSurface(state.canvasWidth, state.canvasHeight).catch((err) =>
         warnScene('setPreviewEnabled', err)
       );

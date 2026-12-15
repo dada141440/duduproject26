@@ -1248,3 +1248,35 @@ test('orderVisualIdsTopToBottom reverses bottom-to-top OBS layers for MediaSDK R
   assert.deepEqual(topToBottom, ['display_capture_top', 'game_capture_bottom']);
   assert.deepEqual(bottomToTop, ['game_capture_bottom', 'display_capture_top']);
 });
+
+test('a scan without camera support skips DirectShow but keeps display and audio discovery', async () => {
+  const calls = [];
+  const scan = require('../app/rpc/scene.js')({
+    initMediaSdk: async () => {},
+    callMediaSdk: async method => {
+      calls.push(method);
+      return { devices: ['camera'], monitorParam: ['display'] };
+    },
+    enumerateMediaEncoders: async () => ({}),
+    filterEnumeratedAppAudios, mergeCaptureWindows, state: {},
+    fs: { existsSync: () => false }, path,
+  })['mediasdk.listSources'];
+  const result = await scan({includeCameras: false});
+  assert.deepEqual(result.monitors, ['display']);
+  assert.deepEqual(result.cameras, []);
+  assert.ok(calls.includes('ls_audio.EnumCaptureAudio'));
+  assert.ok(!calls.includes('ls_camera.EnumInputs'));
+  assert.deepEqual((await scan({includeCameras:true})).cameras, ['camera']);
+  assert.deepEqual((await scan()).cameras, ['camera']);
+});
+
+test('media edge crop changes SDK clip without rescaling or reopening playback', () => {
+  const base = { kind: 'media', mediaPath: 'clip.mp4', sourceWidth: 1920, sourceHeight: 1080,
+    x: 10, y: 15, width: 960, height: 540 };
+  const crop = { ...base, cropLeft: 160, cropTop: 40, x: 90, y: 35, width: 880, height: 520 };
+  const transform = layer => composeLayerTransformWithClientCrop(layer, 1920, 1080, 60, 4).transform;
+  assert.deepEqual(transform(crop).scale, transform(base).scale);
+  assert.deepEqual(transform(crop).clip, { x: 160, y: 40, z: 0, w: 0 });
+  assert.deepEqual(transform(crop).translate, { x: 90, y: 35 });
+  assert.equal(buildSceneLayerSignature(crop), buildSceneLayerSignature(base));
+});

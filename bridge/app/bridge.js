@@ -724,6 +724,8 @@ function loadMediaSdkAddon() {
       state.lastLayoutWidth = 0;
       state.lastLayoutHeight = 0;
       state.stConnected = false;
+      state.fullDisplayRequired = false;
+      state.displayCanvasWidth = state.displayCanvasHeight = 0;
       state.stPreviewId = 0;
       state.stTextureWidth = 0;
       state.stTextureHeight = 0;
@@ -1000,7 +1002,7 @@ async function startMediaSdk(params = {}) {
   state.canvasFps = fps;
 
   // Connect STService SharedTexture native IPC channel so display_impl_ver=2 Preview::Display
-  // receives a confirmed full-resolution DX11 shared render target without opening any BrowserWindow.
+  // receives a confirmed DX11 shared render target without opening any BrowserWindow.
   try {
     const rc = loadMediaSdkAddon();
     if (typeof rc.NativeBridgeConnect === 'function') {
@@ -1996,7 +1998,10 @@ async function refreshVisualClientCrop(entry, { waitForFrameMs = 0 } = {}) {
   return entry;
 }
 
-async function ensureHeadlessSharedTextureSurface(width, height) {
+const ensureHeadlessSharedTextureSurface = require('./runtime/preview_surface.js')
+  .createDisplayScheduler(state, negotiateDisplay);
+
+async function negotiateDisplay(width, height) {
   if (!state.mediaSdkReady) return false;
 
   await callMediaSdk('ls_layout.SetDisplay', {
@@ -2140,19 +2145,23 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
 
   if (
     state.activeCanvasId &&
-    state.usingLayoutScene &&
     state.activeLayoutMode !== layoutMode
   ) {
     await flushAllDeferredTransitionScenes();
     const oldCanvas = String(state.activeCanvasId);
     state.pendingTransitionCleanups.set(oldCanvas, {
       canvasId: state.activeCanvasId,
-      sceneId: state.activeSceneId,
+      sceneId: state.usingLayoutScene ? state.activeSceneId : null,
       layoutMode: state.activeLayoutMode,
       visualEntries: state.visualLayerMap,
       filterId: state.activeCanvasTransitionFilterId,
     });
     await cleanupDeferredTransitionScene(oldCanvas);
+    if (!state.usingLayoutScene) {
+      await callMediaSdk('ls_canvas.DestoryCanvas', { canvasId: oldCanvas })
+        .catch(err => debugBridgeCatch('releaseFallbackCanvas', err));
+    }
+    state.displayCanvasId = null;
     state.visualLayerMap.clear();
     state.activeVisualIds = [];
     state.activeCanvasId = null;
@@ -2172,27 +2181,32 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
   };
 
   if (!state.activeCanvasId) {
-    const desiredSceneId = layoutMode === 1 ? 'obs_scene_portrait' : 'obs_scene_main';
-    state.activeSceneId = desiredSceneId;
-    const sceneInfo = { layoutMode, sceneId: desiredSceneId };
-    try {
-      await callMediaSdk('ls_layout.SwitchMode', { layoutMode }).catch((err) =>
-        debugBridgeCatch('ensureCanvasReady.switchMode', err)
-      );
-      const sc = await callMediaSdk('ls_layout.CreateScene', { sceneInfo });
-      const canvasId = layoutCanvasId(sc, layoutMode);
-      if (canvasId) {
-        const sceneId = String(sc.sceneId || desiredSceneId);
-        await callMediaSdk('ls_layout.SwitchScene', {
-          sceneInfo: { layoutMode, sceneId },
-        });
-        state.activeSceneId = sceneId;
+    // Re-entering an orientation can race deferred removal of the old scene.
+    // Never reuse its ID, and allow the layout one retry before raw canvas fallback.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const sceneInfo = { layoutMode, sceneId: `obs_program_${layoutMode}_${++state.sceneSwitchSeq}` };
+      let created;
+      try {
+        await callMediaSdk('ls_layout.SwitchMode', { layoutMode }).catch((err) =>
+          debugBridgeCatch('ensureCanvasReady.switchMode', err)
+        );
+        const sc = await callMediaSdk('ls_layout.CreateScene', { sceneInfo });
+        created = { layoutMode, sceneId: String(sc.sceneId || sceneInfo.sceneId) };
+        const canvasId = layoutCanvasId(sc, layoutMode);
+        if (!canvasId) throw new Error('No canvas for the selected orientation.');
+        await callMediaSdk('ls_layout.SwitchScene', {sceneInfo: created});
+        state.activeSceneId = created.sceneId;
         state.activeCanvasId = canvasId;
         state.activeLayoutMode = layoutMode;
         state.usingLayoutScene = true;
+        break;
+      } catch (err) {
+        debugBridgeCatch('ensureCanvasReady.layoutSceneFallback', err);
+        if (/timed out|IPC disconnected|dispatch failed/.test(err.message)) throw err;
+        if (created) await callMediaSdk('ls_layout.RemoveScene', {sceneInfos:[created]})
+          .catch(e => debugBridgeCatch('discardInvalidScene', e));
+        if (!attempt) await new Promise(resolve => setTimeout(resolve, 200));
       }
-    } catch (err) {
-      debugBridgeCatch('ensureCanvasReady.layoutSceneFallback', err);
     }
 
     if (state.activeCanvasId) {
@@ -2203,6 +2217,7 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
         throw new Error('MediaSDK did not create a canvas for the selected orientation.');
       }
       state.activeCanvasId = created.canvasId;
+      state.activeSceneId = '';
       state.activeLayoutMode = layoutMode;
       state.usingLayoutScene = false;
     }
@@ -2538,6 +2553,11 @@ const { createCaptureGuard } = require('./runtime/capture_guard.js');
 const captureGuard = createCaptureGuard({
   state, callMediaSdk, readVisualFrame, destroyEntryVisualFilters, clearVisualResyncTimer, clearGameFallbackTimer,
   orderVisualIdsTopToBottom, sendEvent, debugBridgeCatch,
+  async restoreOverlay(entry) {
+    const attr = buildVisualUniAttrForEntry(entry, entry.layer, state.canvasWidth, state.canvasHeight, state.canvasFps);
+    await callMediaSdk('ls_visual.SetVisualUniAttr', { visualId: entry.visualId, visualUniAttr: attr });
+    recordAppliedVisualUniAttr(entry, attr);
+  },
   async createReplacement(entry) {
     const { canvasWidth: w, canvasHeight: h, canvasFps: fps } = state;
     if (entry.backend === 'ls_monitor') {

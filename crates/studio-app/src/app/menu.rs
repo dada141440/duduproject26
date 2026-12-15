@@ -81,8 +81,7 @@ impl StudioLiteApp {
                 {
                     self.edit_source_layer_id = Some(layer.id.clone());
                 } else {
-                    self.add_source_kind = LayerKind::MobileCast;
-                    self.add_source_selection = None;
+                    self.open_add_source_modal_for(LayerKind::MobileCast);
                     self.add_source_name =
                         format!("Mobile Cast {}", self.active_scene().layers.len() + 1);
                     self.show_add_source_modal = true;
@@ -206,6 +205,13 @@ impl StudioLiteApp {
         if checked(ui, "Studio Mode", self.studio_mode) {
             self.execute_hotkey_action(HotkeyAction::ToggleStudioMode);
         }
+        if checked(ui, "Low Power Preview", self.profile.low_power_preview) {
+            self.profile.low_power_preview = !self.profile.low_power_preview;
+            self.save_profile();
+            if self.can_resize_canvas() && !self.studio_mode {
+                self.trigger_scene_sync();
+            }
+        }
         if checked(ui, "Eco Mode", self.profile.eco_mode) {
             self.execute_hotkey_action(HotkeyAction::ToggleEcoMode);
         }
@@ -291,6 +297,9 @@ impl StudioLiteApp {
         ) {
             self.execute_hotkey_action(HotkeyAction::RenameScene);
         }
+        if menu_command(ui, "Export Scenes...", true, None) {
+            self.export_scenes();
+        }
         if menu_command(ui, "Import Scenes...", true, None) {
             self.open_scene_import();
         }
@@ -366,7 +375,25 @@ impl StudioLiteApp {
                             self.choose_source(choice);
                         }
                     });
+                    #[cfg(windows)]
+                    if self.virtual_camera.is_some() && ui.button(RichText::new("CAM ON • Stop").color(Color32::LIGHT_RED)).clicked() {
+                        self.virtual_camera = None;
+                    }
                     menu(ui, "Tools", |ui| {
+                        #[cfg(windows)]
+                        if self.virtual_camera.is_some() {
+                            if menu_command(ui, "Stop Virtual Camera", true, None) {
+                                self.virtual_camera = None;
+                            }
+                        } else if menu_command(ui, "Start OBS Virtual Camera (Program)", true, None) {
+                            match self.preview_surface.filter(|_| self.mediasdk_ready && self.scene_synced_once) {
+                                Some(surface) => match VirtualCamera::start(surface, self.profile.is_portrait) {
+                                    Ok(cam) => self.virtual_camera = Some(cam),
+                                    Err(err) => self.error_banner = Some(err),
+                                },
+                                None => self.error_banner = Some("Virtual Camera needs a confirmed MediaSDK Program surface. Enable preview and sync a scene first.".into()),
+                            }
+                        }
                         if menu_command(ui, "Advanced Audio Properties...", true, None) {
                             self.show_advanced_audio_modal = true;
                         }

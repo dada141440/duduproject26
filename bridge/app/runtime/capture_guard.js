@@ -1,6 +1,6 @@
 'use strict';
 
-const { attachVisuals } = require('./visual_sources.js');
+const { attachVisuals, missingVisuals } = require('./visual_sources.js');
 
 // A local preview, an RTMP connection and a transparent overlay can all be healthy
 // while the capture used by the encoder has no texture.
@@ -8,7 +8,7 @@ function hasSentVideo(stat) {
   return Number(stat?.totalVideoPackets) > 0 || Number(stat?.videoSendBitrate) > 0;
 }
 
-function createCaptureGuard({ state, callMediaSdk, readVisualFrame, createReplacement, configureReplacement,
+function createCaptureGuard({ state, callMediaSdk, readVisualFrame, createReplacement, configureReplacement, restoreOverlay,
   destroyEntryVisualFilters, clearVisualResyncTimer, clearGameFallbackTimer,
   orderVisualIdsTopToBottom, sendEvent, debugBridgeCatch }) {
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -185,6 +185,76 @@ function createCaptureGuard({ state, callMediaSdk, readVisualFrame, createReplac
     return result;
   }
 
+  // Inspect layout metadata, never pull full frames to look for an overlay.
+  // Transparent alerts can be intentionally idle. Reapply only confirmed changes.
+  const overlays = new Set(['browser', 'image', 'text', 'slideshow', 'color', 'alert_box']);
+  let nextAudit = 0;
+  let auditing = false;
+  let lastWarning = '';
+  async function auditProgram(started = false) {
+    if (auditing || !state.isStreaming || !state.usingLayoutScene || !state.activeCanvasId ||
+        (!started && Date.now() < nextAudit)) return;
+    const entries = [...state.visualLayerMap].filter(([, e]) => overlays.has(e.kind) && e.layer?.visible !== false);
+    if (!entries.length) return;
+    const stream = state.activeStreamId;
+    const canvasId = state.activeCanvasId;
+    const revision = state.lastSceneSyncAt;
+    const canvasInfo = {canvasId, sceneInfo: {layoutMode: state.activeLayoutMode, sceneId: state.activeSceneId}};
+    const current = () => state.isStreaming && state.activeStreamId === stream && state.activeCanvasId === canvasId &&
+      state.lastSceneSyncAt === revision && entries.every(([id, e]) => state.visualLayerMap.get(id) === e);
+    auditing = true;
+    nextAudit = Date.now() + 8000;
+    if (started) lastWarning = '';
+    let affected = entries[0];
+    try {
+      const reply = await callMediaSdk('ls_layout.EnumVisuals', { canvasInfo }, 1500);
+      if (!current()) return;
+      if (!Array.isArray(reply?.visualInfos)) return;
+      const present = new Map(reply.visualInfos.map(v => [String(v.visualId), v]));
+      const missing = entries.filter(([,e]) => !present.has(String(e.visualId)));
+      const hidden = entries.filter(([,e]) => present.get(String(e.visualId))?.visualUniAttr?.visible === false);
+      if (!started && !state.orderDirty && !missing.length && !hidden.length) {
+        lastWarning = '';
+        return;
+      }
+      await serialize(async () => {
+        if (!current()) return;
+        if (missing.length) {
+          affected = missing[0];
+          const ids = missing.map(([,e]) => e.visualId);
+          const failures = await attachVisuals(callMediaSdk, canvasInfo, true, ids);
+          if (!current()) return;
+          if (failures?.size) throw failures.values().next().value;
+          const absent = await missingVisuals(callMediaSdk, canvasInfo, ids);
+          if (absent?.length) throw new Error('Overlay still missing from LIVE Program.');
+        }
+        for (const pair of [...missing, ...hidden]) {
+          if (!current()) return;
+          affected = pair;
+          await restoreOverlay(pair[1]);
+        }
+        if (!current()) return;
+        if (state.activeVisualIds.length > 1) {
+          state.orderDirty = true;
+          const order = await callMediaSdk('ls_layout.ResetOrder', {
+            canvasInfo, visualIds: orderVisualIdsTopToBottom(state.activeVisualIds),
+          });
+          if (order?.moreVisualIds?.length || order?.lessVisualIds?.length)
+            throw new Error('Cannot confirm LIVE Program layer order.');
+          state.orderDirty = false;
+        }
+        lastWarning = '';
+      });
+    } catch (err) {
+      if (!current()) return;
+      const message = 'LIVE overlay check failed: ' + err.message;
+      if (message !== lastWarning) sendEvent('bridge.warn', {stage:'createVisual', layerId:affected[0], message});
+      lastWarning = message;
+    } finally {
+      auditing = false;
+    }
+  }
+
   let checking = false;
   function monitor() {
     if (checking || !state.isStreaming) return;
@@ -192,7 +262,7 @@ function createCaptureGuard({ state, callMediaSdk, readVisualFrame, createReplac
     const counts = { ready: 0, missing: 0, unknown: 0 };
     screenChecks = counts;
     // Telemetry runs every few seconds. Only attempt a swap on sustained loss, never on a dark scene.
-    const checks = [];
+    const checks = [auditProgram()];
     for (const [id, entry] of state.visualLayerMap) {
       if (!['ls_game', 'ls_monitor', 'ls_window', 'ls_game_client_wgc'].includes(entry.backend)) continue;
       counts.unknown++;
@@ -227,7 +297,7 @@ function createCaptureGuard({ state, callMediaSdk, readVisualFrame, createReplac
       .finally(() => { checking = false; });
   }
 
-  return { serialize, recover, beforeLive, monitor, takeScreenChecks };
+  return { serialize, recover, beforeLive, monitor, auditProgram, takeScreenChecks };
 }
 
 module.exports = { createCaptureGuard, hasSentVideo };

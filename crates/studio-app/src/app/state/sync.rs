@@ -114,6 +114,7 @@ impl StudioLiteApp {
         let height = self.profile.height;
         let fps = self.profile.fps;
         let preview_enabled = self.profile.preview_enabled;
+        let compact_preview = self.profile.low_power_preview;
         let prog_idx = self.program_scene_idx_safe();
         let prog_scene_id = self
             .profile
@@ -145,6 +146,7 @@ impl StudioLiteApp {
                     "height": height,
                     "fps": fps,
                     "previewEnabled": preview_enabled,
+                    "compactPreview": compact_preview,
                     "layers": layers_json,
                     "audioChannels": audios_json,
                 }),
@@ -355,11 +357,33 @@ impl StudioLiteApp {
             );
             let active = self.profile.active_scene_idx;
             let program_idx = self.program_scene_idx_safe();
-            let mut layers = self.available_layers(active);
+            // A shared Program frame already contains every source. Skip cloning
+            // the scene tree unless the editor needs an independent Preview or auto-fit.
+            let output_active = self.is_live || self.is_recording;
+            let independent_preview =
+                self.studio_mode && (active != program_idx || self.scene_dirty);
+            let program_layers = |idx: usize| {
+                if output_active
+                    && !self.profile.scenes[idx].layers.iter().any(|l| {
+                        l.visible
+                            && (l.kind == LayerKind::NestedScene
+                                || (l.kind == LayerKind::Browser && browser_auto_fit_enabled(l)))
+                    })
+                {
+                    Vec::new()
+                } else {
+                    self.available_layers(idx)
+                }
+            };
+            let mut layers = if independent_preview {
+                self.available_layers(active)
+            } else {
+                program_layers(active)
+            };
             let mut program = if !self.studio_mode {
                 ProgramPreview::Single
             } else if program_idx != active {
-                ProgramPreview::Separate(self.available_layers(program_idx))
+                ProgramPreview::Separate(program_layers(program_idx))
             } else if self.scene_dirty {
                 // Preview edits have not been transitioned to the on-air canvas.
                 ProgramPreview::OnAirOnly
@@ -394,6 +418,13 @@ impl StudioLiteApp {
             };
             let job = PreviewJob {
                 capture_at: tick,
+                // In background mode the scheduled UI tick can consume the previous
+                // result. Avoid a second full-window render for every worker reply.
+                repaint_on_publish: is_dragging
+                    || self.active_transition.is_some()
+                    || !cadence.fast_preview_scale
+                    || preview_ms >= 250
+                    || self.profile.eco_mode,
                 preview_gen: self.preview_scene_gen,
                 program_gen: self.program_scene_gen,
                 canvas_w: cw,
@@ -403,6 +434,7 @@ impl StudioLiteApp {
                 userdata_dir: self.userdata_dir(),
                 layers,
                 program,
+                output_active,
                 awaiting_scene: self.mediasdk_ready
                     && (self.sync_inflight.load(Ordering::SeqCst) || self.scene_dirty),
                 allow_mediasdk_snapshot: cadence.allow_mediasdk_snapshot,
@@ -423,8 +455,13 @@ impl StudioLiteApp {
         };
         self.busy_label = Some("Scanning devices...".into());
         let tx = self.tx.clone();
+        let include_cameras = self.hub.camera_active;
         thread::spawn(move || {
-            match client.call("mediasdk.listSources", json!({}), Duration::from_secs(35)) {
+            match client.call(
+                "mediasdk.listSources",
+                json!({"includeCameras":include_cameras}),
+                Duration::from_secs(35),
+            ) {
                 Ok(src) => {
                     optimize_bridge_response_pids(&src);
                     let mut catalog = parse_hardware_catalog(&src);
@@ -445,9 +482,13 @@ impl StudioLiteApp {
             return;
         };
         let tx = self.tx.clone();
+        let include_cameras = self.hub.camera_active;
         thread::spawn(move || {
-            if let Ok(src) = client.call("mediasdk.listSources", json!({}), Duration::from_secs(20))
-            {
+            if let Ok(src) = client.call(
+                "mediasdk.listSources",
+                json!({"includeCameras":include_cameras}),
+                Duration::from_secs(20),
+            ) {
                 optimize_bridge_response_pids(&src);
                 let mut catalog = parse_hardware_catalog(&src);
                 augment_catalog_with_win32_windows(&mut catalog);
@@ -616,10 +657,74 @@ impl StudioLiteApp {
         });
     }
 
+    pub(in crate::app) fn export_scenes(&self) {
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let data = match crate::obs_model::export_lite_scenes(&self.profile) {
+            Ok(data) => data,
+            Err(e) => {
+                let _ = tx.send(WorkerMsg::Error(e));
+                return;
+            }
+        };
+        thread::spawn(move || {
+            let save = || -> Result<Option<String>, String> {
+                let script = r#"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.SaveFileDialog
+$d.Title = 'Export scenes with browser URLs and local file paths (media files excluded)'
+$d.FileName = 'Studio-Lite-Scenes.json'
+$d.Filter = 'Studio Lite Scenes (*.json)|*.json'
+$d.DefaultExt = 'json'
+$d.OverwritePrompt = $true
+if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
+"#;
+                let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
+                studio_core::hide_console_window(&mut cmd);
+                let output = cmd
+                    .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", script])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !output.status.success() {
+                    return Err("Cannot open the export dialog.".into());
+                }
+                let Some(name) = media_picker_path(&output.stdout)? else {
+                    return Ok(None);
+                };
+                let path = Path::new(name);
+                if !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    || path
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case("obs_studio_profile.json"))
+                {
+                    return Err("Choose a separate .json scene file.".into());
+                }
+                let tmp =
+                    path.with_extension(format!("{}-{}.tmp", std::process::id(), now_unix_ms()));
+                write_new_profile_file(&tmp, &data).map_err(|e| e.to_string())?;
+                if let Err(e) = std::fs::rename(&tmp, path) {
+                    let _ = std::fs::remove_file(tmp);
+                    return Err(e.to_string());
+                }
+                Ok(Some(name.to_owned()))
+            };
+            let msg = match save() {
+                Ok(Some(path)) => WorkerMsg::ScenesExported(path),
+                Ok(None) => return,
+                Err(e) => WorkerMsg::Error(format!("Export Scenes failed: {e}")),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
     pub(in crate::app) fn spawn_native_obs_scene_picker(&self) {
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $obs = Join-Path $env:APPDATA 'obs-studio\\basic\\scenes'; $sl = Join-Path $env:APPDATA 'slobs-client\\SceneCollections'; if (Test-Path $obs) { $d.InitialDirectory = $obs } elseif (Test-Path $sl) { $d.InitialDirectory = $sl }; $d.Filter = 'Scene Collections (*.json;*.overlay)|*.json;*.overlay|OBS / Streamlabs JSON (*.json)|*.json|Streamlabs Overlay (*.overlay)|*.overlay|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let ps_cmd = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $obs = Join-Path $env:APPDATA 'obs-studio\\basic\\scenes'; $sl = Join-Path $env:APPDATA 'slobs-client\\SceneCollections'; if (Test-Path $obs) { $d.InitialDirectory = $obs } elseif (Test-Path $sl) { $d.InitialDirectory = $sl }; $d.Filter = 'Scene Collections (*.json;*.overlay)|*.json;*.overlay|OBS / Streamlabs JSON (*.json)|*.json|Streamlabs Overlay (*.overlay)|*.overlay|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
             let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
             studio_core::hide_console_window(&mut cmd);
             if let Ok(out) = cmd
@@ -749,7 +854,7 @@ impl StudioLiteApp {
         };
 
         for lid in generated_ids {
-            self.regenerate_generated_layer_asset(&lid);
+            self.render_generated_asset(&lid, false);
         }
         for bid in browser_ids {
             self.browser_loading_layers.insert(bid, Instant::now());
@@ -804,6 +909,10 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn can_resize_canvas(&self) -> bool {
+        #[cfg(windows)]
+        if self.virtual_camera.is_some() {
+            return false;
+        }
         !self.is_live && !self.is_recording && self.busy_label.is_none()
     }
 

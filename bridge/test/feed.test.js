@@ -459,7 +459,8 @@ test('catalog uses the current room, retains distinct same-name Gifts and drops 
     {id:'300000',name:'Same',coins:2,icon:url},{id:'1',name:'Same',coins:20,icon:''}]);
 });
 
-test('im.fetchAvatar decodes AVIF/WebP via offscreen Chromium canvas fallback and redacts failure warnings', async () => {
+test('im.fetchAvatar decodes AVIF/WebP via offscreen Chromium canvas fallback and redacts failure warnings', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const avifBuf = Buffer.from('\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1', 'latin1');
   const expectedPngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64');
   let winCreates = 0;
@@ -529,6 +530,26 @@ test('im.fetchAvatar decodes AVIF/WebP via offscreen Chromium canvas fallback an
   assert.equal(cachedRes.ok, true);
   assert.equal(cachedRes.pngBase64, expectedPngB64);
   assert.equal(execCalls, 1);
+
+  const decoder = state.avatarDecoderWin;
+  t.mock.timers.tick(30001);
+  assert.equal(decoder.isDestroyed(), true);
+  assert.equal(state.avatarDecoderWin, null);
+  const next = await handlers['im.fetchAvatar']({url:'https://p16-sign-sg.tiktokcdn.com/avt/new.avif'});
+  assert.equal(next.ok, true);
+  assert.equal(winCreates, 2);
+  for (let i = 0; i < 100; i++) {
+    state.avatarCache.set(String(i), expectedPngB64);
+  }
+  state.avatarCache.set('large', 'a'.repeat(2 * 1024 * 1024));
+  const fallback = await handlers['im.fetchAvatar']({
+    url:'https://p16-sign-sg.tiktokcdn.com/other/fail.avif',
+    fallbackUrls:['https://p16-sign-sg.tiktokcdn.com/avt/fallback.avif'],
+  });
+  assert.equal(fallback.ok, true);
+  assert.ok(state.avatarCache.size <= 96);
+  assert.ok(!state.avatarCache.has('large'));
+  assert.ok(state.avatarCache.has('https://p16-sign-sg.tiktokcdn.com/other/fail.avif'));
 
   // Failed request emits redacted bridge.warn without leaking query string tokens
   const failRes = await handlers['im.fetchAvatar']({

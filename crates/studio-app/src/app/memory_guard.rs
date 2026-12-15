@@ -1,4 +1,4 @@
-//! Passive monitoring only. The preview worker decides how to respond to pressure.
+//! Passive monitoring only. The preview scheduler and worker share the pressure signal.
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

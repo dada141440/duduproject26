@@ -94,6 +94,8 @@ pub struct ObsProfile {
     #[serde(default)]
     pub eco_mode: bool,
     #[serde(default = "default_true")]
+    pub low_power_preview: bool,
+    #[serde(default = "default_true")]
     pub show_live_feed: bool,
     #[serde(default)]
     pub hidden_docks: [bool; 5],
@@ -269,6 +271,7 @@ impl Default for ObsProfile {
             record_format: default_record_format(),
             record_bitrate_kbps: 0,
             eco_mode: false,
+            low_power_preview: true,
             show_live_feed: true,
             hidden_docks: [false; 5],
             dock_layout: DockLayout::default(),
@@ -283,6 +286,7 @@ impl Default for ObsProfile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimePowerInput {
+    pub portrait: bool,
     pub minimized: bool,
     pub focused: bool,
     pub preview_enabled: bool,
@@ -295,6 +299,9 @@ pub struct RuntimePowerInput {
     /// Another process owns a fullscreen foreground window (a game covering a monitor).
     /// The editor preview then yields the GPU to it instead of snapshotting at full rate.
     pub fullscreen_game_foreground: bool,
+    /// Editor-only signal. Never change the encoder or profile from this policy.
+    pub under_load: bool,
+    pub low_power_preview: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,10 +333,10 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         if input.is_live || input.is_recording || input.busy_or_polling {
             let snapshot_active = input.has_visible_layers && !drop_preview_buffers;
             return RuntimeCadence {
-                preview_interval_ms: Some(250),
-                peaks_interval_ms: Some(500),
-                repaint_interval_ms: Some(250),
-                drop_preview_buffers: false,
+                preview_interval_ms: snapshot_active.then_some(250),
+                peaks_interval_ms: input.has_audio_channels.then_some(500),
+                repaint_interval_ms: Some(if snapshot_active { 250 } else { 500 }),
+                drop_preview_buffers,
                 preview_paused_by_eco,
                 allow_mediasdk_snapshot: snapshot_active,
                 fast_preview_scale: true,
@@ -370,10 +377,29 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
 
     let preview_active = input.has_visible_layers && !drop_preview_buffers;
 
+    let saving = input.low_power_preview && (input.is_live || input.is_recording);
     let preview_interval_ms = if !preview_active {
         None
     } else if input.eco_mode {
         Some(if input.focused { 200 } else { 600 })
+    } else if saving && input.portrait {
+        Some(match (input.focused, input.under_load) {
+            (true, false) => 67,
+            (true, true) => 100,
+            (false, false) => 200,
+            (false, true) => 250,
+        })
+    } else if saving {
+        Some(match (input.focused, input.under_load) {
+            (true, false) => 50,
+            (true, true) => 67,
+            (false, false) => 125,
+            (false, true) => 200,
+        })
+    } else if !input.focused {
+        Some(if input.under_load { 100 } else { 67 })
+    } else if input.is_live || input.is_recording || input.under_load {
+        Some(33)
     } else {
         Some(16)
     };
@@ -382,6 +408,8 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         None
     } else if input.eco_mode {
         Some(if input.focused { 250 } else { 500 })
+    } else if saving && !input.focused {
+        Some(250)
     } else if !input.focused {
         Some(180)
     } else {
@@ -409,9 +437,28 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         repaint_ms = Some(repaint_ms.map_or(candidate, |cur| cur.min(candidate)));
     }
 
-    // Only Eco Mode reduces resolution. Focus changes affect scheduling, not
-    // the size of text or the number of pixels in an otherwise unchanged stage.
-    let max_preview_dim = if input.eco_mode { 640 } else { MAX_PREVIEW_DIM };
+    // Preserve detail for editing. Off-focus copies only need monitor-size previews.
+    let max_preview_dim = match (input.eco_mode, input.focused, input.under_load) {
+        (true, _, _) | (_, false, true) => 640,
+        (_, false, false) => 960,
+        (_, true, true) => 1280,
+        _ => MAX_PREVIEW_DIM,
+    };
+    let max_preview_dim = if saving && input.portrait {
+        max_preview_dim.min(if input.focused && !input.under_load {
+            720
+        } else {
+            480
+        })
+    } else if saving {
+        max_preview_dim.min(match (input.focused, input.under_load) {
+            (true, false) => 960,
+            (true, true) | (false, false) => 640,
+            (false, true) => 480,
+        })
+    } else {
+        max_preview_dim
+    };
     // Older adapters without a shared surface still need the canvas when visible.
     let allow_mediasdk_snapshot = preview_active;
 
@@ -422,7 +469,7 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         drop_preview_buffers,
         preview_paused_by_eco,
         allow_mediasdk_snapshot,
-        fast_preview_scale: input.eco_mode,
+        fast_preview_scale: input.eco_mode || !input.focused,
         max_preview_dim,
     }
 }

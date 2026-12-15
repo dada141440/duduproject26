@@ -29,3 +29,6 @@ windows = { version = "0.58", features = [
 
 [lints]
 workspace = true
+
+[build-dependencies]
+tauri-winres = "0.3.7"

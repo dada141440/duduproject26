@@ -102,6 +102,32 @@ pub(in crate::app) fn build_alert_box_layer(input: AlertBoxLayerInput<'_>) -> Ob
     }
 }
 
+// Adapted from OBSBasicSourceSelect::getNewSourceName and setupExistingSource
+// (Lain Bailey 2023, Taylor Giampaolo 2025, GPL-2.0-or-later). See docs/PROVENANCE.md.
+fn unique_source_name(scenes: &[ObsScene], base: &str) -> String {
+    let mut name = base.to_string();
+    let mut suffix = 1;
+    while scenes
+        .iter()
+        .flat_map(|s| &s.layers)
+        .any(|l| l.name == name)
+    {
+        suffix += 1;
+        name = format!("{base} {suffix}");
+    }
+    name
+}
+
+fn source_copy(src: &ObsLayer, name: String, visible: bool) -> ObsLayer {
+    let mut copy = duplicate_layer(src, next_unique_id("layer"));
+    copy.name = name;
+    copy.group_id = None;
+    copy.visible = visible;
+    copy.x = src.x;
+    copy.y = src.y;
+    copy
+}
+
 fn source_pid(item: &SourceCandidate) -> u64 {
     crate::obs_model::parse_json_u64(&item.payload["pid"])
         .max(crate::obs_model::parse_json_u64(&item.payload["processId"]))
@@ -143,7 +169,7 @@ impl StudioLiteApp {
             Vec::new()
         };
 
-        let add_src_title = format!("Create {}", self.add_source_kind.obs_name());
+        let add_src_title = format!("Add {}", self.add_source_kind.obs_name());
         let add_src_icon = ObsIcon::for_layer(self.add_source_kind);
         show_studio_modal(
             ctx,
@@ -153,6 +179,50 @@ impl StudioLiteApp {
             428.0,
             &mut open,
             |ui, inner_w| {
+                let kind = self.add_source_kind;
+                let existing = self
+                    .profile
+                    .scenes
+                    .iter()
+                    .flat_map(|scene| {
+                        scene
+                            .layers
+                            .iter()
+                            .filter(move |l| {
+                                l.kind == kind
+                                    && !matches!(
+                                        kind,
+                                        LayerKind::MobileCast
+                                            | LayerKind::AlertBox
+                                            | LayerKind::NestedScene
+                                            | LayerKind::Group
+                                            | LayerKind::ViewerWishes
+                                    )
+                            })
+                            .map(move |l| (l.id.clone(), format!("{} / {}", scene.name, l.name)))
+                    })
+                    .collect::<Vec<_>>();
+                if !existing.is_empty() {
+                    let title = existing
+                        .iter()
+                        .find(|(id, _)| self.copy_source_id.as_ref() == Some(id))
+                        .map_or("Create new".to_string(), |(_, label)| {
+                            format!("Copy • {label}")
+                        });
+                    egui::ComboBox::from_id_salt("source_origin")
+                        .width(inner_w)
+                        .selected_text(title)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.copy_source_id, None, "Create new");
+                            for (id, label) in &existing {
+                                ui.selectable_value(
+                                    &mut self.copy_source_id,
+                                    Some(id.clone()),
+                                    format!("Copy • {label}"),
+                                );
+                            }
+                        });
+                }
                 ui.label(RichText::new("Name").color(TEXT_SECONDARY).size(11.5));
                 ui.add_space(2.0);
                 ui.add(
@@ -161,242 +231,87 @@ impl StudioLiteApp {
                         .margin(Margin::symmetric(10, 6)),
                 );
 
-                let can_add = match self.add_source_kind {
-                    LayerKind::Image => {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Image File").color(TEXT_SECONDARY).size(11.5));
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.add_source_image_path)
-                                    .desired_width((inner_w - 82.0).max(160.0))
-                                    .margin(Margin::symmetric(10, 6)),
-                            );
-                            if modal_secondary_button(ui, "Browse").clicked() {
-                                browse_image = true;
-                            }
-                        });
-                        !self.add_source_image_path.trim().is_empty()
-                            && Path::new(self.add_source_image_path.trim()).is_file()
-                    }
-                    LayerKind::Media => {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Local File").color(TEXT_SECONDARY).size(11.5));
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.add_source_media_path)
-                                    .desired_width((inner_w - 82.0).max(160.0))
-                                    .margin(Margin::symmetric(10, 6)),
-                            );
-                            if modal_secondary_button(ui, "Browse").clicked() {
-                                browse_media = true;
-                            }
-                        });
-                        let path = self.add_source_media_path.trim().trim_matches('"');
-                        let valid = !path.is_empty() && Path::new(path).is_file();
-                        if !valid && !path.is_empty() {
-                            ui.small("File not found. Browse to a local video or audio file.");
+                let can_add = if let Some(id) = &self.copy_source_id {
+                    ui.small(
+                        "Independent copy. Changes to the original will not affect this source.",
+                    );
+                    existing.iter().any(|(key, _)| key == id)
+                } else {
+                    match self.add_source_kind {
+                        LayerKind::Image => {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Image File").color(TEXT_SECONDARY).size(11.5));
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.add_source_image_path)
+                                        .desired_width((inner_w - 82.0).max(160.0))
+                                        .margin(Margin::symmetric(10, 6)),
+                                );
+                                if modal_secondary_button(ui, "Browse").clicked() {
+                                    browse_image = true;
+                                }
+                            });
+                            !self.add_source_image_path.trim().is_empty()
+                                && Path::new(self.add_source_image_path.trim()).is_file()
                         }
-                        valid
-                    }
-                    LayerKind::Color => {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Color").color(TEXT_SECONDARY).size(11.5));
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            ui.color_edit_button_srgba_unmultiplied(&mut self.add_source_color);
-                            let [r, g, b, _] = self.add_source_color;
-                            ui.label(
-                                RichText::new(format!("#{r:02X}{g:02X}{b:02X}"))
-                                    .color(TEXT_SECONDARY)
-                                    .size(12.0),
-                            );
-                        });
-                        true
-                    }
-                    LayerKind::Text => {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Text").color(TEXT_SECONDARY).size(11.5));
-                        ui.add_space(2.0);
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.add_source_text)
-                                .desired_rows(3)
-                                .desired_width(inner_w)
-                                .margin(Margin::symmetric(10, 6)),
-                        );
-                        true
-                    }
-                    LayerKind::ImageSlideshow => true,
-                    LayerKind::NestedScene => {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("Scene").color(TEXT_SECONDARY).size(11.5));
-                        ui.add_space(2.0);
-                        if other_scenes.is_empty() {
-                            egui::Frame::new()
-                                .fill(BG_STAGE)
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(5))
-                                .inner_margin(Margin::symmetric(10, 5))
-                                .show(ui, |ui| {
-                                    ui.set_min_size(Vec2::new((inner_w - 22.0).max(120.0), 18.0));
-                                    ui.label(
-                                        RichText::new("No other scenes")
-                                            .color(TEXT_MUTED)
-                                            .size(12.0),
-                                    );
-                                });
-                            false
-                        } else {
-                            if self.add_source_nested_scene_idx >= other_scenes.len() {
-                                self.add_source_nested_scene_idx = 0;
+                        LayerKind::Media => {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Local File").color(TEXT_SECONDARY).size(11.5));
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.add_source_media_path)
+                                        .desired_width((inner_w - 82.0).max(160.0))
+                                        .margin(Margin::symmetric(10, 6)),
+                                );
+                                if modal_secondary_button(ui, "Browse").clicked() {
+                                    browse_media = true;
+                                }
+                            });
+                            let path = self.add_source_media_path.trim().trim_matches('"');
+                            let valid = !path.is_empty() && Path::new(path).is_file();
+                            if !valid && !path.is_empty() {
+                                ui.small("File not found. Browse to a local video or audio file.");
                             }
-                            egui::ComboBox::from_id_salt("add_nested_scene_combo")
-                                .selected_text(&other_scenes[self.add_source_nested_scene_idx].1)
-                                .width(inner_w)
-                                .height(260.0)
-                                .show_ui(ui, |ui| {
-                                    for (i, (_, sname)) in other_scenes.iter().enumerate() {
-                                        ui.selectable_value(
-                                            &mut self.add_source_nested_scene_idx,
-                                            i,
-                                            sname,
-                                        );
-                                    }
-                                });
+                            valid
+                        }
+                        LayerKind::Color => {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Color").color(TEXT_SECONDARY).size(11.5));
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.color_edit_button_srgba_unmultiplied(&mut self.add_source_color);
+                                let [r, g, b, _] = self.add_source_color;
+                                ui.label(
+                                    RichText::new(format!("#{r:02X}{g:02X}{b:02X}"))
+                                        .color(TEXT_SECONDARY)
+                                        .size(12.0),
+                                );
+                            });
                             true
                         }
-                    }
-                    LayerKind::Browser => {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("URL (SociaBuzz, Saweria, StreamElements, etc.)")
-                                .color(TEXT_SECONDARY)
-                                .size(11.5),
-                        );
-                        ui.add_space(2.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.add_source_browser_url)
-                                .desired_width(inner_w)
-                                .margin(Margin::symmetric(10, 6)),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Width").color(TEXT_SECONDARY).size(11.5));
+                        LayerKind::Text => {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Text").color(TEXT_SECONDARY).size(11.5));
+                            ui.add_space(2.0);
                             ui.add(
-                                egui::DragValue::new(&mut self.add_source_browser_w)
-                                    .range(160..=1920)
-                                    .suffix(" px"),
+                                egui::TextEdit::multiline(&mut self.add_source_text)
+                                    .desired_rows(3)
+                                    .desired_width(inner_w)
+                                    .margin(Margin::symmetric(10, 6)),
                             );
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("Height").color(TEXT_SECONDARY).size(11.5));
-                            ui.add(
-                                egui::DragValue::new(&mut self.add_source_browser_h)
-                                    .range(90..=1920)
-                                    .suffix(" px"),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(RichText::new("FPS").color(TEXT_SECONDARY).size(11.5));
-                            ui.add(
-                                egui::DragValue::new(&mut self.add_source_browser_fps)
-                                    .range(5..=60),
-                            );
-                        });
-                        ui.add_space(6.0);
-                        ui.checkbox(&mut self.add_source_browser_muted, "Mute browser audio");
-                        ui.small("Paste the overlay link. Alerts stay transparent until you send a test from the provider.");
-                        let trimmed = self.add_source_browser_url.trim();
-                        trimmed.starts_with("http://") || trimmed.starts_with("https://")
-                    }
-                    LayerKind::AlertBox => {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("On-screen Alert Box (separate from Live Feed)")
-                                .color(TEXT_SECONDARY)
-                                .size(11.5),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.add_source_alert_follow, "Follow");
-                            ui.checkbox(&mut self.add_source_alert_gift, "Gift");
-                            ui.checkbox(&mut self.add_source_alert_share, "Share");
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Display duration")
-                                    .color(TEXT_SECONDARY)
-                                    .size(11.5),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut self.add_source_alert_duration)
-                                    .range(2.0..=15.0)
-                                    .speed(0.5)
-                                    .suffix(" s"),
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.checkbox(&mut self.add_source_alert_light, "Light card style");
-                        self.add_source_alert_follow
-                            || self.add_source_alert_gift
-                            || self.add_source_alert_share
-                    }
-                    LayerKind::MobileCast => {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("Connection Mode")
-                                .color(TEXT_SECONDARY)
-                                .size(11.5),
-                        );
-                        ui.add_space(4.0);
-                        mobile_connection_mode(
-                            ui,
-                            &mut self.add_source_mobile_proto,
-                            inner_w,
-                            self.catalog.bonjour_installed,
-                        );
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Cast Receiver Name")
-                                .color(TEXT_SECONDARY)
-                                .size(11.5),
-                        );
-                        ui.add_space(2.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.add_source_mobile_name)
-                                .hint_text(receiver_name(self.add_source_mobile_proto))
-                                .desired_width(inner_w)
-                                .margin(Margin::symmetric(10, 6)),
-                        );
-                        self.add_source_mobile_proto != 1
-                            || self.catalog.bonjour_installed != Some(false)
-                    }
-                    _ => {
-                        let (list, field_lbl, empty_msg) = match self.add_source_kind {
-                            LayerKind::Monitor => {
-                                (&self.catalog.monitors, "Display", "No displays found")
-                            }
-                            LayerKind::Game => (&self.catalog.games, "Window", "No games found"),
-                            LayerKind::Window => {
-                                (&self.catalog.windows, "Window", "No windows found")
-                            }
-                            LayerKind::Camera => {
-                                (&self.catalog.cameras, "Device", "No cameras found")
-                            }
-                            _ => (&self.catalog.monitors, "Source", "No sources found"),
-                        };
-
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(field_lbl).color(TEXT_SECONDARY).size(11.5));
-                        ui.add_space(2.0);
-
-                        let combo_w = (inner_w - 34.0).max(180.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            if list.is_empty() {
+                            true
+                        }
+                        LayerKind::ImageSlideshow => true,
+                        LayerKind::NestedScene => {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Scene").color(TEXT_SECONDARY).size(11.5));
+                            ui.add_space(2.0);
+                            if other_scenes.is_empty() {
                                 egui::Frame::new()
                                     .fill(BG_STAGE)
                                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -404,119 +319,302 @@ impl StudioLiteApp {
                                     .inner_margin(Margin::symmetric(10, 5))
                                     .show(ui, |ui| {
                                         ui.set_min_size(Vec2::new(
-                                            (combo_w - 22.0).max(120.0),
+                                            (inner_w - 22.0).max(120.0),
                                             18.0,
                                         ));
                                         ui.label(
-                                            RichText::new(empty_msg).color(TEXT_MUTED).size(12.0),
+                                            RichText::new("No other scenes")
+                                                .color(TEXT_MUTED)
+                                                .size(12.0),
                                         );
                                     });
+                                false
                             } else {
-                                selected_index = selected_source(list, &self.add_source_selection);
-                                let previous = selected_index;
-                                egui::ComboBox::from_id_salt("add_source_target_combo")
+                                if self.add_source_nested_scene_idx >= other_scenes.len() {
+                                    self.add_source_nested_scene_idx = 0;
+                                }
+                                egui::ComboBox::from_id_salt("add_nested_scene_combo")
                                     .selected_text(
-                                        selected_index
-                                            .map_or("Select a source", |i| list[i].label.as_str()),
+                                        &other_scenes[self.add_source_nested_scene_idx].1,
                                     )
-                                    .width(combo_w)
+                                    .width(inner_w)
                                     .height(260.0)
                                     .show_ui(ui, |ui| {
-                                        for (i, item) in list.iter().enumerate() {
+                                        for (i, (_, sname)) in other_scenes.iter().enumerate() {
                                             ui.selectable_value(
-                                                &mut selected_index,
-                                                Some(i),
-                                                &item.label,
+                                                &mut self.add_source_nested_scene_idx,
+                                                i,
+                                                sname,
                                             );
                                         }
                                     });
-                                if let Some(i) = selected_index
-                                    && (self.add_source_selection.is_none()
-                                        || selected_index != previous)
-                                {
-                                    let item = &list[i];
-                                    self.add_source_selection =
-                                        Some((item.key.clone(), source_pid(item)));
-                                }
-                            }
-
-                            let (ref_rect, ref_resp) =
-                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-                            let ref_fill = if ref_resp.hovered() {
-                                Color32::from_rgb(38, 46, 64)
-                            } else {
-                                BG_SURFACE
-                            };
-                            ui.painter().rect(
-                                ref_rect,
-                                CornerRadius::same(5),
-                                ref_fill,
-                                Stroke::new(1.0_f32, BORDER_CONTROL),
-                                StrokeKind::Inside,
-                            );
-                            paint_icon(
-                                ui.painter(),
-                                ref_rect.shrink(4.5),
-                                ObsIcon::Refresh,
-                                if ref_resp.hovered() {
-                                    Color32::WHITE
-                                } else {
-                                    ICON_IDLE
-                                },
-                            );
-                            if ref_resp.on_hover_text("Refresh").clicked() {
-                                trigger_refresh = true;
-                            }
-                        });
-                        if matches!(self.add_source_kind, LayerKind::Game | LayerKind::Window) {
-                            ui.add_space(10.0);
-                            let label = if self.add_source_kind == LayerKind::Game {
-                                "Capture Game Audio"
-                            } else {
-                                "Capture Window Audio"
-                            };
-                            ui.add_enabled(
-                                self.catalog.app_audio_supported,
-                                egui::Checkbox::new(&mut self.add_source_capture_audio, label),
-                            )
-                            .on_disabled_hover_text("Application audio capture is unavailable.");
-                            ui.add_space(3.0);
-                            if self.add_source_capture_audio
-                                && self.profile.audio_channels.iter().any(|ch| {
-                                    ch.kind == AudioChannelKind::Speaker
-                                        && !ch.muted
-                                        && ch.volume > 0.0
-                                })
-                            {
-                                ui.label(RichText::new("Desktop Audio is active. Mute it in the mixer if it captures the same sound.").size(11.5).color(STATE_AMBER));
-                            } else {
-                                ui.small("Leave off if Desktop Audio already captures this app. Enable for a separate mixer channel.");
+                                true
                             }
                         }
-                        if self.add_source_kind == LayerKind::Camera {
+                        LayerKind::Browser => {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("URL (SociaBuzz, Saweria, StreamElements, etc.)")
+                                    .color(TEXT_SECONDARY)
+                                    .size(11.5),
+                            );
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.add_source_browser_url)
+                                    .desired_width(inner_w)
+                                    .margin(Margin::symmetric(10, 6)),
+                            );
                             ui.add_space(8.0);
-                            ui.label("Capture mode");
-                            ui.horizontal_wrapped(|ui| {
-                                for (w, h, hz) in [
-                                    (1280, 720, 30),
-                                    (1280, 720, 60),
-                                    (1920, 1080, 30),
-                                    (1920, 1080, 60),
-                                ] {
-                                    ui.selectable_value(
-                                        &mut self.camera_mode,
-                                        (w, h, hz),
-                                        format!("{h}p{hz}"),
-                                    );
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Width").color(TEXT_SECONDARY).size(11.5));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.add_source_browser_w)
+                                        .range(160..=1920)
+                                        .suffix(" px"),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Height").color(TEXT_SECONDARY).size(11.5));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.add_source_browser_h)
+                                        .range(90..=1920)
+                                        .suffix(" px"),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("FPS").color(TEXT_SECONDARY).size(11.5));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.add_source_browser_fps)
+                                        .range(5..=60),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut self.add_source_browser_muted, "Mute browser audio");
+                            ui.small("Paste the overlay link. Alerts stay transparent until you send a test from the provider.");
+                            let trimmed = self.add_source_browser_url.trim();
+                            trimmed.starts_with("http://") || trimmed.starts_with("https://")
+                        }
+                        LayerKind::AlertBox => {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("On-screen Alert Box (separate from Live Feed)")
+                                    .color(TEXT_SECONDARY)
+                                    .size(11.5),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.add_source_alert_follow, "Follow");
+                                ui.checkbox(&mut self.add_source_alert_gift, "Gift");
+                                ui.checkbox(&mut self.add_source_alert_share, "Share");
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Display duration")
+                                        .color(TEXT_SECONDARY)
+                                        .size(11.5),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut self.add_source_alert_duration)
+                                        .range(2.0..=15.0)
+                                        .speed(0.5)
+                                        .suffix(" s"),
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.checkbox(&mut self.add_source_alert_light, "Light card style");
+                            self.add_source_alert_follow
+                                || self.add_source_alert_gift
+                                || self.add_source_alert_share
+                        }
+                        LayerKind::MobileCast => {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("Connection Mode")
+                                    .color(TEXT_SECONDARY)
+                                    .size(11.5),
+                            );
+                            ui.add_space(4.0);
+                            mobile_connection_mode(
+                                ui,
+                                &mut self.add_source_mobile_proto,
+                                inner_w,
+                                self.catalog.bonjour_installed,
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Cast Receiver Name")
+                                    .color(TEXT_SECONDARY)
+                                    .size(11.5),
+                            );
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.add_source_mobile_name)
+                                    .hint_text(receiver_name(self.add_source_mobile_proto))
+                                    .desired_width(inner_w)
+                                    .margin(Margin::symmetric(10, 6)),
+                            );
+                            self.add_source_mobile_proto != 1
+                                || self.catalog.bonjour_installed != Some(false)
+                        }
+                        _ => {
+                            let (list, field_lbl, empty_msg) = match self.add_source_kind {
+                                LayerKind::Monitor => {
+                                    (&self.catalog.monitors, "Display", "No displays found")
+                                }
+                                LayerKind::Game => {
+                                    (&self.catalog.games, "Window", "No games found")
+                                }
+                                LayerKind::Window => {
+                                    (&self.catalog.windows, "Window", "No windows found")
+                                }
+                                LayerKind::Camera => {
+                                    (&self.catalog.cameras, "Device", "No cameras found")
+                                }
+                                _ => (&self.catalog.monitors, "Source", "No sources found"),
+                            };
+
+                            ui.add_space(10.0);
+                            ui.label(RichText::new(field_lbl).color(TEXT_SECONDARY).size(11.5));
+                            ui.add_space(2.0);
+
+                            let combo_w = (inner_w - 34.0).max(180.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if list.is_empty() {
+                                    egui::Frame::new()
+                                        .fill(BG_STAGE)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(10, 5))
+                                        .show(ui, |ui| {
+                                            ui.set_min_size(Vec2::new(
+                                                (combo_w - 22.0).max(120.0),
+                                                18.0,
+                                            ));
+                                            ui.label(
+                                                RichText::new(empty_msg)
+                                                    .color(TEXT_MUTED)
+                                                    .size(12.0),
+                                            );
+                                        });
+                                } else {
+                                    selected_index =
+                                        selected_source(list, &self.add_source_selection);
+                                    let previous = selected_index;
+                                    egui::ComboBox::from_id_salt("add_source_target_combo")
+                                        .selected_text(
+                                            selected_index.map_or("Select a source", |i| {
+                                                list[i].label.as_str()
+                                            }),
+                                        )
+                                        .width(combo_w)
+                                        .height(260.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.source_search)
+                                                    .hint_text("Filter devices and windows"),
+                                            );
+                                            let filter = self.source_search.trim().to_lowercase();
+                                            for (i, item) in list.iter().enumerate() {
+                                                if !item.label.to_lowercase().contains(&filter) {
+                                                    continue;
+                                                }
+                                                ui.selectable_value(
+                                                    &mut selected_index,
+                                                    Some(i),
+                                                    &item.label,
+                                                );
+                                            }
+                                        });
+                                    if let Some(i) = selected_index
+                                        && (self.add_source_selection.is_none()
+                                            || selected_index != previous)
+                                    {
+                                        let item = &list[i];
+                                        self.add_source_selection =
+                                            Some((item.key.clone(), source_pid(item)));
+                                    }
+                                }
+
+                                let (ref_rect, ref_resp) =
+                                    ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                                let ref_fill = if ref_resp.hovered() {
+                                    Color32::from_rgb(38, 46, 64)
+                                } else {
+                                    BG_SURFACE
+                                };
+                                ui.painter().rect(
+                                    ref_rect,
+                                    CornerRadius::same(5),
+                                    ref_fill,
+                                    Stroke::new(1.0_f32, BORDER_CONTROL),
+                                    StrokeKind::Inside,
+                                );
+                                paint_icon(
+                                    ui.painter(),
+                                    ref_rect.shrink(4.5),
+                                    ObsIcon::Refresh,
+                                    if ref_resp.hovered() {
+                                        Color32::WHITE
+                                    } else {
+                                        ICON_IDLE
+                                    },
+                                );
+                                if ref_resp.on_hover_text("Refresh").clicked() {
+                                    trigger_refresh = true;
                                 }
                             });
-                            ui.small("Choose a mode supported by your camera. For a busy device, close other camera apps and refresh.");
-                            camera_privacy_hint(ui);
+                            if matches!(self.add_source_kind, LayerKind::Game | LayerKind::Window) {
+                                ui.add_space(10.0);
+                                let label = if self.add_source_kind == LayerKind::Game {
+                                    "Capture Game Audio"
+                                } else {
+                                    "Capture Window Audio"
+                                };
+                                ui.add_enabled(
+                                    self.catalog.app_audio_supported,
+                                    egui::Checkbox::new(&mut self.add_source_capture_audio, label),
+                                )
+                                .on_disabled_hover_text(
+                                    "Application audio capture is unavailable.",
+                                );
+                                ui.add_space(3.0);
+                                if self.add_source_capture_audio
+                                    && self.profile.audio_channels.iter().any(|ch| {
+                                        ch.kind == AudioChannelKind::Speaker
+                                            && !ch.muted
+                                            && ch.volume > 0.0
+                                    })
+                                {
+                                    ui.label(RichText::new("Desktop Audio is active. Mute it in the mixer if it captures the same sound.").size(11.5).color(STATE_AMBER));
+                                } else {
+                                    ui.small("Leave off if Desktop Audio already captures this app. Enable for a separate mixer channel.");
+                                }
+                            }
+                            if self.add_source_kind == LayerKind::Camera {
+                                ui.add_space(8.0);
+                                ui.label("Capture mode");
+                                ui.horizontal_wrapped(|ui| {
+                                    for (w, h, hz) in [
+                                        (1280, 720, 30),
+                                        (1280, 720, 60),
+                                        (1920, 1080, 30),
+                                        (1920, 1080, 60),
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.camera_mode,
+                                            (w, h, hz),
+                                            format!("{h}p{hz}"),
+                                        );
+                                    }
+                                });
+                                ui.small("Choose a mode supported by your camera. For a busy device, close other camera apps and refresh.");
+                                camera_privacy_hint(ui);
+                            }
+                            selected_index.is_some()
                         }
-                        selected_index.is_some()
                     }
                 };
-
+                ui.checkbox(&mut self.add_visible, "Make source visible");
                 modal_footer_sep(ui, inner_w);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -541,6 +639,33 @@ impl StudioLiteApp {
         }
 
         if confirm_add {
+            let base = self.add_source_name.trim();
+            let base = if base.is_empty() {
+                self.add_source_kind.obs_name()
+            } else {
+                base
+            };
+            self.add_source_name = unique_source_name(&self.profile.scenes, base);
+        }
+        if confirm_add && let Some(id) = &self.copy_source_id {
+            if let Some(src) = self
+                .profile
+                .scenes
+                .iter()
+                .flat_map(|s| &s.layers)
+                .find(|l| &l.id == id && l.kind == self.add_source_kind)
+            {
+                let copy = source_copy(src, self.add_source_name.clone(), self.add_visible);
+                let key = copy.id.clone();
+                if matches!(copy.kind, LayerKind::Color | LayerKind::Text) {
+                    created_generated_id = Some(key.clone());
+                }
+                self.active_scene_mut().layers.push(copy);
+                self.selected_layer_id = Some(key);
+                self.mark_scene_dirty();
+                should_close = true;
+            }
+        } else if confirm_add {
             let cw = self.profile.width as f32;
             let ch = self.profile.height as f32;
             match self.add_source_kind {
@@ -558,9 +683,15 @@ impl StudioLiteApp {
                         canvas_w: cw,
                         canvas_h: ch,
                     }) {
+                        let layer = ObsLayer {
+                            visible: self.add_visible,
+                            ..layer
+                        };
                         self.active_scene_mut().layers.push(layer);
-                        self.browser_loading_layers
-                            .insert(id.clone(), Instant::now());
+                        if self.add_visible {
+                            self.browser_loading_layers
+                                .insert(id.clone(), Instant::now());
+                        }
                         self.selected_layer_id = Some(id);
                         self.add_source_browser_url.clear();
                         self.add_source_browser_css.clear();
@@ -584,6 +715,10 @@ impl StudioLiteApp {
                         canvas_w: cw,
                         canvas_h: ch,
                     });
+                    let layer = ObsLayer {
+                        visible: self.add_visible,
+                        ..layer
+                    };
                     self.active_scene_mut().layers.push(layer);
                     // The alert tick creates the first asset before scene sync.
                     let test_kind = if self.add_source_alert_follow {
@@ -593,7 +728,9 @@ impl StudioLiteApp {
                     } else {
                         LiveFeedKind::Share
                     };
-                    self.trigger_test_alert(&id, test_kind);
+                    if self.add_visible {
+                        self.trigger_test_alert(&id, test_kind);
+                    }
                     self.selected_layer_id = Some(id);
                     self.mark_scene_dirty();
                     should_close = true;
@@ -629,6 +766,10 @@ impl StudioLiteApp {
                         ..ObsLayer::default()
                     };
                     let id = layer.id.clone();
+                    let layer = ObsLayer {
+                        visible: self.add_visible,
+                        ..layer
+                    };
                     self.active_scene_mut().layers.push(layer);
                     self.selected_layer_id = Some(id);
                     self.mark_scene_dirty();
@@ -664,6 +805,10 @@ impl StudioLiteApp {
                             ..ObsLayer::default()
                         };
                         let id = layer.id.clone();
+                        let layer = ObsLayer {
+                            visible: self.add_visible,
+                            ..layer
+                        };
                         self.active_scene_mut().layers.push(layer);
                         self.selected_layer_id = Some(id);
                         self.mark_scene_dirty();
@@ -697,6 +842,10 @@ impl StudioLiteApp {
                             ..ObsLayer::default()
                         };
                         let id = layer.id.clone();
+                        let layer = ObsLayer {
+                            visible: self.add_visible,
+                            ..layer
+                        };
                         self.active_scene_mut().layers.push(layer);
                         self.selected_layer_id = Some(id);
                         self.add_source_media_path.clear();
@@ -728,6 +877,10 @@ impl StudioLiteApp {
                         ..ObsLayer::default()
                     };
                     let id = layer.id.clone();
+                    let layer = ObsLayer {
+                        visible: self.add_visible,
+                        ..layer
+                    };
                     self.active_scene_mut().layers.push(layer);
                     self.selected_layer_id = Some(id.clone());
                     created_generated_id = Some(id);
@@ -754,6 +907,10 @@ impl StudioLiteApp {
                         ..ObsLayer::default()
                     };
                     let id = layer.id.clone();
+                    let layer = ObsLayer {
+                        visible: self.add_visible,
+                        ..layer
+                    };
                     self.active_scene_mut().layers.push(layer);
                     self.selected_layer_id = Some(id.clone());
                     created_generated_id = Some(id);
@@ -779,6 +936,10 @@ impl StudioLiteApp {
                         ..ObsLayer::default()
                     };
                     let id = layer.id.clone();
+                    let layer = ObsLayer {
+                        visible: self.add_visible,
+                        ..layer
+                    };
                     self.active_scene_mut().layers.push(layer);
                     self.selected_layer_id = Some(id.clone());
                     self.edit_source_layer_id = Some(id);
@@ -801,6 +962,10 @@ impl StudioLiteApp {
                             ..ObsLayer::default()
                         };
                         let id = layer.id.clone();
+                        let layer = ObsLayer {
+                            visible: self.add_visible,
+                            ..layer
+                        };
                         self.active_scene_mut().layers.push(layer);
                         self.selected_layer_id = Some(id);
                         self.mark_scene_dirty();
@@ -827,11 +992,12 @@ impl StudioLiteApp {
                         if let Some(channel) = self.catalog.source_audio_channel(
                             &layer,
                             &self.profile.audio_channels,
-                            self.add_source_capture_audio,
+                            self.add_visible && self.add_source_capture_audio,
                             || next_unique_id("aud_app"),
                         ) {
                             self.profile.audio_channels.push(channel);
                         }
+                        layer.visible = self.add_visible;
                         self.push_new_layer(layer);
                         should_close = true;
                     }
@@ -1291,4 +1457,25 @@ mod tests {
         assert!(!layer.alert_preview_always);
         assert_eq!(layer.x, ((1920.0 - layer.width) * 0.5).round());
     }
+}
+
+#[test]
+fn copy_is_independent_hidden_and_not_bound_to_previous_group() {
+    let original = ObsLayer {
+        id: "a".into(),
+        name: "Display".into(),
+        group_id: Some("old".into()),
+        ..Default::default()
+    };
+    let scenes = [ObsScene {
+        id: "scene".into(),
+        name: "Main".into(),
+        layers: vec![original.clone()],
+    }];
+    let copy = source_copy(&original, unique_source_name(&scenes, "Display"), false);
+    assert_ne!(copy.id, original.id);
+    assert!(!copy.visible && original.visible);
+    assert_eq!(copy.group_id, None);
+    assert_eq!(copy.name, "Display 2");
+    assert_eq!(copy.x, original.x);
 }

@@ -136,7 +136,13 @@ impl StudioLiteApp {
                         ping,
                         auth,
                     });
-                    match client.call("mediasdk.listSources", json!({}), Duration::from_secs(40)) {
+                    let include_cameras =
+                        studio_core::engine_updater::is_camera_installed(&project_root);
+                    match client.call(
+                        "mediasdk.listSources",
+                        json!({"includeCameras":include_cameras}),
+                        Duration::from_secs(40),
+                    ) {
                         Ok(src) => {
                             optimize_bridge_response_pids(&src);
                             let mut catalog = parse_hardware_catalog(&src);
@@ -690,11 +696,16 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn regenerate_generated_layer_asset(&mut self, layer_id: &str) -> bool {
+        self.render_generated_asset(layer_id, true)
+    }
+
+    pub(in crate::app) fn render_generated_asset(&mut self, layer_id: &str, resize: bool) -> bool {
         let gen_dir = self.generated_assets_dir();
         let Some(layer) = self
-            .active_scene_mut()
-            .layers
+            .profile
+            .scenes
             .iter_mut()
+            .flat_map(|scene| &mut scene.layers)
             .find(|l| l.id == layer_id)
         else {
             return false;
@@ -735,7 +746,7 @@ impl StudioLiteApp {
                     layer.payload = json!({ "path": p_str });
                     layer.source_width = rw as f32;
                     layer.source_height = rh as f32;
-                    if !layer.ratio_locked && !layer.locked {
+                    if resize && !layer.ratio_locked && !layer.locked {
                         layer.width = rw as f32;
                         layer.height = rh as f32;
                     }
@@ -838,10 +849,15 @@ impl StudioLiteApp {
         }) {
             self.test_alert = None;
         }
+        let preview = self.profile.active_scene_idx;
+        let program = self.program_scene_idx_safe();
         let max_dur_secs = self
-            .active_scene()
-            .layers
+            .profile
+            .scenes
             .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx == preview || *idx == program)
+            .flat_map(|(_, scene)| &scene.layers)
             .filter(|l| l.kind == LayerKind::AlertBox)
             .map(|l| l.alert_duration_sec.clamp(2.0, 15.0))
             .fold(0.0_f32, f32::max);
@@ -894,12 +910,21 @@ impl StudioLiteApp {
             .then_some(self.profile.live_feed_settings.alert_bg_rgba);
         let style_sig = format!("{alert_css}|{bg_path}|{bg_override_rgba:?}");
 
+        self.render_scene_alerts(program, &style_sig, &alert_css, bg_override_rgba);
+        if preview != program {
+            self.render_scene_alerts(preview, &style_sig, &alert_css, bg_override_rgba);
+        }
+    }
+
+    fn render_scene_alerts(
+        &mut self,
+        scene_idx: usize,
+        style_sig: &str,
+        alert_css: &str,
+        bg_override_rgba: Option<[u8; 4]>,
+    ) {
         let gen_dir = self.generated_assets_dir();
         let mut updates = Vec::new();
-        let scene_idx = self
-            .profile
-            .active_scene_idx
-            .min(self.profile.scenes.len() - 1);
         for layer in &self.profile.scenes[scene_idx].layers {
             if layer.kind != LayerKind::AlertBox {
                 continue;
@@ -994,7 +1019,7 @@ impl StudioLiteApp {
                     } else {
                         self.avatar_raw_images.get(&it.avatar_url)
                     };
-                    let compiled_theme = compile_feed_theme_css(&alert_css, light_card);
+                    let compiled_theme = compile_feed_theme_css(alert_css, light_card);
                     render_alert_box_png(
                         &out_path,
                         &AlertCardSpec {
@@ -1013,12 +1038,12 @@ impl StudioLiteApp {
                 }
                 None => render_transparent_alert_png(&out_path),
             };
-            self.alert_last_rendered_key
-                .insert(layer_id.clone(), render_key);
             if let Err(err) = result {
                 self.error_banner = Some(format!("Alert Box: {err}"));
                 continue;
             }
+            self.alert_last_rendered_key
+                .insert(layer_id.clone(), render_key);
             let p_str = out_path.to_string_lossy().into_owned();
             self.preview_worker.invalidate_image(&p_str);
             updates.push((layer_id.clone(), p_str));
@@ -1446,6 +1471,9 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn open_add_source_modal(&mut self) {
+        self.copy_source_id = None;
+        self.source_search.clear();
+        self.add_visible = true;
         self.add_source_selection = None;
         self.add_source_capture_audio = false;
         self.add_source_name = format!(

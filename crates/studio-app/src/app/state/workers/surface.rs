@@ -12,6 +12,7 @@ use windows::core::{Interface, Owned};
 pub(super) struct SurfaceReader {
     key: Option<PreviewSurface>,
     texture: Option<Texture>,
+    retry_at: Option<std::time::Instant>,
     // Kept across scene syncs: creating a D3D11 device per new surface is costly
     // and some drivers do not return all of its memory.
     device: Option<Device>,
@@ -29,7 +30,12 @@ impl SurfaceReader {
         size: (u32, u32),
     ) -> Option<ColorImage> {
         // An unsupported device must not trigger adapter enumeration on every frame.
-        if self.key != surface {
+        if self.key != surface
+            || self
+                .retry_at
+                .is_some_and(|at| std::time::Instant::now() >= at)
+        {
+            self.retry_at = None;
             self.key = surface;
             self.texture = None;
             self.texture = surface.and_then(|s| Texture::open(s, &mut self.device));
@@ -38,6 +44,8 @@ impl SurfaceReader {
         if frame.is_none() {
             self.texture = None;
             self.device = None;
+            // A transient read failure should not force JPEG for the rest of LIVE.
+            self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
         }
         frame
     }

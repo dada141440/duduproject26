@@ -695,6 +695,8 @@ module.exports = function createStreamRpcHandlers(ctx) {
       requireMediaSdk();
       if (state.activeStreamId !== streamId) throw new Error('Stream start was cancelled.');
       state.isStreaming = true;
+      // Startup can replace display state after preflight. Don't delay RTMP confirmation.
+      void ctx.captureGuard.auditProgram?.(true);
       if (state.seiSentForStreamId !== streamId) {
         state.seiSentForStreamId = streamId;
         await pushLiveStudioSei(width, height);

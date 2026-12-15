@@ -2,6 +2,40 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
+## Unreleased changes since v1.6.2
+
+The 2026-12-15 test build reports 1.6.1 in the app and Windows. Build from `main` to try these changes. The original `v1.6.1` tag remains unchanged.
+
+### Program and overlays
+
+- Show the MediaSDK composition during streaming and recording. Check overlay visibility and layer order before LIVE, after confirmation and periodically during LIVE. Try to reattach missing layers.
+- Update Alert Box on Program while editing another scene in Studio Mode.
+- Retry rejected sources individually, release stale canvases when switching orientation and rebuild an empty standalone canvas once while offline.
+
+### Scene backups
+
+- Export both configured layouts to JSON. Import each orientation separately.
+
+### Source editing
+
+- Hold Ctrl while resizing to preserve proportions. Alt-drag a Media Source handle to crop it. Reset Crop restores the full image.
+- Copy sources independently, choose initial visibility, filter devices and cancel property edits.
+
+### Virtual Camera
+
+- Send Program video to the Windows OBS Virtual Camera driver on request. This output is experimental.
+
+### Preview
+
+- Enable Low Power Preview by default. Reduce editor work in portrait, in the background and under load while keeping encoder settings unchanged.
+- Reuse confirmed SDK textures, combine pending requests and retry at native size if compact preview fails. Limit JPEG fallback requests.
+- Pause browser selection readbacks when preview sleeps. Apply Browser page and Media playback edits on Done to avoid repeated decoder restarts.
+
+### Resource use
+
+- Skip camera enumeration without the Camera extension. Release inactive scene images and pending uploads. Limit recycled preview buffers to 8 MiB.
+- Close the offscreen avatar decoder after 30 seconds of inactivity. Limit cached avatar data to 96 entries and 2 MiB of encoded content.
+
 ## [1.6.2] - 2026-12-15
 
 ### Added

@@ -168,6 +168,17 @@ impl eframe::App for StudioLiteApp {
         }
 
         self.drain_worker_messages(ctx);
+        #[cfg(windows)]
+        if let Some(camera) = &mut self.virtual_camera {
+            ctx.request_repaint_after(Duration::from_millis(500));
+            if let Err(reason) = camera.update(
+                self.preview_surface
+                    .filter(|_| self.mediasdk_ready && self.scene_synced_once),
+            ) {
+                self.virtual_camera = None;
+                self.error_banner = Some(reason);
+            }
+        }
         self.tick_alert_box_layers();
         self.tick_wishes();
         self.poll_qr_if_needed();
@@ -185,6 +196,10 @@ impl eframe::App for StudioLiteApp {
         let cadence = compute_runtime_cadence(RuntimePowerInput {
             minimized,
             focused,
+            low_power_preview: self.profile.low_power_preview,
+            portrait: self.profile.height > self.profile.width,
+            under_load: self.preview_worker.memory_constrained()
+                || (self.is_live && Instant::now() < self.preview_load_until),
             preview_enabled: self.profile.preview_enabled,
             has_visible_layers,
             has_audio_channels: !self.profile.audio_channels.is_empty(),
@@ -204,6 +219,36 @@ impl eframe::App for StudioLiteApp {
         });
         self.preview_paused_by_eco = cadence.preview_paused_by_eco;
 
+        // Only the editor needs browser hit-test readbacks. The native capture
+        // and encoder clocks are independent of this hint.
+        if let Some(client) = &self.bridge {
+            let interval = if cadence.preview_interval_ms.is_none() {
+                0_u64
+            } else if !focused {
+                1000
+            } else if self.profile.low_power_preview && (self.is_live || self.is_recording) {
+                500
+            } else {
+                250
+            };
+            let key = (client.child_pid(), interval);
+            if self.editor_sampling != Some(key) {
+                self.editor_sampling = Some(key);
+                self.sampling_seq += 1;
+                let seq = self.sampling_seq;
+                let client = client.clone();
+                thread::spawn(move || {
+                    let _ = client.call(
+                        "mediasdk.setEditorSampling",
+                        json!({"interval":interval, "seq":seq}),
+                        Duration::from_secs(5),
+                    );
+                });
+            }
+        } else {
+            self.editor_sampling = None;
+        }
+
         if cadence.drop_preview_buffers {
             self.preview_texture = None;
             self.program_preview_texture = None;
@@ -220,6 +265,9 @@ impl eframe::App for StudioLiteApp {
         }
 
         self.tick_live_preview_and_audio_meters(ctx, cadence);
+        if cadence.preview_interval_ms.is_none() {
+            studio_mode::release_upload_frames();
+        }
         self.handle_shortcuts(ctx);
 
         if let Some(ms) = cadence.repaint_interval_ms {

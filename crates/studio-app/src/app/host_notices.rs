@@ -51,6 +51,10 @@ impl HostNotices {
         !self.dialogs.is_empty()
     }
 
+    pub(super) fn show_message(&mut self, message: &str) {
+        self.toast = Some((message.to_owned(), Instant::now()));
+    }
+
     pub(super) fn dismiss(&mut self) -> bool {
         self.dialogs.pop_front().is_some()
     }

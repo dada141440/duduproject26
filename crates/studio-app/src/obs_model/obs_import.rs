@@ -1705,6 +1705,21 @@ fn translate_streamlabs_overlay_to_obs_json(
     }))
 }
 
+/// Include only scene data. The user can restore each orientation independently.
+pub(crate) fn export_lite_scenes(profile: &ObsProfile) -> Result<Vec<u8>, String> {
+    let data = json!({
+        "format":"studio-lite-scenes-v1",
+        "width":profile.width, "height":profile.height,
+        "active_scene_idx":profile.active_scene_idx,
+        "scenes":profile.scenes, "other_layout":profile.other_layout
+    });
+    let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("Scene collection exceeds the 16 MB import limit.".into());
+    }
+    Ok(bytes)
+}
+
 /// Imports scenes directly from a TikTok LIVE Studio Lite profile JSON (`obs_studio_profile.json`),
 /// regenerating all scene, layer, group, and filter IDs so merging into an existing profile never
 /// causes ID collisions.
@@ -1871,6 +1886,25 @@ pub fn parse_scene_collection_with_assets(
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|s| s.get("layers").is_some()))
     {
+        if root["format"] == "studio-lite-scenes-v1" {
+            let target = (canvas_w as i32, canvas_h as i32);
+            let layout = [&root,&root["other_layout"]].into_iter().find(|l| {
+                let (Some(w), Some(h)) = (l["width"].as_i64(), l["height"].as_i64()) else { return false };
+                (1..=32768).contains(&w) && (1..=32768).contains(&h)
+                    && (h>w) == (target.1>target.0)
+            }).ok_or("This export only contains the other orientation. Switch canvas orientation before importing.")?;
+            let size = (
+                layout["width"].as_i64().unwrap() as i32,
+                layout["height"].as_i64().unwrap() as i32,
+            );
+            let mut report = parse_studio_lite_profile_scenes(layout, fallback_name, id_gen)?;
+            if size != target {
+                for scene in &mut report.scenes {
+                    scene.resize_canvas(size, target);
+                }
+            }
+            return Ok(report);
+        }
         return parse_studio_lite_profile_scenes(&root, fallback_name, id_gen);
     }
 
@@ -2570,6 +2604,58 @@ mod tests {
         assert_eq!(txt.text_content, "STARTING SOON");
         assert_eq!(txt.x, 480.0);
         assert_eq!(txt.y, 540.0);
+    }
+
+    #[test]
+    fn lite_export_round_trip_chooses_orientation_and_omits_account() {
+        let mut p = ObsProfile {
+            width: 1920,
+            height: 1080,
+            last_uid: "private-user".into(),
+            ..Default::default()
+        };
+        p.scenes[0].name = "Wide".into();
+        let layer = ObsLayer {
+            id: "movie".into(),
+            kind: LayerKind::Media,
+            media_path: "movie.mp4".into(),
+            crop_left: 40.,
+            ratio_locked: true,
+            ..Default::default()
+        };
+        p.other_layout = Some(SceneLayout {
+            width: 1080,
+            height: 1920,
+            active_scene_idx: 0,
+            scenes: vec![ObsScene {
+                id: "p".into(),
+                name: "Tall".into(),
+                layers: vec![layer],
+            }],
+        });
+        let raw = String::from_utf8(export_lite_scenes(&p).unwrap()).unwrap();
+        assert!(!raw.contains("private-user") && !raw.contains("audio_channels"));
+        let import = |w, h| {
+            parse_scene_collection_with_assets(
+                &raw,
+                w,
+                h,
+                &HardwareCatalog::default(),
+                None,
+                None,
+                &mut |id| format!("new_{id}"),
+            )
+            .unwrap()
+        };
+        assert_eq!(import(1920., 1080.).scenes[0].name, "Wide");
+        let tall = import(1080., 1920.);
+        assert_eq!(tall.scenes[0].name, "Tall");
+        let l = &tall.scenes[0].layers[0];
+        assert_ne!(l.id, "movie");
+        assert_eq!(
+            (l.crop_left, l.ratio_locked, l.media_path.as_str()),
+            (40., true, "movie.mp4")
+        );
     }
 
     #[test]

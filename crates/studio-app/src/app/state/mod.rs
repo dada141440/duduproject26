@@ -182,6 +182,7 @@ pub(in crate::app) enum WorkerMsg {
     },
     AlertBgImagePicked(String),
     ObsSceneFilePicked(String),
+    ScenesExported(String),
     RecordingStarted {
         stream_id: String,
         output_path: String,
@@ -403,6 +404,7 @@ pub(crate) fn run_headless_self_check(project_root: &Path) -> Result<(), String>
             "bridge/app/runtime/browser_source.js",
             "bridge/app/runtime/capture_guard.js",
             "bridge/app/runtime/visual_sources.js",
+            "bridge/app/runtime/preview_surface.js",
             "scripts/extract_mediasdk_proto.js",
         ] {
             let p = project_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -474,7 +476,11 @@ pub(crate) fn run_headless_self_check(project_root: &Path) -> Result<(), String>
         Err(e) => json!({ "error": e }),
     };
 
-    let sources = client.call("mediasdk.listSources", json!({}), Duration::from_secs(40))?;
+    let sources = client.call(
+        "mediasdk.listSources",
+        json!({"includeCameras": studio_core::engine_updater::is_camera_installed(project_root)}),
+        Duration::from_secs(40),
+    )?;
     let catalog = parse_hardware_catalog(&sources);
 
     let encoders_check = match client.call(
@@ -661,6 +667,8 @@ pub struct StudioLiteApp {
     pub(in crate::app) preview_worker: PreviewWorker,
     pub(in crate::app) last_preview_tick: Instant,
     pub(in crate::app) last_stage_phys_size: Option<(u32, u32)>,
+    pub(in crate::app) editor_sampling: Option<(u32, u64)>,
+    pub(in crate::app) sampling_seq: u64,
     pub(in crate::app) preview_buffers_trimmed: bool,
     pub(in crate::app) preview_paused_by_eco: bool,
     pub(in crate::app) audio_peaks: HashMap<String, [f32; 2]>,
@@ -670,6 +678,8 @@ pub struct StudioLiteApp {
     pub(in crate::app) sync_inflight: Arc<AtomicBool>,
     pub(in crate::app) scene_sync_pending: bool,
     pub(in crate::app) scene_synced_once: bool,
+    #[cfg(windows)]
+    pub(in crate::app) virtual_camera: Option<VirtualCamera>,
     pub(in crate::app) preview_surface: Option<PreviewSurface>,
     pub(in crate::app) preview_windows: HashMap<String, (u64, u32)>,
     pub(in crate::app) waiting_windows: Arc<[Value]>,
@@ -715,6 +725,10 @@ pub struct StudioLiteApp {
     pub(in crate::app) wish_session: WishSession,
     pub(in crate::app) wish_editor: Option<WishEditor>,
     pub(in crate::app) add_source_name: String,
+    pub(in crate::app) add_visible: bool,
+    pub(in crate::app) copy_source_id: Option<String>,
+    pub(in crate::app) source_search: String,
+    pub(in crate::app) properties_before: Option<(ObsLayer, crate::obs_model::LiveFeedSettings)>,
     pub(in crate::app) add_source_image_path: String,
     pub(in crate::app) add_source_media_path: String,
     pub(in crate::app) add_source_color: [u8; 4],
@@ -783,6 +797,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) telemetry_drops: i64,
     pub(in crate::app) telemetry_delay_ms: i64,
     pub(in crate::app) telemetry_cpu_pct: f64,
+    pub(in crate::app) preview_load_until: Instant,
     pub(in crate::app) telemetry_gpu_pct: f64,
     pub(in crate::app) stream_sync_status: Option<String>,
     pub(in crate::app) health_ticks: u32,
@@ -841,7 +856,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) add_source_browser_fps: u32,
     pub(in crate::app) add_source_browser_muted: bool,
     pub(in crate::app) add_source_browser_css: String,
-    pub(in crate::app) edit_browser_url_draft: Option<(String, String)>,
+    pub(in crate::app) decoder_draft: Option<Box<ObsLayer>>,
     pub(in crate::app) add_source_alert_follow: bool,
     pub(in crate::app) add_source_alert_gift: bool,
     pub(in crate::app) add_source_alert_share: bool,
@@ -998,6 +1013,8 @@ impl StudioLiteApp {
             preview_worker,
             last_preview_tick: Instant::now(),
             last_stage_phys_size: None,
+            editor_sampling: None,
+            sampling_seq: 0,
             preview_buffers_trimmed: false,
             preview_paused_by_eco: false,
             audio_peaks: HashMap::new(),
@@ -1007,6 +1024,8 @@ impl StudioLiteApp {
             sync_inflight: Arc::new(AtomicBool::new(false)),
             scene_sync_pending: false,
             scene_synced_once: false,
+            #[cfg(windows)]
+            virtual_camera: None,
             preview_surface: None,
             preview_windows: HashMap::new(),
             waiting_windows: Arc::default(),
@@ -1032,7 +1051,7 @@ impl StudioLiteApp {
             record_output_path: String::new(),
             active_record_stream_id: String::new(),
             show_manage_broadcast_modal: auto_open_broadcast,
-            show_obs_import_modal: false,
+            show_obs_import_modal: auto_open_modal.as_deref() == Some("import_scenes"),
             obs_import_collections: Vec::new(),
             obs_import_selected_path: String::new(),
             obs_import_replace_scenes: false,
@@ -1046,6 +1065,10 @@ impl StudioLiteApp {
             wish_session: WishSession::default(),
             wish_editor: (auto_open_modal.as_deref() == Some("viewer_gifts"))
                 .then(WishEditor::gift_picker),
+            add_visible: true,
+            copy_source_id: None,
+            source_search: String::new(),
+            properties_before: None,
             add_source_name: auto_source.map_or_else(
                 || "Display Capture".into(),
                 |kind| format!("{} 1", kind.obs_name()),
@@ -1121,6 +1144,7 @@ impl StudioLiteApp {
             telemetry_drops: 0,
             telemetry_delay_ms: 0,
             telemetry_cpu_pct: 0.0,
+            preview_load_until: Instant::now(),
             telemetry_gpu_pct: 0.0,
             stream_sync_status: None,
             health_ticks: 0,
@@ -1176,7 +1200,7 @@ impl StudioLiteApp {
             add_source_browser_fps: default_browser_fps,
             add_source_browser_muted: false,
             add_source_browser_css: String::new(),
-            edit_browser_url_draft: None,
+            decoder_draft: None,
             add_source_alert_follow: true,
             add_source_alert_gift: true,
             add_source_alert_share: true,

@@ -19,6 +19,23 @@ module.exports = function createFeedRpcHandlers(ctx) {
 
   let avatarDecodeChain = Promise.resolve();
   let avatarWarnCount = 0;
+  let decoderIdleTimer = null;
+
+  function rememberAvatar(url, data) {
+    // Raw fallback images can be much larger than a 64px PNG. Limit both
+    // encoded bytes and entries, including aliases for the fallback URL.
+    const limit = 2 * 1024 * 1024;
+    if (data.length > limit) return;
+    const cache = state.avatarCache;
+    cache.set(url, data);
+    let size = 0;
+    for (const value of cache.values()) size += value.length;
+    while (cache.size > 96 || size > limit) {
+      const key = cache.keys().next().value;
+      size -= cache.get(key).length;
+      cache.delete(key);
+    }
+  }
 
   async function ensureAvatarDecoderWindow() {
     if (typeof BrowserWindow !== 'function') return null;
@@ -56,6 +73,7 @@ module.exports = function createFeedRpcHandlers(ctx) {
   // to center-crop and rasterize any TikTok CDN avatar into a clean 64x64 PNG.
   function decodeAvatarViaChromium(bodyBuffer, mime) {
     const task = async () => {
+      clearTimeout(decoderIdleTimer);
       const win = await ensureAvatarDecoderWindow();
       if (!win || win.isDestroyed()) return '';
       const b64 = bodyBuffer.toString('base64');
@@ -122,6 +140,14 @@ module.exports = function createFeedRpcHandlers(ctx) {
         return '';
       } finally {
         if (timer) clearTimeout(timer);
+        if (state.avatarDecoderWin === win) {
+          decoderIdleTimer = setTimeout(() => {
+            if (state.avatarDecoderWin !== win) return;
+            state.avatarDecoderWin = null;
+            if (!win.isDestroyed()) win.destroy();
+          }, 30000);
+          decoderIdleTimer.unref?.();
+        }
       }
     };
 
@@ -281,13 +307,9 @@ module.exports = function createFeedRpcHandlers(ctx) {
           encodedBase64 = bodyBuffer.toString('base64');
         }
 
-        if (state.avatarCache.size >= 160) {
-          const oldestKey = state.avatarCache.keys().next().value;
-          if (oldestKey) state.avatarCache.delete(oldestKey);
-        }
-        state.avatarCache.set(candidateUrl, encodedBase64);
+        rememberAvatar(candidateUrl, encodedBase64);
         if (candidateUrls[0] && candidateUrls[0] !== candidateUrl) {
-          state.avatarCache.set(candidateUrls[0], encodedBase64);
+          rememberAvatar(candidateUrls[0], encodedBase64);
         }
         return { ok: true, pngBase64: encodedBase64 };
       } catch (err) {

@@ -78,6 +78,7 @@ impl ActiveCanvasDrag {
             last_bridge_push: Instant::now(),
             raw_layer,
             hit_uv,
+            cropping: false,
         }
     }
 }
@@ -90,9 +91,22 @@ fn drag_selection(
     delta: Vec2,
     cw: f32,
     ch: f32,
+    ctrl: bool,
 ) -> SnapGuides {
+    if drag.cropping {
+        layer.drag_media_crop(drag.handle, delta);
+        return SnapGuides::default();
+    }
     let uv = drag.hit_uv;
-    let guides = apply_drag_step(&mut drag.raw_layer, layer, drag.handle, delta, cw, ch, 12.0);
+    let guides = apply_drag_step(
+        &mut drag.raw_layer,
+        layer,
+        drag.handle,
+        delta,
+        Vec2::new(cw, ch),
+        12.0,
+        ctrl,
+    );
     if uv != FULL_VIEWPORT {
         layer.width /= uv.width();
         layer.height /= uv.height();
@@ -255,6 +269,17 @@ fn track_frame(frames: &mut Vec<Arc<ColorImage>>, image: &Arc<ColorImage>) {
     }
 }
 
+thread_local! {
+    static IN_FLIGHT: std::cell::RefCell<Vec<Arc<ColorImage>>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+// A paused preview has no next upload to reclaim renderer references.
+pub(super) fn release_upload_frames() {
+    IN_FLIGHT.with_borrow_mut(|frames| frames.clear());
+}
+
 /// Reuses the GPU storage of a same-sized texture. `TextureHandle::set` makes
 /// the driver allocate a whole new image for every preview frame.
 fn upload_frame(
@@ -264,12 +289,6 @@ fn upload_frame(
     image: Arc<ColorImage>,
     options: TextureOptions,
 ) {
-    // egui drops its reference after painting; collect those frames for reuse.
-    thread_local! {
-        static IN_FLIGHT: std::cell::RefCell<Vec<Arc<ColorImage>>> = const {
-            std::cell::RefCell::new(Vec::new())
-        };
-    }
     IN_FLIGHT.with_borrow_mut(|frames| {
         let mut i = 0;
         while i < frames.len() {
@@ -417,6 +436,7 @@ impl StudioLiteApp {
         let audio_bitrate_kbps = self.profile.audio_bitrate_kbps;
         let video_codec_name = self.profile.video_codec_name.clone();
         let preview_enabled = self.profile.preview_enabled;
+        let compact_preview = self.profile.low_power_preview;
         let uid = self.uid.clone();
         let auto_adapt_on = self.profile.auto_adapt_enabled;
 
@@ -461,6 +481,7 @@ impl StudioLiteApp {
                     "height": height,
                     "fps": fps,
                     "previewEnabled": preview_enabled,
+                    "compactPreview": compact_preview,
                     "layers": layers_json,
                     "audioChannels": audios_json,
                 }),
@@ -1240,16 +1261,12 @@ impl StudioLiteApp {
                     path,
                 } => {
                     if let Some(edit_id) = for_edit_layer_id {
-                        if let Some(l) = self
-                            .active_scene_mut()
-                            .layers
-                            .iter_mut()
-                            .find(|l| l.id == edit_id)
+                        if self.edit_source_layer_id.as_ref() == Some(&edit_id)
+                            && let Some(d) = self.decoder_draft.as_mut()
+                            && d.id == edit_id
+                            && d.kind == LayerKind::Media
                         {
-                            l.media_path = path.clone();
-                            l.source_key = path.clone();
-                            l.payload = json!({ "path": path });
-                            self.mark_scene_dirty();
+                            d.media_path = path;
                         }
                     } else {
                         self.add_source_media_path = path;
@@ -1327,6 +1344,10 @@ impl StudioLiteApp {
                     if let Some(id) = self.edit_source_layer_id.clone() {
                         self.trigger_test_alert(&id, LiveFeedKind::Follow);
                     }
+                }
+                WorkerMsg::ScenesExported(path) => {
+                    self.obs_import_selected_path = path;
+                    self.host_notices.show_message("Scene collection saved.");
                 }
                 WorkerMsg::ObsSceneFilePicked(path) => {
                     self.obs_import_selected_path = path;
@@ -1592,6 +1613,10 @@ impl StudioLiteApp {
                     self.telemetry_drops = total_drops;
                     self.telemetry_cpu_pct = cpu_percent;
                     self.telemetry_gpu_pct = gpu_percent;
+                    // Hold the smaller target through brief load dips to avoid texture churn.
+                    if gpu_percent >= 85.0 || cpu_percent >= 80.0 {
+                        self.preview_load_until = Instant::now() + Duration::from_secs(10);
+                    }
                     // Never permanently overwrite the user's saved profile resolution/FPS on a temporary
                     // live Auto-Adapt step so their 1080p@60 profile stays intact for the next stream.
                     let _ = adapt;
@@ -2525,7 +2550,11 @@ impl StudioLiteApp {
                         if let Some(raw_layer) = raw_layer {
                             self.pending_auto_frame_layers.remove(&layer_id);
                             self.selected_layer_id = Some(layer_id);
-                            self.active_drag = Some(ActiveCanvasDrag::start(raw_layer, handle, hit_uv));
+                            let mut drag = ActiveCanvasDrag::start(raw_layer, handle, hit_uv);
+                            // Latch Alt until mouse-up so releasing Alt first cannot stretch the clip.
+                            drag.cropping = drag.raw_layer.kind == LayerKind::Media
+                                && handle != DragHandle::MoveInside && ui.input(|i| i.modifiers.alt);
+                            self.active_drag = Some(drag);
                         }
                     }
                 }
@@ -2556,12 +2585,12 @@ impl StudioLiteApp {
                             .and_then(|s| s.layers.iter_mut().find(|l| l.id == target_id))
                             && l.allows_drag(handle)
                         {
-                            guides = drag_selection(drag_state, l, delta_canvas, cw, ch);
-                            updated_clone = Some(l.clone());
+                            guides = drag_selection(drag_state, l, delta_canvas, cw, ch, ui.input(|i| i.modifiers.ctrl));
+                            if should_push { updated_clone = Some(l.clone()); }
                         }
                         self.snap_guides = guides;
                         ui.ctx().request_repaint();
-                        if should_push && let Some(layer_copy) = updated_clone {
+                        if let Some(layer_copy) = updated_clone {
                             self.push_single_layer_transform(&layer_copy);
                         }
                     }
@@ -2592,7 +2621,10 @@ impl StudioLiteApp {
                         if !uv.is_positive() { continue; }
                         let bounds = selection_rect(layer, uv);
                         let lr = on_screen(bounds);
-                        let box_col = if layer.locked {
+                        let cropping = self.active_drag.as_ref().is_some_and(|d| d.layer_id == layer.id && d.cropping);
+                        let box_col = if cropping {
+                            Color32::from_rgb(60, 216, 145)
+                        } else if layer.locked {
                             STATE_AMBER
                         } else {
                             ACCENT_CRIMSON
@@ -2618,10 +2650,11 @@ impl StudioLiteApp {
                         }
 
                         let tag = format!(
-                            "{}  {:.0}x{:.0}",
+                            "{}  {:.0}x{:.0}{}",
                             layer_display_name(&layer.name),
                             bounds.width(),
-                            bounds.height()
+                            bounds.height(),
+                            if cropping { "  · Crop" } else if ui.input(|i| i.modifiers.ctrl) || layer.ratio_locked { "  · Ratio locked" } else { "" }
                         );
                         let galley =
                             painter.layout_no_wrap(tag, FontId::proportional(11.0), TEXT_PRIMARY);
@@ -3002,6 +3035,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ctrl_drag_preserves_ratio_and_releases_without_changing_the_setting() {
+        let mut l = ObsLayer {
+            kind: LayerKind::Monitor,
+            x: 0.,
+            y: 0.,
+            width: 1920.,
+            height: 1080.,
+            ..Default::default()
+        };
+        let mut drag = ActiveCanvasDrag::start(l.clone(), DragHandle::BottomRight, FULL_VIEWPORT);
+        drag_selection(
+            &mut drag,
+            &mut l,
+            Vec2::new(-240., -540.),
+            1920.,
+            1080.,
+            true,
+        );
+        assert_eq!((l.width, l.height), (960., 540.));
+        assert!(!l.ratio_locked);
+        drag_selection(&mut drag, &mut l, Vec2::new(40., 0.), 1920., 1080., false);
+        assert_eq!((l.width, l.height), (1000., 540.));
+        l.ratio_locked = true;
+        drag_selection(&mut drag, &mut l, Vec2::new(100., 0.), 1920., 1080., false);
+        assert_eq!((l.width, l.height), (1100., 594.));
+        assert!(l.ratio_locked);
+    }
+
+    #[test]
+    fn media_crop_drag_keeps_scale_and_restores_without_decoder_changes() {
+        let mut l = ObsLayer {
+            kind: LayerKind::Media,
+            x: 10.,
+            y: 15.,
+            width: 960.,
+            height: 540.,
+            source_width: 1920.,
+            source_height: 1080.,
+            media_path: "clip.mp4".into(),
+            ..Default::default()
+        };
+        let original = l.clone();
+        let mut drag = ActiveCanvasDrag::start(l.clone(), DragHandle::TopLeft, FULL_VIEWPORT);
+        drag.cropping = true;
+        drag_selection(&mut drag, &mut l, Vec2::new(80., 20.), 1920., 1080., false);
+        assert_eq!((l.x, l.y, l.width, l.height), (90., 35., 880., 520.));
+        assert_eq!(l.crop_edges(), [160., 40., 0., 0.]);
+        assert_eq!(l.to_bridge_json()["cropLeft"], 160.);
+        l.set_media_crop([0.; 4]);
+        assert_eq!(l, original);
+    }
+
+    #[test]
+    fn media_crop_respects_flips_limit_and_position_lock() {
+        let mut l = ObsLayer {
+            kind: LayerKind::Media,
+            x: 0.,
+            y: 0.,
+            width: 540.,
+            height: 960.,
+            source_width: 1080.,
+            source_height: 1920.,
+            flip_h: true,
+            flip_v: true,
+            ..Default::default()
+        };
+        l.drag_media_crop(DragHandle::BottomRight, Vec2::new(-50., -100.));
+        assert_eq!(l.crop_edges(), [100., 200., 0., 0.]);
+        assert_eq!((l.x, l.y), (0., 0.));
+        l.drag_media_crop(DragHandle::Left, Vec2::new(5000., 0.));
+        assert_eq!((l.x, l.width, l.crop_left), (458., 32., 100.));
+        l.locked = true;
+        let old = l.clone();
+        l.drag_media_crop(DragHandle::Right, Vec2::new(40., 0.));
+        assert_eq!(l, old);
+    }
+
+    #[test]
     fn browser_selection_tracks_alerts_without_cropping_the_next_one() {
         let mut layer = ObsLayer {
             kind: LayerKind::Browser,
@@ -3029,7 +3140,14 @@ mod tests {
             Some(DragHandle::MoveInside)
         );
         let mut drag = ActiveCanvasDrag::start(layer.clone(), DragHandle::BottomRight, uv);
-        drag_selection(&mut drag, &mut layer, Vec2::new(80.0, 30.0), 1280.0, 720.0);
+        drag_selection(
+            &mut drag,
+            &mut layer,
+            Vec2::new(80.0, 30.0),
+            1280.0,
+            720.0,
+            false,
+        );
         let resized = selection_rect(&layer, uv);
         assert_eq!(resized.min, box_rect.min);
         assert_eq!(resized.max, Pos2::new(780.0, 220.0));
@@ -3044,6 +3162,7 @@ mod tests {
             Vec2::new(-297.0, 55.0),
             1280.0,
             720.0,
+            false,
         );
         assert_eq!(selection_rect(&layer, uv).min, Pos2::new(0.0, 95.0));
         let small = Rect::from_min_max(Pos2::new(0.5, 0.5), Pos2::new(0.75, 0.625));

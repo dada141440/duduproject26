@@ -362,9 +362,9 @@ mod tests {
                 &mut target,
                 DragHandle::MoveInside,
                 Vec2::new(4.0, 0.0),
-                1920.0,
-                1080.0,
+                Vec2::new(1920.0, 1080.0),
                 12.0,
+                false,
             );
         }
         assert_eq!(raw.x, 20.0);
@@ -1085,6 +1085,7 @@ mod tests {
     #[test]
     fn runtime_cadence_preserves_visible_stage_and_pauses_when_minimized_or_eco_live() {
         let base = RuntimePowerInput {
+            portrait: false,
             minimized: false,
             focused: true,
             preview_enabled: true,
@@ -1095,21 +1096,86 @@ mod tests {
             eco_mode: false,
             busy_or_polling: false,
             fullscreen_game_foreground: false,
+            under_load: false,
+            low_power_preview: false,
         };
 
+        let portrait = compute_runtime_cadence(RuntimePowerInput {
+            portrait: true,
+            low_power_preview: true,
+            is_live: true,
+            ..base
+        });
+        assert_eq!(
+            (portrait.preview_interval_ms, portrait.max_preview_dim),
+            (Some(67), 720)
+        );
         // Focused offline: fluid ~60 FPS local preview
         let normal = compute_runtime_cadence(base);
         assert_eq!(normal.preview_interval_ms, Some(16));
         assert_eq!(normal.peaks_interval_ms, Some(100));
         assert!(normal.allow_mediasdk_snapshot);
         assert!(!normal.drop_preview_buffers);
-        for (focused, is_live) in [(false, false), (true, true)] {
+        for (focused, is_live, is_recording, under_load, interval, cap) in [
+            (false, false, false, false, 67, 960),
+            (true, true, false, false, 33, 1920),
+            (true, false, true, false, 33, 1920),
+            (true, true, false, true, 33, 1280),
+            (false, true, false, true, 100, 640),
+            (false, false, true, true, 100, 640),
+        ] {
             let cadence = compute_runtime_cadence(RuntimePowerInput {
                 focused,
                 is_live,
+                is_recording,
+                under_load,
                 ..base
             });
-            assert_eq!(cadence.preview_interval_ms, normal.preview_interval_ms);
+            assert_eq!(cadence.preview_interval_ms, Some(interval));
+            assert_eq!(cadence.repaint_interval_ms, Some(interval));
+            assert_eq!(cadence.max_preview_dim, cap);
+            assert!(cadence.allow_mediasdk_snapshot);
+        }
+
+        let saving = RuntimePowerInput {
+            low_power_preview: true,
+            ..base
+        };
+        assert_eq!(compute_runtime_cadence(saving), normal);
+        for (focused, under_load, ms, cap) in [
+            (true, false, 50, 960),
+            (true, true, 67, 640),
+            (false, false, 125, 640),
+            (false, true, 200, 480),
+        ] {
+            for is_live in [true, false] {
+                let input = RuntimePowerInput {
+                    focused,
+                    under_load,
+                    is_live,
+                    is_recording: !is_live,
+                    ..saving
+                };
+                let c = compute_runtime_cadence(input);
+                assert_eq!((c.preview_interval_ms, c.max_preview_dim), (Some(ms), cap));
+                assert!(c.allow_mediasdk_snapshot);
+                for paused in [
+                    RuntimePowerInput {
+                        minimized: true,
+                        ..input
+                    },
+                    RuntimePowerInput {
+                        eco_mode: true,
+                        ..input
+                    },
+                    RuntimePowerInput {
+                        preview_enabled: false,
+                        ..input
+                    },
+                ] {
+                    assert_eq!(compute_runtime_cadence(paused).preview_interval_ms, None);
+                }
+            }
         }
 
         // The visible stage on a second monitor must not lose the SDK canvas.
@@ -1118,10 +1184,16 @@ mod tests {
             is_live: true,
             ..base
         });
-        assert_eq!(gaming.preview_interval_ms, normal.preview_interval_ms);
+        assert_eq!(gaming.preview_interval_ms, Some(67));
         assert_eq!(gaming.peaks_interval_ms, Some(180));
         assert!(gaming.allow_mediasdk_snapshot);
-        for cadence in [gaming, normal] {
+        assert!(gaming.fast_preview_scale);
+        assert_eq!(
+            effective_preview_target_size(None, 1080, 1920, gaming.max_preview_dim),
+            Some((540, 960))
+        );
+        {
+            let cadence = normal;
             assert!(!cadence.fast_preview_scale);
             for size in [(1080, 608), (1920, 1080), (1080, 1920)] {
                 assert_eq!(
@@ -1185,6 +1257,25 @@ mod tests {
         assert_eq!(game_live.repaint_interval_ms, Some(250));
         assert!(!game_live.drop_preview_buffers);
         assert!(game_live.allow_mediasdk_snapshot);
+
+        for (preview_enabled, eco_mode, has_visible_layers) in [
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let hidden = compute_runtime_cadence(RuntimePowerInput {
+                fullscreen_game_foreground: true,
+                focused: false,
+                is_live: true,
+                preview_enabled,
+                eco_mode,
+                has_visible_layers,
+                ..base
+            });
+            assert_eq!(hidden.preview_interval_ms, None);
+            assert!(!hidden.allow_mediasdk_snapshot);
+            assert_eq!(hidden.drop_preview_buffers, !preview_enabled || eco_mode);
+        }
 
         // Focused on Lite (even if a fullscreen window exists elsewhere): unchanged.
         let game_focused = compute_runtime_cadence(RuntimePowerInput {

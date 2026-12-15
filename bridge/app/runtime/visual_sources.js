@@ -27,41 +27,74 @@ async function replaceImageSource(callMediaSdk, target, path) {
 
 // AddVisuals can partially succeed. Never re-add an attached ID or tear down
 // successful siblings because another source was rejected.
+async function missingVisuals(callMediaSdk, canvasInfo, ids) {
+  const reply = await callMediaSdk('ls_layout.EnumVisuals', { canvasInfo }, 1500).catch(() => null);
+  if (!Array.isArray(reply?.visualInfos)) return null;
+  const found = new Set(reply.visualInfos.map(v => String(v.visualId)));
+  return ids.filter(id => !found.has(String(id)));
+}
+
+// Keep layout visuals on the layout API. A raw AddLayers call cannot confirm
+// membership in the scene selected for the encoder.
 async function attachVisuals(callMediaSdk, canvasInfo, usingLayoutScene, visualIds) {
-  let remaining = visualIds;
-  let layoutError;
+  const ids = [...new Set(visualIds)];
+  if (!ids.length) return null;
+  const transient = err => ['timed out', 'dispatch failed', 'ipc disconnected']
+    .some(text => String(err.message).toLowerCase().includes(text));
+  const wait = () => new Promise(resolve => setTimeout(resolve, 250));
+  let pending = ids;
+  const failures = new Map();
   if (usingLayoutScene) {
+    const add = async group => {
+      const result = await callMediaSdk('ls_layout.AddVisuals', { canvasInfo, visualIds: group });
+      const failed = new Set((result.failedVisualIds || []).map(String));
+      return group.filter(id => failed.has(String(id)));
+    };
     try {
-      const result = await callMediaSdk('ls_layout.AddVisuals', { canvasInfo, visualIds });
-      if (!result.failedVisualIds?.length) return null;
-      const failed = new Set(result.failedVisualIds);
-      remaining = visualIds.filter(id => failed.has(id));
+      pending = await add(ids);
     } catch (err) {
-      layoutError = err;
-      const current = await callMediaSdk('ls_layout.EnumVisuals', { canvasInfo }).catch(() => null);
-      if (current?.visualInfos?.length) {
-        const attached = new Set(current.visualInfos.map(v => v.visualId));
-        remaining = visualIds.filter(id => !attached.has(id));
+      const absent = await missingVisuals(callMediaSdk, canvasInfo, ids);
+      if (transient(err)) {
+        const unknown = absent ?? ids;
+        return unknown.length ? new Map(unknown.map(id => [id, err])) : null;
       }
+      pending = absent ?? ids;
     }
-  }
-  let errors = null;
-  for (const id of remaining) {
-    try {
+    if (!pending.length) return null;
+    // One grace period for the entire batch. Avoid N separate delays for N overlays.
+    await wait();
+    pending = await missingVisuals(callMediaSdk, canvasInfo, pending) ?? pending;
+    for (const id of pending) {
       try {
-        await callMediaSdk('ls_canvas.AddLayers', { canvasId: canvasInfo.canvasId, layerIds: [id] });
-      } catch (first) {
-        // A source that was created a moment ago is sometimes not ready for the canvas yet.
-        if (/timed out|dispatch failed|IPC disconnected/.test(first.message)) throw first;
-        await new Promise(resolve => setTimeout(resolve, 300));
-        await callMediaSdk('ls_canvas.AddLayers', { canvasId: canvasInfo.canvasId, layerIds: [id] });
+        if ((await add([id])).length) failures.set(id, new Error('Program rejected the source. Check its file or device.'));
+      } catch (err) {
+        failures.set(id, err);
       }
-    } catch (err) {
-      errors ??= new Map();
-      errors.set(id, layoutError ? new Error(`${layoutError.message}; ${err.message}`) : err);
+    }
+    if (failures.size) {
+      const absent = await missingVisuals(callMediaSdk, canvasInfo, [...failures.keys()]);
+      if (absent) {
+        const missing = new Set(absent);
+        for (const id of failures.keys()) if (!missing.has(id)) failures.delete(id);
+      }
+    }
+  } else {
+    // Standalone canvas fallback has no layout scene. Only retry definitive failures.
+    const retry = [];
+    const add = id => callMediaSdk('ls_canvas.AddLayers', { canvasId: canvasInfo.canvasId, layerIds: [id] });
+    for (const id of ids) {
+      try { await add(id); }
+      catch (err) {
+        if (transient(err)) failures.set(id, err);
+        else retry.push(id);
+      }
+    }
+    if (retry.length) await wait();
+    for (const id of retry) {
+      try { await add(id); } catch (err) { failures.set(id, err); }
     }
   }
-  return errors;
+  return failures.size ? failures : null;
 }
 
 // TikTok LIVE Studio 1.41.2: main-bundle.js IsInstallBonjour and
@@ -109,4 +142,4 @@ async function createMobileCast(callMediaSdk, visualUniAttr, payload = {}) {
   });
 }
 
-module.exports = { attachVisuals, replaceImageSource, checkBonjour, createMobileCast };
+module.exports = { missingVisuals, attachVisuals, replaceImageSource, checkBonjour, createMobileCast };

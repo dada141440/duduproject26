@@ -156,7 +156,7 @@ fn apply_crop_preserving_visual_position(
     new_r: f32,
     new_b: f32,
 ) -> bool {
-    if layer.locked || layer.ratio_locked {
+    if layer.locked || (layer.ratio_locked && layer.kind != LayerKind::Media) {
         return false;
     }
     let src_w = layer.source_width.max(1.0);
@@ -183,10 +183,18 @@ fn apply_crop_preserving_visual_position(
         (new_t - layer.crop_top) * scale_y
     };
 
-    layer.x = (layer.x + dx).round();
-    layer.y = (layer.y + dy).round();
-    layer.width = (new_clipped_w * scale_x).round().max(32.0);
-    layer.height = (new_clipped_h * scale_y).round().max(32.0);
+    // Preserve fractional canvas coordinates during repeated media crop drags.
+    let coord = |v: f32| {
+        if layer.kind == LayerKind::Media {
+            v
+        } else {
+            v.round()
+        }
+    };
+    layer.x = coord(layer.x + dx);
+    layer.y = coord(layer.y + dy);
+    layer.width = coord(new_clipped_w * scale_x).max(32.0);
+    layer.height = coord(new_clipped_h * scale_y).max(32.0);
     layer.crop_left = new_l;
     layer.crop_top = new_t;
     layer.crop_right = new_r;
@@ -666,6 +674,60 @@ impl ObsLayer {
             "cameraFps": self.camera_fps,
             "filters": filters,
         })
+    }
+
+    pub fn crop_edges(&self) -> [f32; 4] {
+        [
+            self.crop_left,
+            self.crop_top,
+            self.crop_right,
+            self.crop_bottom,
+        ]
+    }
+
+    pub fn set_media_crop(&mut self, mut edges: [f32; 4]) -> bool {
+        if self.kind != LayerKind::Media || self.locked || !edges.iter().all(|n| n.is_finite()) {
+            return false;
+        }
+        let old = self.crop_edges();
+        for (i, src, display) in [
+            (0, self.source_width, self.width),
+            (1, self.source_height, self.height),
+        ] {
+            if src < 1.0 || display <= 0.0 {
+                return false;
+            }
+            let visible = (src - old[i] - old[i + 2]).max(1.0);
+            let limit = (src - (32.0 * visible / display).max(1.0)).max(0.0);
+            // Keep the opposite edge fixed even if the pointer crosses it.
+            let (first, second) = if edges[i] == old[i] {
+                (i, i + 2)
+            } else {
+                (i + 2, i)
+            };
+            edges[first] = edges[first].clamp(0.0, limit);
+            edges[second] = edges[second].clamp(0.0, limit - edges[first]);
+        }
+        edges != old
+            && apply_crop_preserving_visual_position(self, edges[0], edges[1], edges[2], edges[3])
+    }
+
+    pub fn drag_media_crop(&mut self, handle: DragHandle, delta: Vec2) {
+        use DragHandle::*;
+        let mut edges = self.crop_edges();
+        let dx = delta.x * (self.source_width - edges[0] - edges[2]) / self.width;
+        let dy = delta.y * (self.source_height - edges[1] - edges[3]) / self.height;
+        if matches!(handle, Left | TopLeft | BottomLeft) {
+            edges[if self.flip_h { 2 } else { 0 }] += dx;
+        } else if matches!(handle, Right | TopRight | BottomRight) {
+            edges[if self.flip_h { 0 } else { 2 }] -= dx;
+        }
+        if matches!(handle, Top | TopLeft | TopRight) {
+            edges[if self.flip_v { 3 } else { 1 }] += dy;
+        } else if matches!(handle, Bottom | BottomLeft | BottomRight) {
+            edges[if self.flip_v { 1 } else { 3 }] -= dy;
+        }
+        self.set_media_crop(edges);
     }
 
     pub fn allows_drag(&self, handle: DragHandle) -> bool {
@@ -1478,15 +1540,17 @@ pub fn apply_drag_step(
     target: &mut ObsLayer,
     handle: DragHandle,
     delta_canvas: Vec2,
-    canvas_w: f32,
-    canvas_h: f32,
+    canvas: Vec2,
     snap_threshold: f32,
+    ctrl: bool,
 ) -> SnapGuides {
+    let (canvas_w, canvas_h) = (canvas.x, canvas.y);
     if !target.allows_drag(handle) {
         return SnapGuides::default();
     }
     raw.locked = target.locked;
-    raw.ratio_locked = target.ratio_locked;
+    // Only the scratch layer carries the temporary Ctrl constraint.
+    raw.ratio_locked = target.ratio_locked || ctrl;
     apply_handle_drag(raw, handle, delta_canvas, canvas_w, canvas_h, 0.0);
     if !target.locked {
         target.x = raw.x;

@@ -5,9 +5,11 @@
 > [!CAUTION]
 > Unofficial project provided "as is". Use entirely at your own risk; `hayzeedsukacuking` and contributors are not liable for account restrictions, stream issues, or data loss.
 
-Lightweight Rust desktop client with an OBS layout powered by TikTok's official streaming engine.
+TikTok LIVE Studio Lite is an unofficial Windows client for streaming and recording with TikTok's MediaSDK. The Rust editor uses an OBS-style layout with separate landscape and portrait scenes.
 
-**v1.6.2 · Windows 10/11 x64** · [Download](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) · [Changelog](CHANGELOG.md) · [User guide](docs/USER_GUIDE.md)
+**Windows 10/11 x64** | [Download v1.6.2](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) | [Changelog](CHANGELOG.md) · [User guide](docs/USER_GUIDE.md)
+
+**Which build should I use?** The latest published installer is v1.6.2. To try the Program overlay checks, scene backups, media cropping or OBS Virtual Camera, [build from the current main branch](#build-from-source). This test build reports 1.6.1 in the app and Windows. The older Git tag `v1.6.1` predates these changes.
 
 ## Installation
 
@@ -22,6 +24,25 @@ To uninstall, close Studio Lite and select **TikTok LIVE Studio Lite** in Window
 Choose **Landscape** or **Portrait** above the scene list. Narrow docks show **16:9** and **9:16** instead. The first switch copies the current scenes and fits them to the other orientation. Later edits, scene selection and resolution are saved separately for each mode. Audio mixer settings are shared.
 
 Switching clears undo and redo history. Finish streaming, recording or pending operations before switching. **Settings → Video → Lock orientation outside the Scenes tabs** keeps other controls from changing orientation accidentally.
+
+## Adaptive preview
+
+During streaming and recording, the Program monitor shows the scene composed by MediaSDK. In Studio Mode, use **Transition** to put Preview on air. At startup and about every eight seconds during LIVE telemetry, Studio Lite checks that visible overlays are attached to Program and tries to restore missing layers. A browser page can still load blank. [Check the stream on a second device](docs/USER_GUIDE.md#checking-what-goes-on-air) to confirm what viewers receive.
+
+
+**View > Low Power Preview** is enabled by default. During LIVE or recording, landscape preview targets 20 FPS in focus and 8 FPS in the background. Portrait targets about 15 and 5 FPS, or 10 and 4 under load. For a full-size preview, turn it off and resync the scene before going live. A detected fullscreen game limits background preview to 4 FPS. Minimize the app or enable Eco Mode during LIVE to pause preview. These targets apply to the editor. Encoder resolution, frame rate and bitrate stay unchanged. See [preview settings](docs/USER_GUIDE.md#workspace-and-sources).
+
+## Scene backups
+
+Use **Scenes > Export Scenes...** to save both configured layouts in one JSON file. **Scenes > Import Scenes...** loads the layout matching the active orientation. Switch orientation and import again to restore the other layout. The backup excludes account and mixer settings. Keep media, fonts and LUTs at their original paths or relink them after import. Keep backups private because browser URLs can contain private overlay links.
+
+## Sources and Virtual Camera
+
+Choose **Sources > +** to create a source or copy a compatible source from another scene in the current layout. Uncheck **Make source visible** to prepare it off air. In Properties, choose **Defaults** to reset controls, **Cancel** to undo edits or **Done** to save them. Changes can be visible immediately on Program, so use Studio Mode to prepare edits.
+
+Hold **Ctrl** while dragging a resize handle to keep the source proportions. To crop a Media Source, hold **Alt** before dragging an edge or corner. Choose **Properties > Reset Crop** to restore the full image. The original file stays intact.
+
+**Tools > Start OBS Virtual Camera (Program)** sends video only to the modern OBS Virtual Camera Windows driver. This experimental output requires a confirmed MediaSDK texture. The driver is separate and the camera starts only on request. [Setup and limits](docs/USER_GUIDE.md#virtual-camera).
 
 ## Studio workflow
 
@@ -56,12 +77,14 @@ Select a menu name to view its full-size screenshot.
 
 ## Build from Source
 
-Requires Rust `1.88+` (`cargo`, Edition 2024) and Node.js `20+`:
+On Windows x64, install Rust `1.88+` (`cargo`, Edition 2024), Node.js `20+` and npm. Use the Windows SDK with MSVC or make `windres` available for the GNU toolchain. Run these commands from the parent of the cloned repository.
 
 ```powershell
 Set-Location tiktok-studio-lite
 .\scripts\build_setup.ps1
 ```
+
+The script writes the installer to `target\release\TikTok-LIVE-Studio-Lite-Setup.exe`.
 
 For contributor workflow and test commands, see **[CONTRIBUTING.md](./CONTRIBUTING.md)** and **[SECURITY.md](./SECURITY.md)**.
 

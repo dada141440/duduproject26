@@ -586,7 +586,7 @@ impl StudioLiteApp {
                                 const REPO_URL: &str =
                                     "https://github.com/hayzeedsukacuking/tiktok-studio-lite";
                                 ui.label(
-                                    RichText::new("TikTok LIVE Studio Lite")
+                                    RichText::new(concat!("TikTok LIVE Studio Lite v", env!("CARGO_PKG_VERSION")))
                                         .strong()
                                         .color(TEXT_PRIMARY)
                                         .size(14.0),

@@ -1,5 +1,17 @@
 # Studio Lite user guide
 
+## Scene backup and restore
+
+Choose **Scenes > Export Scenes...** to save a Studio Lite JSON collection containing all scenes in both configured orientations, including layer order, crops, filters and browser URLs. Keep the file private. It omits account and audio mixer settings. Files such as videos, images, fonts and LUTs are not embedded. Keep them at their original paths or relink them in Properties.
+
+Select the target orientation, then choose **Scenes > Import Scenes... > Browse...** and pick the JSON. Choose **Add to existing scenes** or **Replace current scenes**. Repeat in the other orientation to restore both layouts. Studio Mode sends Program to viewers. Use Transition to put Preview on air.
+
+## Checking what goes on air
+
+While streaming or recording, the Program monitor uses the MediaSDK compositor. In Studio Mode the separate Preview can contain edits that have not gone live. Use Transition to send them to Program. A missing SDK frame keeps the previous picture until a new frame arrives. Check the viewer feed on a second device to confirm end-to-end delivery.
+
+Studio Lite checks the Program layout when streaming starts and about every eight seconds during live telemetry when overlays are present. This checks attachment and visibility, not the actual contents of a website or the received stream. Hidden sources stay hidden. JPEG fallback requests are capped at eight per second during output. Shared texture preview and the live encoder keep their separate frame rates.
+
 ## Workspace and sources
 
 - **One-Click Installer & Updates**: Single `.exe` setup with Start Menu, Desktop shortcut, and in-app engine updates.
@@ -10,12 +22,14 @@
 - **Live Feed & Alert Box**: Chat, gifts, follows, shares, likes, joins, host replies and avatars appear as plain messages. The on-screen Alert Box has separate styling and sound settings.
 - **Live Feed → Settings → Custom CSS**: Try **Tactical HUD** for a framed ribbon, or **Standard** to clear all styling. Preview changes before **Apply**. The dock and pop-out share the saved style. Native CSS supports `.username { color: #57c7ff; }`, `.message { font-size: 14px; }`, `.avatar { width: 32px; }`, `.card` background, color, radius and border width, and event accents such as `.join { border-color: #2e769a; }`. Use `:root` for `--ribbon`, `--inner-border`, `--avatar-brackets` and `--corner-bars`. Browser stylesheets and scripts are not supported.
 - **Host notices**: TikTok LIVE notices, moderation dialogs and brief alerts appear in the main window, not in the Alert Box. Lite displays the text TikTok sends, not predictions based on chat. Some messages may lack display text or require the official app for details or appeals. If you capture the entire display, keep Studio Lite off that display to avoid sharing private notices.
+- **Browser and Media properties** apply page and playback edits together on **Done**. Cancel discards those edits. Transform, Auto-fit and Refresh Cache remain immediate. Hiding a source in Program closes it after scene synchronization or transition cleanup. Showing it opens it again. Switching off editor preview keeps Program running.
+- **Canvas resizing**. Hold Ctrl while dragging a handle to preserve the current aspect ratio. Release Ctrl for free resizing unless Lock aspect ratio is enabled. For a Media Source, hold Alt before dragging an edge or corner to crop. Drag outward to reveal more, or use Properties > Reset Crop. Cropping affects the scene only and keeps the original file intact.
 - **Media Source**: Add local video or audio with **Sources > + > Media Source > Browse**. Video initially fits the canvas without stretching. Use Properties to change the file, volume, mute, loop or hardware decoding.
 - **Microphones**: New microphones and the default Mic/Aux use mono so a single input reaches both ears. For an existing custom microphone that only plays on one side, enable **Downmix to Mono** in its Filters and center **Balance** at `0.00` in **Settings > Audio > Open Advanced Audio Properties**. Disable mono for a stereo microphone.
 - **Browser Source**: native transparent web video and overlays for SociaBuzz, Saweria, StreamElements and custom URLs. New landscape and portrait sources use Full HD at the profile frame rate (up to 60 FPS). Existing sources keep their settings; adjust width, height and FPS in Properties.
 - **Auto-Sync & Dynamic Resize**: Low-latency ABR, automatic delay resync, and live game resize sync.
 - **Smooth Preview & Gaming**: configurable preview frame rate, low-latency NVENC, EcoQoS bypass, auto-default Windows audio, local recording, Game tags, and Boost Cards.
-- **Preview sharpness**: **Scale to Window** fits the canvas into the available panel. For small text, turn off Eco Mode and select **View > Actual Size (100%)**. Middle-drag to pan. The editor limits the long edge to 1280 pixels with 3–4 available CPU threads or 960 with 1–2. Critical memory pressure also limits preview to 960 pixels. These limits and zoom do not change recording or LIVE resolution.
+- **Preview sharpness**: **Scale to Window** fits the canvas into the available panel. For small text, turn off Eco Mode and select **View > Actual Size (100%)**. Middle-drag to pan. With **View > Low Power Preview** enabled, landscape LIVE and recording previews use at most 960 pixels in focus or 640 in the background, reduced to 640 and 480 under load. Turn it off for finer detail. With it off, unfocused preview is capped at 960 pixels on the long edge or 640 under load. In focus, the load cap is 1280. The editor also limits the long edge to 1280 pixels with 3–4 available CPU threads or 960 with 1–2. Critical memory pressure also limits preview to 960 pixels. These limits and zoom do not change recording or LIVE resolution.
 
 ## Source controls
 
@@ -48,3 +62,21 @@ For **iOS Wireless (AirPlay)**, add Mobile Cast to the active scene and leave it
   - Studio Lite verifies every downloaded `.exe` and `.dll` with MD5 and Windows Authenticode (`WinVerifyTrust`) before running or committing files. Ensure Windows Root Certificates are up to date and retry the download on a clean network connection.
 - **USB Mobile Casting driver fails integrity check**:
   - Reinstall the optional Mobile Casting add-on in **Tools > Extension Hub** and restart Studio Lite so fresh MD5 and Authenticode signer records are available in `.mobile_cast_installed`.
+
+## Source selection
+
+Select a type from Sources and choose **Create new** or a **Copy** entry. The list shows compatible sources in the current orientation. Copies retain source settings and position, have their own ID and are independent of the original. A copy does not duplicate mixer channels. Switching visibility does not mute existing mixer inputs. Groups, nested scenes, mobile receivers, Alert Box and Viewer Wishes use their own workflows. Camera support requires the Camera extension.
+
+In Properties, Defaults resets applicable source controls and unlocked transforms while keeping the chosen file or device. Cancel restores the opening settings. It cannot retract output already shown on air. Use Studio Mode for edits away from Program.
+
+## Virtual Camera
+
+1. Use the modern Windows **OBS Virtual Camera** DirectShow component provided by OBS Studio. The legacy OBS-Camera devices use another protocol. Stop any existing producer.
+2. Check the Program scene and choose **Tools > Start OBS Virtual Camera (Program)**. Select **OBS Virtual Camera** in the receiving app. Video is sent to local camera clients even when the editor is minimized. Audio stays separate.
+3. Use **CAM ON • Stop** or **Tools > Stop Virtual Camera** before switching orientation or closing the editor.
+
+This experimental output uses a separate readback worker. It adds load only when active. The queue carries 640×360 or 360×640 NV12 video at a target of 25 FPS. It does not start a LIVE room. A confirmed Program texture and compatible driver are required. If the texture becomes unavailable, output stops. No driver is installed by Studio Lite.
+
+## Shared texture
+
+Low Power Preview requests a display texture up to 960 pixels on the long edge in landscape or 704 in portrait. Portrait LIVE preview targets about 15 FPS in focus or 5 in the background, reduced to 10 and 4 under load. Unsupported compact requests retry at canvas size. The display copy is separate from the encoder resolution and canvas layout. Switch off Low Power Preview before going live and resync the scene to use native preview resolution. A working display is kept during streaming and recording. The SDK render clock stays active even if the editor preview is hidden.

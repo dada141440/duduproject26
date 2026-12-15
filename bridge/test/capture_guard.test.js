@@ -381,11 +381,14 @@ test('a partially rejected scene still renders its media and alert in either ori
     state.activeVisualIds = [];
     state.activeLayoutMode = Number(portrait);
     const invoke = async (method, params) => {
-      if (method === 'ls_layout.AddVisuals') return { failedVisualIds: ['bad'] };
-      if (method === 'ls_canvas.AddLayers') {
-        assert.deepEqual(params.layerIds, ['bad']);
-        throw new Error('ls_canvas.AddLayers failed (code 12)');
+      if (method === 'ls_layout.AddVisuals') {
+        if (params.visualIds.length === 1) {
+          assert.deepEqual(params.visualIds, ['bad']);
+          throw new Error('ls_layout.AddVisuals failed (code 12)');
+        }
+        return { failedVisualIds: ['bad'] };
       }
+      assert.notEqual(method, 'ls_canvas.AddLayers');
       return ctx.callMediaSdk(method, params);
     };
     const trace = name => async (...args) => { calls.push([name, ...args]); };
@@ -429,4 +432,169 @@ test('a failed portrait switch releases the portrait canvas, never the outgoing 
   assert.equal(state.activeSceneId, 'program');
   assert.deepEqual(calls.filter(([op]) => op === 'dispose'), [['dispose', 'next']]);
   assert.equal(state.visualLayerMap.get('screen').visualId, 'old');
+});
+
+test('LIVE repairs missing Program overlays, reapplies order and rejects incomplete output', async () => {
+  for (const portrait of [true, false]) {
+    const { ctx, state, calls, guard } = capture();
+    state.activeLayoutMode = Number(portrait);
+    state.isStreaming = false;
+    state.visualLayerMap.clear();
+    state.activeVisualIds = [];
+    const attached = new Set();
+    const noop = async () => {};
+    let rejectOrder = false;
+    const sync = createSceneRpcHandlers({ ...ctx, captureGuard: guard,
+      initMediaSdk: noop, elevateMediaProcessPriorities: noop, ensureCanvasReady: noop,
+      ensureHeadlessSharedTextureSurface: noop, shouldUseMediaSdkSceneTransition: () => false,
+      createVisualForLayer: async l => {
+        if (l.id === 'bad') throw new Error('missing file');
+        return {visualId:l.id, backend:'ls_image'};
+      },
+      buildVisualUniAttrForEntry: e => e.layer, recordAppliedVisualUniAttr: noop,
+      syncVisualFiltersForEntry: noop, destroyBrowserSource: noop,
+      callMediaSdk: async (method, params) => {
+        calls.push([method,params]);
+        if (method === 'ls_layout.EnumVisuals') return {visualInfos:[...attached].map(visualId => ({visualId}))};
+        if (method === 'ls_layout.AddVisuals') params.visualIds.forEach(id => attached.add(id));
+        if (method === 'ls_layout.ResetOrder' && rejectOrder) throw new Error('busy');
+        return {};
+      },
+    })['mediasdk.syncObsScene'];
+    const scene = {width:portrait?720:1280,height:portrait?1280:720,
+      layers:[{id:'base',kind:'image'}, {id:'alert',kind:'text'}]};
+    await sync(scene);
+    attached.delete('alert');
+    calls.length = 0;
+    await sync({...scene,prepareLive:true});
+    assert.deepEqual(calls.find(([m]) => m === 'ls_layout.AddVisuals')[1].visualIds,['alert']);
+    assert.deepEqual(calls.find(([m]) => m === 'ls_layout.ResetOrder')[1].visualIds,['alert','base']);
+    rejectOrder = true;
+    await assert.rejects(sync({...scene,prepareLive:true}), /Program layer order/);
+    rejectOrder = false;
+    await assert.rejects(sync({...scene,prepareLive:true,layers:[...scene.layers,
+      {id:'bad',name:'Logo',kind:'image'}]}), /Logo: missing file/);
+  }
+});
+
+test('LIVE telemetry repairs missing and hidden overlays without reading frames or recreating captures', async () => {
+  for (const portrait of [false, true]) {
+    const {state,ctx,calls,textures} = capture();
+    state.activeLayoutMode = Number(portrait);
+    state.activeStreamId = 'broadcast';
+    textures.old = true;
+    Object.assign(state.visualLayerMap.get('overlay'), {kind:'browser', layer:{visible:true}});
+    const seen = new Map([['old',true],['alert',true]]);
+    const restored = [];
+    let reads = 0;
+    const guard = createCaptureGuard({...ctx,
+      restoreOverlay: async e => { restored.push(e.visualId); seen.set(e.visualId,true); },
+      async callMediaSdk(method,params) {
+        if (method === 'ls_layout.EnumVisuals') {
+          reads++;
+          assert.equal(params.canvasInfo.sceneInfo.layoutMode,Number(portrait));
+          return {visualInfos:[...seen].map(([visualId,visible]) => ({visualId,visualUniAttr:{visible}}))};
+        }
+        if (method === 'ls_layout.AddVisuals') {
+          assert.deepEqual(params.visualIds,['alert']);
+          seen.set('alert',true);
+        }
+        return ctx.callMediaSdk(method,params);
+      },
+    });
+    await guard.auditProgram(true);
+    assert.deepEqual(calls.find(([op]) => op === 'ls_layout.ResetOrder')[1].visualIds,['alert','old']);
+    await guard.monitor();
+    assert.equal(reads,1);
+    seen.delete('alert');
+    await guard.auditProgram(true);
+    seen.set('alert',false);
+    await guard.auditProgram(true);
+    assert.deepEqual(restored,['alert','alert']);
+    assert.equal(seen.get('alert'), true);
+    assert.ok(!calls.some(([op]) => ['ls_canvas.AddLayers','ls_visual.Remove'].includes(op)));
+  }
+});
+
+test('a stale overlay readback cannot change a new Program scene', async () => {
+  const {state,ctx,calls} = capture();
+  state.visualLayerMap.get('overlay').kind = 'text';
+  const guard = createCaptureGuard({...ctx, callMediaSdk: async op => {
+    calls.push([op]);
+    state.activeCanvasId = 'switched';
+    return {visualInfos:[]};
+  }});
+  await guard.auditProgram(true);
+  assert.deepEqual(calls,[['ls_layout.EnumVisuals']]);
+});
+
+test('only an empty, offline fallback canvas may be rebuilt after persistent attachment failures', async () => {
+  for (const portrait of [false,true]) {
+    const {state,ctx,calls} = capture();
+    const noop = async () => {};
+    state.isStreaming=false;
+    state.usingLayoutScene=false;
+    state.visualLayerMap.clear();
+    state.activeVisualIds=[];
+    const sync = createSceneRpcHandlers({...ctx,
+      initMediaSdk:noop, elevateMediaProcessPriorities:noop,
+      ensureCanvasReady:async () => { state.activeCanvasId ??= 'new'; },
+      ensureHeadlessSharedTextureSurface:noop, shouldUseMediaSdkSceneTransition:()=>false,
+      createVisualForLayer:async l => ({visualId:l.id,backend:'ls_image'}),
+      buildVisualUniAttrForEntry:e=>e.layer,recordAppliedVisualUniAttr:noop,syncVisualFiltersForEntry:noop,
+      destroyBrowserSource:noop,
+      async callMediaSdk(method,params) {
+        calls.push([method,params]);
+        if (method === 'ls_canvas.AddLayers' && params.canvasId === 'canvas') throw new Error('ls_canvas.AddLayers failed');
+        return {};
+      },
+    })['mediasdk.syncObsScene'];
+    const result = await sync({width:portrait?720:1280,height:portrait?1280:720,layers:[{id:'logo',kind:'image'}]});
+    assert.equal(result.canvasId,'new');
+    assert.equal(result.visualCount,1);
+    assert.equal(calls.filter(([op]) => op === 'ls_canvas.DestoryCanvas').length,1);
+    assert.ok(!calls.some(([op,name])=>op==='event' && name==='bridge.warn'));
+  }
+});
+
+test('LIVE and recording never destroy a standalone canvas rejected by the SDK', async () => {
+  for (const live of [true,false]) {
+    const {state,ctx,calls} = capture();
+    const noop = async () => {};
+    Object.assign(state,{isStreaming:live, isRecording:!live, usingLayoutScene:false, activeVisualIds:[]});
+    state.visualLayerMap.clear();
+    const sync = createSceneRpcHandlers({...ctx,
+      initMediaSdk:noop, elevateMediaProcessPriorities:noop, ensureCanvasReady:noop,
+      ensureHeadlessSharedTextureSurface:noop, shouldUseMediaSdkSceneTransition:()=>false,
+      createVisualForLayer:async l => ({visualId:l.id,backend:'ls_image'}),
+      destroyBrowserSource:noop,
+      async callMediaSdk(method,params) {
+        calls.push([method,params]);
+        if (method === 'ls_canvas.AddLayers') throw new Error('SDK rejected layer');
+        return {};
+      },
+    })['mediasdk.syncObsScene'];
+    await assert.rejects(sync({layers:[{id:'title',kind:'text',name:'Title'}]}),/Title: SDK rejected layer/);
+    assert.equal(state.activeCanvasId,'canvas');
+    assert.ok(!calls.some(([op])=>op==='ls_canvas.DestoryCanvas'));
+  }
+});
+
+test('healthy overlays use just one metadata query per audit interval without a continuous order reset', async t => {
+  t.mock.timers.enable({apis:['Date'],now:10000});
+  const {ctx,state,calls}=capture();
+  const overlay = state.visualLayerMap.get('overlay');
+  overlay.kind = 'alert_box';
+  const guard = createCaptureGuard({...ctx, callMediaSdk:async (method,params) => {
+    calls.push([method,params]);
+    return {visualInfos:[{visualId:'old'},{visualId:'alert',visualUniAttr:{visible:true}}]};
+  }});
+  for (let i=0;i<24;i++) {
+    await guard.auditProgram();
+    t.mock.timers.tick(1000);
+  }
+  assert.deepEqual(calls.map(([op])=>op),Array(3).fill('ls_layout.EnumVisuals'));
+  overlay.layer={visible:false};
+  await guard.auditProgram();
+  assert.equal(calls.length,3);
 });

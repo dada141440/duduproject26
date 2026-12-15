@@ -49,3 +49,11 @@ This inventory is compiled strictly from existing source comments and `recorded-
 | `reference-js/rust/ingest-selector-rs/src/port.rs` | `build_http_dns_request_json`, `classify_push_url_json`, `build_sei_payload_json`, `build_start_stream_config_json` | Rust port of `reference-js/src/ingest_selector.js` (provenance: `main-bundle.js` `ls_rtmp` & `8504.a255e9e0.js` `oe`/`oi`/`s_`) | Port logika / Format protokol |
 | `reference-js/rust/ingest-selector-rs/recorded-from.json` | Recorded differential test cases metadata (`1142` cases, `cases_hash: 5ea237a7966fa062`) | Recorded from `reference-js/src/ingest_selector.js` | Nilai yang direkam |
 | `scripts/extract_mediasdk_proto.js` | MediaSDK protobuf descriptor extractor | Reads user's local `resources/app/electron/main-bundle.js` at setup time to emit local `mediasdk_proto.json` (not committed) | Format protokol |
+
+## OBS frontend and virtual camera interoperability
+
+Reference revision [obs-rust/obs-studio 0fa1cc8b29](https://github.com/obs-rust/obs-studio/tree/0fa1cc8b297b14c592fd301fd5258894c89a6c67).
+
+- Studio Lite's Rust source picker adapts the name suffix, independent duplication and visibility behavior of [OBSBasicSourceSelect](https://github.com/obs-rust/obs-studio/blob/0fa1cc8b297b14c592fd301fd5258894c89a6c67/frontend/dialogs/OBSBasicSourceSelect.cpp.hpp). Copyright (C) 2023 Lain Bailey and (C) 2025 Taylor Giampaolo. GPL-2.0-or-later.
+- The Properties snapshot and restore behavior follows [OBSBasicProperties](https://github.com/obs-rust/obs-studio/blob/0fa1cc8b297b14c592fd301fd5258894c89a6c67/frontend/dialogs/OBSBasicProperties.cpp.hpp). Copyright (C) 2023 Lain Bailey. GPL-2.0-or-later. The frontend uses egui and Studio Lite layers instead of linking Qt or libobs.
+- The Windows producer implements the [shared video queue format](https://github.com/obs-rust/obs-studio/blob/0fa1cc8b297b14c592fd301fd5258894c89a6c67/shared/obs-shared-memory-queue/shared-memory-queue.c.h) and [NV12 output convention](https://github.com/obs-rust/obs-studio/blob/0fa1cc8b297b14c592fd301fd5258894c89a6c67/plugins/win-dshow/virtualcam.c.h). No OBS driver or executable is bundled.

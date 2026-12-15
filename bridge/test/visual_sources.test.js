@@ -39,3 +39,17 @@ test('a timeout is not retried because the engine may still be busy', async () =
   assert.equal(attempts, 1);
   assert.ok(errors.has('v1'));
 });
+
+test('late attachment on portrait does not delete or re-add an overlay', async () => {
+  const layout = {canvasId:'tall',sceneInfo:{layoutMode:1}};
+  let attempts = 0;
+  const sdk = async (method, params) => {
+    if (method === 'ls_layout.AddVisuals') return {failedVisualIds:['logo']};
+    if (method === 'ls_layout.EnumVisuals') return {visualInfos:[{visualId:'logo'}]};
+    assert.equal(params.canvasId, 'tall');
+    attempts++;
+    throw new Error('MediaSDK ls_canvas.AddLayers failed');
+  };
+  assert.equal(await attachVisuals(sdk,layout,true,['screen','logo']),null);
+  assert.equal(attempts,0);
+});

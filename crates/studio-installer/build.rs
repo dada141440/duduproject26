@@ -2,7 +2,12 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "../windows_version.rs"]
+mod windows_version;
+
 fn main() {
+    println!("cargo:rerun-if-changed=../windows_version.rs");
+    windows_version::embed("TikTok LIVE Studio Lite Setup");
     println!("cargo:rerun-if-env-changed=TTL_INSTALLER_PAYLOAD");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let fallback = out_dir.join("empty_payload.bin");

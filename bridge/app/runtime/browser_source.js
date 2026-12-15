@@ -394,10 +394,14 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       // Measure only the latest frame, independently of video FPS. Only explicit
       // auto-crop needs a full-resolution PNG; selection never writes a file.
       let autoFit = Boolean(payload?.autoFitBounds);
-      rec.setAutoFit = (enabled) => { autoFit = enabled; };
+      rec.setAutoFit = (enabled) => {
+        if (autoFit === enabled) return;
+        autoFit = enabled;
+        rec.updateSampling();
+      };
       let previousBounds;
       let sampling = false;
-      rec.captureTimer = setInterval(async () => {
+      const sampleBounds = async () => {
         if (!rec.readyToPaint || sampling || checkShuttingDown() || win.isDestroyed()) return;
         const pending = rec.boundsImage;
         if (!native && !pending) return;
@@ -405,7 +409,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         sampling = true;
         try {
           const image = native ? await win.webContents.capturePage() : pending;
-          if (state.browserWindows.get(clientId) !== rec || checkShuttingDown() || image.isEmpty()) return;
+          if (!rec.captureTimer || state.browserWindows.get(clientId) !== rec || checkShuttingDown() || image.isEmpty()) return;
           const bounds = visibleBrowserRect(image);
           if (bounds && (!previousBounds || bounds.some((v, i) => v !== previousBounds[i]))) {
             previousBounds = bounds;
@@ -421,7 +425,18 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         } finally {
           sampling = false;
         }
-      }, 250);
+      };
+      rec.updateSampling = () => {
+        if (rec.captureTimer) clearInterval(rec.captureTimer);
+        rec.captureTimer = null;
+        rec.boundsImage = null;
+        const interval = state.editorSampleMs ?? 250;
+        if (interval > 0) {
+          // Auto-fit drives crop changes. Keep the original cadence while active.
+          rec.captureTimer = setInterval(sampleBounds, autoFit ? 250 : interval);
+        }
+      };
+      rec.updateSampling();
       const minIntervalMs = Math.floor(1000 / bfps);
       const flushFrame = () => {
         if (checkShuttingDown() || rec.paintInflight || state.browserWindows.get(clientId) !== rec) {
@@ -492,7 +507,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
             }
           }
           rec.hadNonWhiteFrame = true;
-          rec.boundsImage = image;
+          if (rec.captureTimer) rec.boundsImage = image;
           rec.pendingImage = { image, sz, tag };
           flushFrame();
         } catch (err) {

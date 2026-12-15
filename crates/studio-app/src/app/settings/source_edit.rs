@@ -3,8 +3,24 @@ use super::*;
 impl StudioLiteApp {
     pub(in crate::app) fn ui_modal_edit_source(&mut self, ctx: &egui::Context) {
         let Some(edit_id) = self.edit_source_layer_id.clone() else {
+            self.properties_before = None;
+            self.decoder_draft = None;
             return;
         };
+        if self
+            .properties_before
+            .as_ref()
+            .is_none_or(|(layer, _)| layer.id != edit_id)
+        {
+            self.properties_before = self
+                .active_scene()
+                .layers
+                .iter()
+                .find(|l| l.id == edit_id)
+                .map(|l| (l.clone(), self.profile.live_feed_settings.clone()));
+        }
+        let canvas = (self.profile.width as f32, self.profile.height as f32);
+        let mut cancel = false;
         let mut open = true;
         let mut trigger_full_sync = false;
         let mut trigger_transform_only = None;
@@ -20,11 +36,8 @@ impl StudioLiteApp {
         let mut alert_feed_modified = false;
         let mut clicked_done_props = false;
         let mut alert_feed_settings = self.profile.live_feed_settings.clone();
-        let mut browser_url_draft = self
-            .edit_browser_url_draft
-            .take()
-            .filter(|(lid, _)| lid == &edit_id)
-            .map(|(_, draft)| draft);
+        // Avoid rebuilding a live decoder for every keystroke or slider step.
+        let mut draft = self.decoder_draft.take().filter(|d| d.id == edit_id);
         let is_alert_layer = self
             .active_scene()
             .layers
@@ -261,140 +274,82 @@ impl StudioLiteApp {
                         });
                     }
                     LayerKind::Browser => {
-                        let committed_url = layer
-                            .payload
-                            .get("url")
-                            .and_then(Value::as_str)
-                            .unwrap_or(layer.source_key.as_str())
-                            .to_string();
-                        let draft_url =
-                            browser_url_draft.get_or_insert_with(|| committed_url.clone());
-                        let mut cur_muted = layer
-                            .payload
-                            .get("muted")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let mut cur_auto_fit = browser_auto_fit_enabled(layer);
-                        let mut cur_css = layer
-                            .payload
-                            .get("customCss")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let mut cur_w = (layer.source_width.round() as u32).clamp(160, 1920);
-                        let mut cur_h = (layer.source_height.round() as u32).clamp(90, 1920);
-                        let prev_w = cur_w;
-                        let prev_h = cur_h;
-                        let mut other_changed = false;
-                        let mut auto_fit_toggled = false;
-                        let mut reset_border_clicked = false;
-
-                        ui.label(RichText::new("URL").color(TEXT_SECONDARY).size(12.0));
-                        let url_resp = ui.add(
-                            egui::TextEdit::singleline(draft_url)
-                                .desired_width(inner_w)
-                                .margin(Margin::symmetric(8, 5)),
-                        );
-                        let url_commit_requested = url_resp.lost_focus()
-                            || (url_resp.has_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                        ui.add_space(4.0);
+                        let d = draft.get_or_insert_with(|| Box::new(layer.clone()));
+                        let mut url = d.payload["url"]
+                            .as_str()
+                            .unwrap_or(&d.source_key)
+                            .to_owned();
+                        ui.label("URL");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut url).desired_width(inner_w))
+                            .changed()
+                        {
+                            d.payload["url"] = json!(url);
+                            d.source_key = url;
+                        }
                         ui.horizontal(|ui| {
                             ui.label("Width");
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut cur_w)
-                                        .range(160..=1920)
-                                        .suffix(" px"),
-                                )
-                                .changed()
-                            {
-                                other_changed = true;
-                            }
+                            ui.add(
+                                egui::DragValue::new(&mut d.source_width)
+                                    .range(160.0..=1920.0)
+                                    .fixed_decimals(0)
+                                    .suffix(" px"),
+                            );
                             ui.label("Height");
-                            if ui
-                                .add(
-                                    egui::DragValue::new(&mut cur_h)
-                                        .range(90..=1920)
-                                        .suffix(" px"),
-                                )
-                                .changed()
-                            {
-                                other_changed = true;
-                            }
+                            ui.add(
+                                egui::DragValue::new(&mut d.source_height)
+                                    .range(90.0..=1920.0)
+                                    .fixed_decimals(0)
+                                    .suffix(" px"),
+                            );
                             ui.label("FPS");
-                            if ui
-                                .add(egui::DragValue::new(&mut layer.camera_fps).range(5..=60))
-                                .changed()
-                            {
-                                other_changed = true;
-                            }
+                            ui.add(egui::DragValue::new(&mut d.camera_fps).range(5..=60));
                         });
                         ui.horizontal(|ui| {
-                            if ui.checkbox(&mut cur_muted, "Mute browser audio").changed() {
-                                other_changed = true;
+                            let mut muted = d.payload["muted"].as_bool().unwrap_or(false);
+                            if ui.checkbox(&mut muted, "Mute browser audio").changed() {
+                                d.payload["muted"] = json!(muted);
                             }
+                            let mut auto = browser_auto_fit_enabled(layer);
                             if ui
-                                .checkbox(&mut cur_auto_fit, "Auto-fit border to content")
+                                .checkbox(&mut auto, "Auto-fit border to content")
                                 .changed()
                             {
-                                auto_fit_toggled = true;
+                                reset_layer_crop_preserving_visual_position(layer);
+                                layer.payload["autoFitBounds"] = json!(auto);
+                                layer.payload["autoFitExplicit"] = json!(true);
+                                trigger_transform_only = Some(layer.clone());
                             }
                         });
-                        ui.label(
-                            RichText::new("Custom CSS (optional)")
-                                .color(TEXT_SECONDARY)
-                                .size(11.5),
-                        );
+                        ui.label("Custom CSS (optional)");
+                        let mut css = d.payload["customCss"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
                         if ui
                             .add(
-                                egui::TextEdit::multiline(&mut cur_css)
+                                egui::TextEdit::multiline(&mut css)
                                     .desired_rows(2)
                                     .desired_width(inner_w),
                             )
                             .changed()
                         {
-                            other_changed = true;
+                            d.payload["customCss"] = json!(css);
                         }
-                        ui.add_space(4.0);
+                        ui.small(
+                            "Done applies page settings. Hidden browsers close automatically.",
+                        );
                         ui.horizontal(|ui| {
                             if ui.button("Refresh Cache").clicked() {
                                 refresh_browser_for_layer = Some(layer.id.clone());
                             }
                             if ui.button("Reset Border").clicked() {
-                                reset_border_clicked = true;
+                                reset_layer_crop_preserving_visual_position(layer);
+                                layer.payload["autoFitBounds"] = json!(false);
+                                layer.payload["autoFitExplicit"] = json!(true);
+                                trigger_transform_only = Some(layer.clone());
                             }
                         });
-                        let trimmed_draft = draft_url.trim().to_string();
-                        let url_changed = url_commit_requested && trimmed_draft != committed_url;
-                        let dims_changed = cur_w != prev_w || cur_h != prev_h;
-                        if reset_border_clicked || auto_fit_toggled {
-                            if reset_border_clicked {
-                                cur_auto_fit = false;
-                            }
-                            reset_layer_crop_preserving_visual_position(layer);
-                            layer.payload["autoFitBounds"] = json!(cur_auto_fit);
-                            layer.payload["autoFitExplicit"] = json!(true);
-                            trigger_transform_only = Some(layer.clone());
-                        }
-                        if url_changed || other_changed {
-                            let effective_url = if url_changed {
-                                trimmed_draft
-                            } else {
-                                committed_url
-                            };
-                            if (url_changed || dims_changed) && cur_auto_fit {
-                                reset_layer_crop_preserving_visual_position(layer);
-                            }
-                            layer.source_key = effective_url.clone();
-                            layer.source_width = cur_w as f32;
-                            layer.source_height = cur_h as f32;
-                            layer.payload["url"] = json!(effective_url);
-                            layer.payload["muted"] = json!(cur_muted);
-                            layer.payload["customCss"] = json!(cur_css);
-                            layer.payload["autoFitBounds"] = json!(cur_auto_fit);
-                            trigger_full_sync = true;
-                        }
                     }
                     LayerKind::AlertBox => {
                         let col_w = ((inner_w - 20.0) * 0.5).max(340.0);
@@ -732,51 +687,28 @@ impl StudioLiteApp {
                         });
                     }
                     LayerKind::Media => {
-                        ui.label(RichText::new("Local File").color(TEXT_SECONDARY).size(12.0));
+                        let d = draft.get_or_insert_with(|| Box::new(layer.clone()));
+                        ui.label("Local File");
                         ui.horizontal(|ui| {
-                            if ui.text_edit_singleline(&mut layer.media_path).changed() {
-                                if layer.media_path.contains('"') {
-                                    layer.media_path =
-                                        layer.media_path.trim().trim_matches('"').to_string();
-                                }
-                                layer.source_key = layer.media_path.clone();
-                                layer.payload = json!({ "path": layer.media_path });
-                                trigger_full_sync = true;
-                            }
+                            ui.text_edit_singleline(&mut d.media_path);
                             if ui.button("Browse").clicked() {
                                 browse_media_for_layer = Some(layer.id.clone());
                             }
                         });
-                        if ui.checkbox(&mut layer.media_loop, "Loop").changed() {
-                            trigger_full_sync = true;
-                        }
-                        if ui
-                            .checkbox(&mut layer.media_hard_decode, "Hardware Decoding")
-                            .changed()
-                        {
-                            trigger_full_sync = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut layer.media_restart_on_active,
-                                "Restart playback when source becomes active",
-                            )
-                            .changed()
-                        {
-                            trigger_full_sync = true;
-                        }
+                        ui.checkbox(&mut d.media_loop, "Loop");
+                        ui.checkbox(&mut d.media_hard_decode, "Hardware Decoding");
+                        ui.checkbox(
+                            &mut d.media_restart_on_active,
+                            "Restart playback when source becomes active",
+                        );
                         ui.horizontal(|ui| {
                             ui.label("Volume");
-                            if ui
-                                .add(egui::Slider::new(&mut layer.media_volume, 0.0..=2.0))
-                                .changed()
-                            {
-                                trigger_full_sync = true;
-                            }
-                            if ui.checkbox(&mut layer.media_muted, "Mute").changed() {
-                                trigger_full_sync = true;
-                            }
+                            ui.add(egui::Slider::new(&mut d.media_volume, 0.0..=2.0));
+                            ui.checkbox(&mut d.media_muted, "Mute");
                         });
+                        ui.small(
+                            "Done applies playback settings. Hidden media closes automatically.",
+                        );
                     }
                     LayerKind::Color => {
                         ui.horizontal(|ui| {
@@ -1048,53 +980,65 @@ impl StudioLiteApp {
                 ui.label(RichText::new("Transform & Crop").strong().size(12.5));
                 let mut t_mod = false;
                 let mut crop_mod = false;
+                let mut edges = layer.crop_edges();
+                let media = layer.kind == LayerKind::Media;
                 ui.horizontal(|ui| {
                     t_mod |= ui.checkbox(&mut layer.locked, "Lock position").changed();
                     t_mod |= ui
                         .checkbox(&mut layer.ratio_locked, "Lock aspect ratio")
+                        .on_hover_text(
+                            "Hold Ctrl while resizing on the canvas for a temporary lock.",
+                        )
                         .changed();
+                    if media
+                        && ui
+                            .add_enabled(!layer.locked, egui::Button::new("Reset Crop"))
+                            .clicked()
+                    {
+                        edges = [0.0; 4];
+                        crop_mod = true;
+                    }
                 });
                 egui::Grid::new("crop_transform_grid")
                     .num_columns(4)
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
                         t_mod |= transform_fields(ui, layer, 2);
-                        ui.label("Crop Left");
-                        crop_mod |= ui
-                            .add(
-                                egui::DragValue::new(&mut layer.crop_left)
-                                    .range(0.0..=3000.0)
-                                    .fixed_decimals(0),
-                            )
-                            .changed();
-                        ui.label("Crop Right");
-                        crop_mod |= ui
-                            .add(
-                                egui::DragValue::new(&mut layer.crop_right)
-                                    .range(0.0..=3000.0)
-                                    .fixed_decimals(0),
-                            )
-                            .changed();
-                        ui.end_row();
-
-                        ui.label("Crop Top");
-                        crop_mod |= ui
-                            .add(
-                                egui::DragValue::new(&mut layer.crop_top)
-                                    .range(0.0..=3000.0)
-                                    .fixed_decimals(0),
-                            )
-                            .changed();
-                        ui.label("Crop Bottom");
-                        crop_mod |= ui
-                            .add(
-                                egui::DragValue::new(&mut layer.crop_bottom)
-                                    .range(0.0..=3000.0)
-                                    .fixed_decimals(0),
-                            )
-                            .changed();
-                        ui.end_row();
+                        for (idx, label) in [(0, "Left"), (2, "Right"), (1, "Top"), (3, "Bottom")] {
+                            ui.label(format!("Crop {label}"));
+                            let max = if !media {
+                                3000.0
+                            } else if idx % 2 == 0 {
+                                layer.source_width.max(1.0)
+                            } else {
+                                layer.source_height.max(1.0)
+                            };
+                            crop_mod |= ui
+                                .add_enabled(
+                                    !media || !layer.locked,
+                                    egui::DragValue::new(&mut edges[idx])
+                                        .range(0.0..=max)
+                                        .fixed_decimals(0),
+                                )
+                                .changed();
+                            if idx >= 2 {
+                                ui.end_row();
+                            }
+                        }
                     });
+                if media {
+                    ui.small("Ctrl + drag to keep proportions. Alt + drag a handle to crop.");
+                    if crop_mod {
+                        crop_mod = layer.set_media_crop(edges);
+                    }
+                } else if crop_mod {
+                    [
+                        layer.crop_left,
+                        layer.crop_top,
+                        layer.crop_right,
+                        layer.crop_bottom,
+                    ] = edges;
+                }
 
                 if crop_mod && layer.kind == LayerKind::Browser {
                     if let Some(obj) = layer.payload.as_object_mut() {
@@ -1125,10 +1069,60 @@ impl StudioLiteApp {
                     if ui.add(done_btn).clicked() {
                         clicked_done_props = true;
                     }
+                    cancel = modal_secondary_button(ui, "Cancel").clicked();
+                    if ui
+                        .button("Defaults")
+                        .on_hover_text(
+                            "Reset transform and source options. Keep the selected file or device.",
+                        )
+                        .clicked()
+                    {
+                        if let Some(d) = draft.as_deref_mut() {
+                            restore_source_defaults(d, canvas);
+                            layer.reset_crop_and_transform(canvas.0, canvas.1);
+                            if layer.kind == LayerKind::Browser {
+                                layer.payload["autoFitBounds"] = json!(false);
+                                layer.payload["autoFitExplicit"] = json!(true);
+                            }
+                            trigger_transform_only = Some(layer.clone());
+                            return;
+                        }
+                        restore_source_defaults(layer, canvas);
+                        trigger_regen_asset = matches!(
+                            layer.kind,
+                            LayerKind::Color | LayerKind::Text | LayerKind::AlertBox
+                        );
+                        trigger_full_sync = true;
+                    }
                 });
             },
         );
 
+        // Like OBSBasicProperties, restore the opening snapshot on Cancel.
+        if cancel || (!open && !clicked_done_props) {
+            if let Some((before, feed)) = self.properties_before.take()
+                && let Some(current) = self
+                    .active_scene_mut()
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.id == edit_id)
+            {
+                let changed = *current != before;
+                *current = before;
+                if is_alert_layer {
+                    self.profile.live_feed_settings = feed;
+                    self.alert_last_rendered_key.clear();
+                }
+                if changed || is_alert_layer {
+                    self.regenerate_generated_layer_asset(&edit_id);
+                    self.mark_scene_dirty();
+                }
+            }
+            self.edit_source_layer_id = None;
+            self.decoder_draft = None;
+            self.alert_preview_texture = None;
+            return;
+        }
         if let Some(lid) = browse_for_layer {
             self.spawn_native_image_picker(Some(lid));
         }
@@ -1174,6 +1168,16 @@ impl StudioLiteApp {
             ctx.request_repaint();
             play_live_alert_sound(kind, &self.project_root, &self.profile.live_feed_settings);
         }
+        if clicked_done_props
+            && let Some(d) = draft.as_deref()
+            && let Some(layer) = self
+                .active_scene_mut()
+                .layers
+                .iter_mut()
+                .find(|l| l.id == edit_id)
+        {
+            trigger_full_sync |= apply_decoder_settings(layer, d);
+        }
         if trigger_regen_asset {
             self.alert_last_rendered_key.remove(&edit_id);
             if !is_alert_layer {
@@ -1200,44 +1204,180 @@ impl StudioLiteApp {
             self.save_profile();
         }
         if clicked_done_props {
-            if let Some(draft) = browser_url_draft.take() {
-                let trimmed = draft.trim().to_string();
-                if let Some(layer) = self
-                    .active_scene_mut()
-                    .layers
-                    .iter_mut()
-                    .find(|l| l.id == edit_id && l.kind == LayerKind::Browser)
-                {
-                    let committed = layer
-                        .payload
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or(layer.source_key.as_str());
-                    if trimmed != committed {
-                        layer.source_key = trimmed.clone();
-                        if let Some(obj) = layer.payload.as_object_mut() {
-                            obj.insert("url".into(), json!(trimmed));
-                        } else {
-                            layer.payload = json!({ "url": trimmed });
-                        }
-                        self.browser_loading_layers
-                            .insert(edit_id.clone(), Instant::now());
-                        self.mark_scene_dirty();
-                        if !self.studio_mode {
-                            self.trigger_scene_sync();
-                        }
-                    }
-                }
-            }
             self.save_profile();
             open = false;
         }
         if !open {
+            self.properties_before = None;
             self.alert_preview_texture = None;
             self.edit_source_layer_id = None;
-            self.edit_browser_url_draft = None;
+            self.decoder_draft = None;
         } else {
-            self.edit_browser_url_draft = browser_url_draft.map(|draft| (edit_id, draft));
+            self.decoder_draft = draft;
         }
     }
+}
+
+// Merge only decoder settings. Auto-fit, transforms and visibility may have
+// changed independently since the dialog opened.
+fn apply_decoder_settings(layer: &mut ObsLayer, draft: &ObsLayer) -> bool {
+    if layer.kind != draft.kind || layer.id != draft.id {
+        return false;
+    }
+    let before = layer.clone();
+    match layer.kind {
+        LayerKind::Browser => {
+            let url = draft.payload["url"]
+                .as_str()
+                .unwrap_or(&draft.source_key)
+                .trim();
+            if browser_auto_fit_enabled(layer)
+                && (layer.source_key != url
+                    || layer.source_width != draft.source_width
+                    || layer.source_height != draft.source_height)
+            {
+                reset_layer_crop_preserving_visual_position(layer);
+            }
+            layer.source_key = url.to_owned();
+            layer.source_width = draft.source_width;
+            layer.source_height = draft.source_height;
+            layer.camera_fps = draft.camera_fps;
+            layer.payload["url"] = json!(url);
+            for key in ["muted", "customCss"] {
+                if let Some(value) = draft.payload.get(key) {
+                    layer.payload[key] = value.clone();
+                }
+            }
+        }
+        LayerKind::Media => {
+            let path = draft.media_path.trim().trim_matches('"');
+            if path != layer.media_path {
+                layer.source_key = path.to_owned();
+                layer.media_path = path.to_owned();
+                layer.payload["path"] = json!(path);
+            }
+            layer.media_loop = draft.media_loop;
+            layer.media_hard_decode = draft.media_hard_decode;
+            layer.media_restart_on_active = draft.media_restart_on_active;
+            layer.media_muted = draft.media_muted;
+            layer.media_volume = draft.media_volume;
+        }
+        _ => return false,
+    }
+    before != *layer
+}
+
+fn restore_source_defaults(layer: &mut ObsLayer, canvas: (f32, f32)) {
+    let d = ObsLayer::default();
+    layer.reset_crop_and_transform(canvas.0, canvas.1);
+    match layer.kind {
+        LayerKind::Monitor | LayerKind::Window | LayerKind::Game => {
+            layer.show_cursor = d.show_cursor;
+            layer.force_winrt = d.force_winrt;
+            layer.forbid_game_inject = d.forbid_game_inject;
+        }
+        LayerKind::Camera => layer.camera_fps = d.camera_fps,
+        LayerKind::Media => {
+            layer.media_loop = d.media_loop;
+            layer.media_hard_decode = d.media_hard_decode;
+            layer.media_muted = d.media_muted;
+            layer.media_volume = d.media_volume;
+            layer.media_restart_on_active = d.media_restart_on_active;
+        }
+        LayerKind::Browser => {
+            layer.camera_fps = d.camera_fps;
+            if let Some(obj) = layer.payload.as_object_mut() {
+                obj.insert("customCss".into(), json!(""));
+                obj.insert("muted".into(), json!(false));
+                obj.insert("autoFitBounds".into(), json!(false));
+                obj.insert("autoFitExplicit".into(), json!(true));
+            }
+        }
+        LayerKind::Color => layer.color_rgba = d.color_rgba,
+        LayerKind::Text => {
+            layer.text_color = d.text_color;
+            layer.text_bg_color = d.text_bg_color;
+            layer.text_font_family = d.text_font_family;
+            layer.text_font_size = d.text_font_size;
+            layer.text_outline = d.text_outline;
+            layer.text_outline_color = d.text_outline_color;
+            layer.text_bold = false;
+            layer.text_italic = false;
+        }
+        LayerKind::ImageSlideshow => {
+            layer.slideshow_interval_sec = d.slideshow_interval_sec;
+            layer.slideshow_loop = d.slideshow_loop;
+        }
+        LayerKind::AlertBox => {
+            layer.alert_show_follow = true;
+            layer.alert_show_gift = true;
+            layer.alert_show_share = true;
+            layer.alert_duration_sec = d.alert_duration_sec;
+            layer.alert_light_card = d.alert_light_card;
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn defaults_keep_media_identity_and_file() {
+    let mut l = ObsLayer {
+        id: "a".into(),
+        kind: LayerKind::Media,
+        media_path: "file.mp4".into(),
+        media_loop: false,
+        media_volume: 0.1,
+        ..Default::default()
+    };
+    restore_source_defaults(&mut l, (1920., 1080.));
+    assert_eq!(l.media_path, "file.mp4");
+    assert_eq!(l.id, "a");
+    assert!(l.media_loop);
+    assert_eq!(l.media_volume, 1.);
+}
+
+#[test]
+fn media_edits_commit_once_without_overwriting_layout() {
+    let mut layer = ObsLayer {
+        kind: LayerKind::Media,
+        media_path: "old.mp4".into(),
+        ..Default::default()
+    };
+    let mut draft = layer.clone();
+    draft.media_volume = 0.45;
+    draft.media_path = r#" "new clip.mp4" "#.into();
+    layer.crop_left = 22.;
+    layer.visible = false;
+    assert!(apply_decoder_settings(&mut layer, &draft));
+    assert_eq!(layer.payload["path"], "new clip.mp4");
+    assert_eq!(layer.media_volume, 0.45);
+    assert!(!layer.visible);
+    assert_eq!(layer.crop_left, 22.);
+    assert!(!apply_decoder_settings(&mut layer, &draft));
+}
+
+#[test]
+fn browser_draft_preserves_runtime_options_and_ignores_unrelated_layers() {
+    let mut layer = ObsLayer {
+        kind: LayerKind::Browser,
+        id: "web".into(),
+        source_key: "https://example.org".into(),
+        payload: json!({"url":"https://example.org","autoFitBounds":false}),
+        ..Default::default()
+    };
+    let mut draft = layer.clone();
+    draft.payload["customCss"] = json!("body {color:red}");
+    draft.camera_fps = 45;
+    layer.payload["autoFitBounds"] = json!(true);
+    layer.crop_top = 40.;
+    assert!(apply_decoder_settings(&mut layer, &draft));
+    assert_eq!(layer.camera_fps, 45);
+    assert_eq!(layer.payload["customCss"], "body {color:red}");
+    assert!(browser_auto_fit_enabled(&layer));
+    assert_eq!(layer.crop_top, 40.);
+    assert!(!apply_decoder_settings(&mut layer, &draft));
+    draft.id = "other".into();
+    draft.camera_fps = 30;
+    assert!(!apply_decoder_settings(&mut layer, &draft));
+    assert_eq!(layer.camera_fps, 45);
 }

@@ -260,7 +260,7 @@ impl StudioLiteApp {
 
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Scene Collection File (.json / .overlay)")
+                    RichText::new("Studio Lite / OBS (.json) or Streamlabs (.overlay)")
                         .color(TEXT_SECONDARY)
                         .size(11.5),
                 );
@@ -305,6 +305,7 @@ impl StudioLiteApp {
                     );
                 }
 
+                ui.small("Lite exports restore the current orientation. Switch orientation and import again for the other layout.");
                 let can_import = !self.obs_import_selected_path.trim().is_empty()
                     && Path::new(self.obs_import_selected_path.trim()).is_file();
                 modal_footer_sep(ui, inner_w);
