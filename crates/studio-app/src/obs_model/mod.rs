@@ -2,7 +2,7 @@ mod audio;
 mod hotkeys;
 mod live_feed;
 mod obs_import;
-mod profile;
+pub(crate) mod profile;
 mod scene;
 
 pub use audio::*;

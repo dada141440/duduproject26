@@ -146,7 +146,7 @@ impl ObsProfile {
     }
 }
 
-fn is_sociabuzz_url(url: &str) -> bool {
+pub(crate) fn is_sociabuzz_url(url: &str) -> bool {
     let Some((scheme, rest)) = url.trim().split_once("://") else {
         return false;
     };

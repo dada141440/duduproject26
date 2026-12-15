@@ -1719,6 +1719,20 @@ impl StudioLiteApp {
                             allow_gift |= l.alert_show_gift;
                             allow_share |= l.alert_show_share;
                         }
+                        // Sociabuzz Browser Source tanpa AlertBox layer juga harus
+                        // memicu suara notifikasi agar user tidak kecewa "alert tidak ada bunyi".
+                        if l.visible && l.kind == LayerKind::Browser
+                            && crate::obs_model::profile::is_sociabuzz_url(
+                                l.payload
+                                    .get("url")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(&l.source_key),
+                            )
+                        {
+                            allow_follow = true;
+                            allow_gift = true;
+                            allow_share = true;
+                        }
                     }
                     let any_alert_source = allow_follow || allow_gift || allow_share;
                     if added > 0 && any_alert_source {
