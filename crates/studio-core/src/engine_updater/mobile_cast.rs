@@ -64,8 +64,12 @@ pub fn install_mobile_casting_from_cdn(
         files_done: 0,
         files_total: 0,
     });
-    let check = check_latest_tiktok_engine(project_root)?;
-    let release = check.latest;
+    let release = check_latest_tiktok_engine(project_root)?
+        .for_install()
+        .latest;
+    if staged_runtime_version(project_root).as_deref() != Some(release.version.as_str()) {
+        return Err("Mobile Casting needs a matching TikTok LIVE engine version.".into());
+    }
     let pack = install_verified_pack(
         &runtime_dir,
         &release.url,
@@ -209,7 +213,9 @@ fn install_verified_pack(
         files_done,
         files_total,
     });
+    check_cancelled(cancel)?;
     let usb_driver_signer = verify_mobile_cast_binaries_authenticode(&verified_files)?;
+    check_cancelled(cancel)?;
 
     // All pack files passed NSIS size + MD5 + Authenticode verification; commit
     // atomically via `*.tmp` and verify MD5 of any locked existing DLL before allowing it to stay.

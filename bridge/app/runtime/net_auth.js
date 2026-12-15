@@ -770,10 +770,16 @@ function fetchRawCdnBinary(rawUrl, timeoutMs = 4500) {
 
 function generateClientSecret(len = 8) {
   const alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-  const bytes = crypto.randomBytes(len);
+  const max = Math.floor(256 / alphabet.length) * alphabet.length;
   let out = '';
-  for (let i = 0; i < len; i++) {
-    out += alphabet[bytes[i] % alphabet.length];
+  while (out.length < len) {
+    const bytes = crypto.randomBytes(len * 2);
+    for (const b of bytes) {
+      // Rejection sampling avoids the modulo bias of `bytes[i] % alphabet.length`
+      // so every character of the QR-login client secret is uniformly distributed.
+      if (b < max) out += alphabet[b % alphabet.length];
+      if (out.length === len) break;
+    }
   }
   return out;
 }

@@ -9,6 +9,8 @@ const {
 } = require('./stream_audio.js');
 
 const DESKTOP_WGC_EXE_SET = new Set([
+  'scrcpy.exe',
+  'scrcpy',
   'msedgewebview2.exe',
   'msedge.exe',
   'chrome.exe',
@@ -349,7 +351,10 @@ function resolveVisualClientCropState({
 
   if (isClientWindowBackend || gameHookFellBackToWindow) {
     let chosenCrop = null;
-    if (!customUniAttrApplied && attrHasInsets) {
+    // The WGC wrapper may report title-bar insets even for a client-only
+    // texture (scrcpy/D3D11). Verify the first frame against Win32 before
+    // caching those insets. Keep the SDK clip if the query is unavailable.
+    if (attrHasInsets && backend !== 'ls_game_client_wgc') {
       chosenCrop = attrCrop;
     } else if (validWin32Crop) {
       chosenCrop = validWin32Crop;
@@ -369,6 +374,8 @@ function resolveVisualClientCropState({
         capturedWidth: capW,
         capturedHeight: capH,
       };
+    } else if (attrHasInsets) {
+      chosenCrop = attrCrop;
     } else if (validPrevCrop) {
       chosenCrop = validPrevCrop;
     } else if (!customUniAttrApplied && attrCrop) {
@@ -484,12 +491,18 @@ function resolveVisualClientCropState({
   };
 }
 
+function isScrcpyVideo(exe, cls) {
+  return (exe === 'scrcpy.exe' || exe === 'scrcpy') && (!cls || /^SDL/i.test(cls));
+}
+
 // Provenance: MediaSDK_Server.exe 1.41.2 SourceMgr::CreateGameSource (forbidGameInject=true) +
 // SourceMgr::ApplyGameWindowClientClip. Passing forbidGameInject=true creates a WGC window source
 // (implVersion=2) wrapped as a game source so MediaSDK_Server natively clips window borders/titlebar.
 function buildClientAreaWindowCreateParams(rawWindowParam, options = {}) {
-  const forceWinrt = options.forceWinrt !== false;
   const sanitized = sanitizeWindowParam(rawWindowParam);
+  // Older profiles can request BitBlt, which cannot read an SDL swap chain.
+  const forceWinrt = options.forceWinrt !== false ||
+    isScrcpyVideo(normalizeExeBasename(sanitized.executeName), sanitized.className);
   sanitized.showCursor = options.showCursor !== false;
   sanitized.compatiable = !forceWinrt;
   const fps = Math.max(1, Number(options.fps) || 60);
@@ -534,6 +547,8 @@ function resolveLayerWithLiveSourceSize(layer, entry = null) {
     backend === 'ls_game_client_wgc' ||
     backend === 'ls_window' ||
     backend === 'ls_monitor' ||
+    backend === 'ls_bytelink' ||
+    backend === 'ls_fav' ||
     backend === 'ls_camera';
   if (!isLiveCaptureBackend) {
     return safeLayer;
@@ -541,6 +556,19 @@ function resolveLayerWithLiveSourceSize(layer, entry = null) {
   const liveW = Number(entry.sourceWidth) || 0;
   const liveH = Number(entry.sourceHeight) || 0;
   if (Number.isFinite(liveW) && liveW >= 16 && Number.isFinite(liveH) && liveH >= 16) {
+    // New media layers initially have a canvas-sized box and no file metadata.
+    // Mirror the editor's first fit, without changing a user's PiP, crop or lock.
+    if (backend === 'ls_fav' && !safeLayer.locked && !safeLayer.ratioLocked &&
+        (liveW !== safeLayer.sourceWidth || liveH !== safeLayer.sourceHeight) &&
+        !safeLayer.x && !safeLayer.y && !safeLayer.cropLeft && !safeLayer.cropTop &&
+        !safeLayer.cropRight && !safeLayer.cropBottom &&
+        safeLayer.width === safeLayer.sourceWidth && safeLayer.height === safeLayer.sourceHeight) {
+      const scale = Math.min(safeLayer.width / liveW, safeLayer.height / liveH);
+      safeLayer.x = (safeLayer.width - liveW * scale) / 2;
+      safeLayer.y = (safeLayer.height - liveH * scale) / 2;
+      safeLayer.width = liveW * scale;
+      safeLayer.height = liveH * scale;
+    }
     safeLayer.sourceWidth = liveW;
     safeLayer.sourceHeight = liveH;
   }
@@ -663,19 +691,28 @@ function composeLayerTransformWithClientCrop(
   };
 }
 
-// Provenance: TikTok LIVE Studio 1.41.2 static/js/async/30186.09d686bd.js module 763030 (nv):
-// GET /webcast/room/hashtag/list/ -> data.game_tag_list (each item has id, show_name, full_name, short_name).
+function windowPid(w) {
+  return parsePositivePid(w.pid) || parsePositivePid(w.processId);
+}
+
+function windowExe(w) {
+  return String(w.executeName || w.exeName || w.exePath || w.exe || '').trim().replace(/^"|"$/g, '');
+}
+
+function windowTitle(w) {
+  return String(w.titleName || w.windowTitle || w.title || '');
+}
 
 function sanitizeWindowParam(rawParam) {
   const src = rawParam && typeof rawParam === 'object' ? rawParam : {};
   const hwndStr = normalizeHwndKey(src.hwnd);
-  const pidStr = normalizeHwndKey(src.pid);
+  const pid = windowPid(src);
   const out = {
     hwnd: hwndStr ? hwndStr : 0,
-    pid: pidStr ? pidStr : 0,
+    pid: pid ? String(pid) : 0,
     className: String(src.className || ''),
-    executeName: String(src.executeName || ''),
-    titleName: String(src.titleName || ''),
+    executeName: windowExe(src),
+    titleName: windowTitle(src),
     iconBase64: '',
     windowSize: {
       x: Math.max(0, Number(src.windowSize && src.windowSize.x) || 0),
@@ -688,78 +725,104 @@ function sanitizeWindowParam(rawParam) {
   return out;
 }
 
+// Compare the picker label and the raw Win32 caption without rewriting the live SDK payload.
+function windowTitleKey(title) {
+  return title.trim().toLowerCase().replace(/^\[[^\]]+\.exe\]\s*:?\s*/, '')
+    .replace(/^\(\d+\)\s+/, '').replace(/\s+/g, ' ');
+}
+
+function gameExeKey(exe) {
+  // Unreal's packaged process and the short SDK/OBS name can differ by this suffix.
+  return exe.replace(/\.exe$/, '').replace(/-win(?:32|64)-shipping$/, '');
+}
+
+const JAVA_EXE = /^javaw?(?:\.exe)?$/;
+const MINECRAFT_TITLE = /^minecraft\b(?!\s+(?:launcher|server)\b)/;
+const JAVA_GAME_CLASS = /^(?:glfw\d+|sdl_app|lwjgl)$/;
+const UWP_CLASS = /^(?:applicationframewindow|windows\.ui\.core\.corewindow)$/;
+const AUXILIARY_TITLE = /\b(?:launcher|crash reporter)\b/;
+
 function resolveLiveWindowParam(savedPayload, enumeratedWindows) {
   const base = sanitizeWindowParam(savedPayload);
-  const list = Array.isArray(enumeratedWindows) ? enumeratedWindows.filter(Boolean) : [];
-  if (list.length === 0) {
-    return { windowParam: base, matchedLive: false, reResolved: false };
-  }
-
   const savedHwnd = normalizeHwndKey(base.hwnd);
-  if (savedHwnd) {
-    const exactHwnd = list.find((w) => normalizeHwndKey(w.hwnd) === savedHwnd);
-    if (exactHwnd) {
-      const merged = sanitizeWindowParam({
-        ...base,
-        ...exactHwnd,
-        showCursor: base.showCursor !== undefined ? base.showCursor : exactHwnd.showCursor,
-      });
-      return { windowParam: merged, matchedLive: true, reResolved: false };
+  const savedPid = Number(base.pid);
+  const savedExe = normalizeExeBasename(base.executeName);
+  const savedKey = gameExeKey(savedExe);
+  const savedTitle = windowTitleKey(base.titleName);
+  const savedClass = base.className.trim().toLowerCase();
+  const savedJava = JAVA_EXE.test(savedExe);
+  const mirror = isScrcpyVideo(savedExe, savedClass);
+  const minecraft = MINECRAFT_TITLE.test(savedTitle) &&
+    (savedJava || (!savedExe && JAVA_GAME_CLASS.test(savedClass)));
+  let winner = null;
+  let best = 0;
+  let ambiguous = false;
+  for (const w of enumeratedWindows || []) {
+    const hwnd = normalizeHwndKey(w?.hwnd);
+    if (!hwnd || isSelfStudioWindow(w)) continue;
+    const pid = windowPid(w);
+    const exe = normalizeExeBasename(windowExe(w));
+    const title = windowTitleKey(windowTitle(w));
+    const cls = String(w.className || '').trim().toLowerCase();
+    const sameClass = savedClass && savedClass === cls;
+    const sameTitle = savedTitle && savedTitle === title;
+    const samePid = savedPid && savedPid === pid;
+    const exact = hwnd === savedHwnd && (!savedPid || samePid);
+    const sameOwner = exact && samePid;
+    const uwp = UWP_CLASS.test(savedClass) && UWP_CLASS.test(cls);
+
+    if (savedTitle && title && AUXILIARY_TITLE.test(savedTitle) !== AUXILIARY_TITLE.test(title)) continue;
+    if (mirror) {
+      // scrcpy has a separate process per device. Never follow the executable
+      // alone to a different phone or a console with a matching caption.
+      if (!isScrcpyVideo(exe, cls) || !(sameOwner || sameTitle)) continue;
+    } else if (minecraft) {
+      // A JVM alone is not identity. Without process metadata, require both
+      // Minecraft captions and game window classes, including SDL -> GLFW changes.
+      if (exe && !JAVA_EXE.test(exe)) continue;
+      if (!(sameOwner && sameClass)) {
+        if (!MINECRAFT_TITLE.test(title)) continue;
+        if ((!savedExe || !exe) && !(JAVA_GAME_CLASS.test(savedClass) && JAVA_GAME_CLASS.test(cls))) continue;
+      }
+    } else if (!savedExe || !exe) {
+      if (!sameOwner && !(sameTitle && (sameClass || uwp))) continue;
+    } else if (savedJava || JAVA_EXE.test(exe)) {
+      if (!savedJava || !JAVA_EXE.test(exe) || !(sameTitle || sameOwner)) continue;
+    } else if (savedExe === 'applicationframehost.exe' || exe === 'applicationframehost.exe') {
+      // The SDK can name the UWP app where Win32 names its shared frame host.
+      if (savedExe !== exe && !uwp) continue;
+      if (!sameTitle && !(sameOwner && savedExe === exe)) continue;
+    } else if (savedExe !== exe) {
+      if (!savedKey || savedKey !== gameExeKey(exe) || !(sameTitle || sameClass || sameOwner)) continue;
+    } else if (DESKTOP_WGC_EXE_SET.has(exe) && !sameOwner && !sameTitle) {
+      // A different document or application can use the same browser/desktop host.
+      continue;
+    }
+
+    // A recycled handle with a different owner gives no preference. Among
+    // reopened instances, prefer the saved caption and class over a recycled PID.
+    const score = (sameOwner ? 32 : 0) + (sameTitle ? 16 : 0) + (sameClass ? 8 : 0) +
+      (samePid ? 4 : 0) + (exact ? 2 : 0) + 1;
+    if (score > best) {
+      winner = w;
+      best = score;
+      ambiguous = false;
+    } else if (score === best) {
+      if (normalizeHwndKey(winner.hwnd) !== hwnd) ambiguous = true;
+      else if (!windowPid(winner) && pid) winner = w;
     }
   }
+  if (!winner || ambiguous) return { windowParam: base, matchedLive: false, reResolved: false };
 
-  const savedExe = normalizeExeBasename(base.executeName);
-  const savedTitle = String(base.titleName || '').trim().toLowerCase();
-  const savedClass = String(base.className || '').trim().toLowerCase();
-
-  let candidates = savedExe
-    ? list.filter((w) => normalizeExeBasename(w.executeName) === savedExe)
-    : [];
-
-  if (candidates.length === 0 && savedTitle.length >= 3 && savedClass) {
-    candidates = list.filter(
-      (w) =>
-        String(w.className || '').trim().toLowerCase() === savedClass &&
-        String(w.titleName || '').trim().toLowerCase() === savedTitle
-    );
-  }
-
-  if (candidates.length === 0) {
-    return { windowParam: base, matchedLive: false, reResolved: false };
-  }
-
-  let winner = null;
-  if (savedTitle) {
-    winner =
-      candidates.find(
-        (w) =>
-          String(w.titleName || '').trim().toLowerCase() === savedTitle &&
-          (!savedClass || String(w.className || '').trim().toLowerCase() === savedClass)
-      ) ||
-      candidates.find((w) => String(w.titleName || '').trim().toLowerCase() === savedTitle) ||
-      candidates.find((w) => {
-        const t = String(w.titleName || '').trim().toLowerCase();
-        return t.length >= 3 && (t.includes(savedTitle) || savedTitle.includes(t));
-      });
-  }
-  if (!winner && savedClass) {
-    winner = candidates.find(
-      (w) => String(w.className || '').trim().toLowerCase() === savedClass
-    );
-  }
-  if (!winner) {
-    winner = candidates[0];
-  }
-
-  const resolved = sanitizeWindowParam({
-    ...base,
-    ...winner,
-    showCursor: base.showCursor !== undefined ? base.showCursor : winner.showCursor,
-  });
+  // Resolve aliases on the live row itself. Spreading the saved payload first
+  // lets a stale pid/executeName/titleName hide processId/exeName/windowTitle.
+  const resolved = sanitizeWindowParam(winner);
+  if (base.showCursor !== undefined) resolved.showCursor = base.showCursor;
+  if (base.compatiable !== undefined) resolved.compatiable = base.compatiable;
   return {
     windowParam: resolved,
     matchedLive: true,
-    reResolved: normalizeHwndKey(resolved.hwnd) !== savedHwnd,
+    reResolved: resolved.hwnd !== savedHwnd || Boolean(savedPid && resolved.pid && Number(resolved.pid) !== savedPid),
   };
 }
 
@@ -837,7 +900,7 @@ function buildVisualFilterPayload(spec) {
   const enable = spec.enabled !== false;
 
   if (kind === 'chroma_key') {
-    const color = Math.max(0, Math.min(0xffffff, Math.round(Number(spec.color ?? 0x00ff00) || 0x00ff00)));
+    const color = Math.round(clampFinite(spec.color ?? 0x00ff00, 0, 0xffffff, 0x00ff00));
     return {
       filterType: VISUAL_FILTER_TYPE.VISUAL_FILTER_CHROMA_KEY,
       visualFilter: {
@@ -955,10 +1018,10 @@ function buildCameraCreateParam(layer, formats) {
     const minRate = mode.minRate || (mode.maxRate ? 0 : maxRate);
     if (!(w > 0 && h > 0 && maxRate > 0 && minRate <= maxRate)) continue;
     const rate = Math.min(maxRate, Math.max(minRate, fps));
-    // Favor smooth capture over a nominal HD mode limited to a few frames per second.
+    // A 60 fps request should favor 720p60 over 1080p30, without penalizing 59.94 heavily.
     const cost = Math.abs(w / width - 1) + Math.abs(h / height - 1)
       + 2 * Math.abs(w * height / (h * width) - 1)
-      + 2 * Math.max(0, 1 - rate / Math.min(fps, 30)) + Math.abs(rate / fps - 1) * 0.25;
+      + 2 * Math.max(0, 1 - rate / fps) + Math.abs(rate / fps - 1) * 0.25;
     if (cost < bestCost) {
       bestCost = cost;
       best = { ...mode, rate };
@@ -969,7 +1032,7 @@ function buildCameraCreateParam(layer, formats) {
 }
 
 function buildFavCreateParam(layer = {}) {
-  const filePath = String(layer.imagePath || layer.mediaPath || (layer.payload && layer.payload.path) || '').trim();
+  const filePath = String(layer.mediaPath || layer.payload?.path || layer.imagePath || '').trim();
   const loop = layer.mediaLoop !== false;
   const hardDecode = layer.mediaHardDecode !== false;
   const restart = Boolean(layer.mediaRestartOnActive);
@@ -1090,6 +1153,13 @@ function orderVisualIdsTopToBottom(bottomToTopIds) {
 }
 
 
+// 1.41.2 8504.a255e9e0.js (fo): CreateScene reserves both slots even
+// for one output. The unused slot is the string "0", not a valid canvas.
+function layoutCanvasId(scene, layoutMode) {
+  const id = scene?.canvasIds?.[layoutMode === 1 ? 1 : 0];
+  return id && id !== '0' ? id : null;
+}
+
 module.exports = {
   shouldCaptureGameViaWindowWgc,
   computeWindowClientCrop,
@@ -1108,6 +1178,7 @@ module.exports = {
   buildCameraCreateParam,
   buildFavCreateParam,
   buildCanvasTransitionFilterPayload,
+  layoutCanvasId,
   shouldUseMediaSdkSceneTransition,
   orderVisualIdsTopToBottom,
 };

@@ -271,9 +271,7 @@ impl StudioLiteApp {
             return;
         }
         let file = path.to_string_lossy().into_owned();
-        if let Ok(mut cache) = self.local_image_cache.lock() {
-            cache.invalidate_path(&file);
-        }
+        self.preview_worker.invalidate_image(&file);
         layer.image_path.clone_from(&file);
         // Live scores are not user edits and must not fill the undo history.
         if let Some(saved) = self

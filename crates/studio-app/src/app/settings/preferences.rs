@@ -1,13 +1,56 @@
 use super::*;
 
 impl StudioLiteApp {
+    fn ui_video_encoder(&mut self, ui: &mut egui::Ui) {
+        if self.catalog.encoders.is_empty() {
+            return;
+        }
+        let preference = self.profile.video_codec_name.trim();
+        let selected = self.catalog.video_encoder(preference);
+        let auto = preference.eq_ignore_ascii_case("h264");
+        let auto_label = "H.264 (Auto)";
+        let label = if auto {
+            auto_label
+        } else if preference.eq_ignore_ascii_case("hevc") {
+            "HEVC (Auto)"
+        } else {
+            selected.map_or(preference, |enc| enc.label.as_str())
+        };
+        let mut choice = None;
+        ui.add_enabled_ui(
+            !self.is_live && !self.is_recording && self.busy_label.is_none(),
+            |ui| {
+                egui::ComboBox::from_label("Video Encoder")
+                    .selected_text(label)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(auto, auto_label).clicked() {
+                            choice = Some("h264");
+                        }
+                        for enc in &self.catalog.encoders {
+                            let active = selected.is_some_and(|s| s.name == enc.name);
+                            if ui.selectable_label(active, &enc.label).clicked() {
+                                choice = Some(enc.name.as_str());
+                            }
+                        }
+                    });
+            },
+        );
+        if let Some(name) = choice
+            && name != preference
+        {
+            name.clone_into(&mut self.profile.video_codec_name);
+            self.save_profile();
+        }
+    }
+
     pub(in crate::app) fn ui_modal_obs_settings(&mut self, ctx: &egui::Context) {
         if !self.show_settings_modal {
             return;
         }
         let mut open = self.show_settings_modal;
         let mut clicked_done_settings = false;
-        let mut changed_canvas = false;
+        let mut canvas_size = None;
         let mut run_speedtest_calc = false;
         let mut browse_record_dir = false;
         let mut open_adv_audio = false;
@@ -173,7 +216,9 @@ impl StudioLiteApp {
                                             && info.supported
                                             && (info.update_available || !self.engine_standalone)
                                         {
-                                            let lbl = if info.update_available {
+                                            let lbl = if info.is_browser_repair() {
+                                                "Repair Browser Source".to_owned()
+                                            } else if info.update_available {
                                                 format!("Update to v{}", info.latest.version)
                                             } else {
                                                 format!(
@@ -183,7 +228,7 @@ impl StudioLiteApp {
                                             };
                                             if ui
                                                 .add_enabled(
-                                                    !self.is_live,
+                                                    !self.is_live && !self.is_recording,
                                                     egui::Button::new(
                                                         RichText::new(lbl)
                                                             .color(Color32::WHITE)
@@ -218,25 +263,7 @@ impl StudioLiteApp {
                             }
                             SettingsTab::Output => {
                                 ui.label(RichText::new("Streaming").strong().size(12.5));
-                                if !self.catalog.encoders.is_empty() {
-                                    egui::ComboBox::from_label("Video Encoder")
-                                        .selected_text(self.profile.video_codec_name.to_uppercase())
-                                        .width(240.0)
-                                        .show_ui(ui, |ui| {
-                                            for enc in &self.catalog.encoders {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.profile.video_codec_name,
-                                                        enc.codec.clone(),
-                                                        &enc.label,
-                                                    )
-                                                    .changed()
-                                                {
-                                                    self.save_profile();
-                                                }
-                                            }
-                                        });
-                                }
+                                self.ui_video_encoder(ui);
 
                                 ui.horizontal(|ui| {
                                     ui.label("Video Bitrate");
@@ -342,7 +369,7 @@ impl StudioLiteApp {
                                     );
                                     if ui
                                         .add_enabled(
-                                            !self.is_live,
+                                            self.can_resize_canvas(),
                                             egui::Button::new("Apply Preset"),
                                         )
                                         .clicked()
@@ -376,49 +403,25 @@ impl StudioLiteApp {
                                     RichText::new("Resolution").color(TEXT_SECONDARY).size(12.0),
                                 );
                                 ui.horizontal(|ui| {
-                                    for (w, h, lbl) in
-                                        [(1920, 1080, "1920 x 1080"), (1280, 720, "1280 x 720")]
-                                    {
-                                        if ui
-                                            .add_enabled(
-                                                !self.is_live,
-                                                egui::SelectableLabel::new(
-                                                    self.profile.width == w
-                                                        && self.profile.height == h,
-                                                    lbl,
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.profile.width = w;
-                                            self.profile.height = h;
-                                            self.profile.is_portrait = false;
-                                            changed_canvas = true;
+                                    for (w, h, label) in [(1920, 1080, "1920 x 1080"), (1280, 720, "1280 x 720"),
+                                        (1080, 1920, "1080 x 1920"), (720, 1280, "720 x 1280")] {
+                                        let current = self.profile.width == w && self.profile.height == h;
+                                        let allowed = self.can_resize_canvas() && self.profile.allows_canvas_size(w, h);
+                                        if ui.add_enabled(allowed, egui::SelectableLabel::new(current, label)).clicked() && !current {
+                                            canvas_size = Some((w,h));
                                         }
                                     }
                                 });
-                                ui.horizontal(|ui| {
-                                    for (w, h, lbl) in
-                                        [(1080, 1920, "1080 x 1920"), (720, 1280, "720 x 1280")]
-                                    {
-                                        if ui
-                                            .add_enabled(
-                                                !self.is_live,
-                                                egui::SelectableLabel::new(
-                                                    self.profile.width == w
-                                                        && self.profile.height == h,
-                                                    lbl,
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.profile.width = w;
-                                            self.profile.height = h;
-                                            self.profile.is_portrait = true;
-                                            changed_canvas = true;
-                                        }
-                                    }
-                                });
+
+                                if ui
+                                    .checkbox(
+                                        &mut self.profile.lock_orientation,
+                                        "Lock orientation outside the Scenes tabs",
+                                    )
+                                    .changed()
+                                {
+                                    self.save_profile();
+                                }
 
                                 ui.add_space(6.0);
                                 egui::ComboBox::from_label("Frame Rate")
@@ -433,7 +436,7 @@ impl StudioLiteApp {
                                                 )
                                                 .changed()
                                             {
-                                                changed_canvas = true;
+                                                canvas_size = Some((self.profile.width, self.profile.height));
                                             }
                                         }
                                     });
@@ -672,8 +675,8 @@ impl StudioLiteApp {
             open = false;
             self.save_profile();
         }
-        if changed_canvas {
-            self.mark_scene_dirty();
+        if let Some((width, height)) = canvas_size {
+            self.apply_canvas_size(width, height);
         }
         if clicked_done_settings {
             self.save_profile();

@@ -143,6 +143,52 @@ test('parseGameTagsResponse and buildCreateRoomTopicParams match 1.41.2 hashtag 
   );
 });
 
+test('host notices use only TikTok IM display fields and stay out of viewer events', () => {
+  const codec = createWebcastImCodec();
+  const sent = [];
+  const { liveIm } = require('../app/runtime/live_im.js')({
+    createWebcastImCodec: () => codec,
+    sendEvent: (name, data) => sent.push({ name, data }),
+  });
+  liveIm.roomId = '42';
+  function message(name, id, fields) {
+    const type = codec.root.lookupType(`webcast.im.${name}Message`);
+    return { method: `Webcast${name}Message`, msg_id: id, payload: type.encode(fields).finish() };
+  }
+  const title = { key: 'key1', default_pattern: 'Title' };
+  const body = { key: 'key2', default_pattern: 'Detail {0:string}', pieces: [{ type: 1, string_value: 'A' }] };
+  const dialog = { title, sub_title: body };
+  const punish_info = { punish_id: 'p1', punish_reason: 'internal-only' };
+  const perception = message('Perception', '21', { dialog, punish_info, toast: { default_pattern: 'Short' } });
+  const messages = [
+    message('Chat', '1', { content: 'TikTok LIVE violation warning', user: { nickname: 'TikTok LIVE' } }),
+    message('Room', '2', { content: 'Pelanggaran' }),
+    message('Control', '3', { tips: 'Ended', action: '3' }),
+    message('Notice', '4', { title, notice_content: body }),
+    message('Notice', '5', { common: { room_id: '99' }, title, notice_content: body }),
+    message('Perception', '6', { dialog }),
+    message('Perception', '7', { punish_info, dialog: { title } }),
+    message('Perception', '8', { punish_info, dialog: { title, sub_title: { default_pattern: 'No key' } } }),
+    message('Perception', '9', { punish_info, toast: { default_pattern: 'Toast only' } }),
+    perception,
+    message('Control', '22', { perception_dialog: dialog }),
+    message('Perception', '23', { punish_info: { ...punish_info, punish_type: 'muting_cancel', punish_reason: 'CREDIT_MUTE' } }),
+  ];
+  liveIm.dedupAndEmit({ messages }, 'poll');
+  liveIm.dedupAndEmit({ messages: [perception] }, 'ws');
+  const notices = sent.filter(e => e.name === 'im.hostNotice').map(e => e.data);
+  assert.deepEqual(notices.map(e => e.msgId), ['4', '9', '21', '22', '23']);
+  assert.equal(notices[0].body, 'Detail A');
+  assert.equal(notices[1].toast, 'Toast only');
+  assert.equal(notices[2].toast, 'Short');
+  assert.equal(notices[2].title, 'Title');
+  assert.equal(notices[3].body, 'Detail A');
+  assert.equal(notices[4].retract, true);
+  assert.equal(notices[4].punishId, 'p1');
+  assert.ok(!JSON.stringify(sent).includes('internal-only'));
+  assert.deepEqual(sent.flatMap(e => e.data.events || []).map(e => e.kind), ['chat', 'system', 'system']);
+});
+
 test('createWebcastImCodec round-trips gzipped PushFrame, ack/hb frames, and Chat/Gift/Follow/Share/Like/Join/Sub/Viewer messages', () => {
   const zlib = require('node:zlib');
   const codec = createWebcastImCodec();

@@ -19,61 +19,42 @@ module.exports = function createAuthRpcHandlers(ctx) {
     ttFetchWithMeta,
   } = ctx;
 
+  const { webcastBaseUrl, regionalWebcastBaseUrl } = state;
+
   return {
   'auth.getStatus': async () => buildAuthStatus(),
 
   'auth.logout': async () => {
-    if (liveIm && typeof liveIm.stop === 'function') {
-      try {
-        liveIm.stop();
-      } catch {
-        // Best-effort IM teardown during logout.
-      }
-    }
+    liveIm.stop();
+    // Only the account uses the default session. Browser overlays keep their own storage.
     const def = session.defaultSession;
-    const cookies = await def.cookies.get({});
-    for (const c of cookies) {
-      const host = (c.domain || 'www.tiktok.com').replace(/^\./, '');
-      await def.cookies
-        .remove(`https://${host}${c.path || '/'}`, c.name)
-        .catch(() => {
-          // Ignore already-removed or non-HTTPS cookie variants; clearStorageData wipes the rest.
-        });
-    }
-    // Wipe all TikTok auth storage in defaultSession ONLY (never touch persist:browser-sources).
-    if (typeof def.clearStorageData === 'function') {
-      await def
-        .clearStorageData({
-          storages: [
-            'cookies',
-            'filesystem',
-            'indexdb',
-            'localstorage',
-            'shadercache',
-            'websql',
-            'serviceworkers',
-            'cachestorage',
-          ],
-        })
-        .catch(() => {
-          // Best-effort full session storage wipe on logout.
-        });
-    }
-    if (typeof def.clearAuthCache === 'function') {
-      await def.clearAuthCache().catch(() => {
-        // Best-effort HTTP auth cache wipe.
-      });
-    }
-    if (typeof def.clearCache === 'function') {
-      await def.clearCache().catch(() => {
-        // Best-effort HTTP cache wipe.
-      });
-    }
     state.recentPassportSetCookies = [];
+    state.avatarCache?.clear();
+    const cookies = await def.cookies.get({});
+    await Promise.allSettled(cookies.map(c => {
+      const host = (c.domain || 'www.tiktok.com').replace(/^\./, '');
+      return def.cookies.remove(`https://${host}${c.path || '/'}`, c.name);
+    }));
+    // Individual removals may miss a cookie variant; the full wipe and read-back are authoritative.
+    const cleared = await Promise.allSettled([
+      def.clearStorageData({
+        storages: [
+          'cookies', 'filesystem', 'indexdb', 'localstorage', 'shadercache',
+          'websql', 'serviceworkers', 'cachestorage',
+        ],
+      }),
+      def.clearAuthCache(),
+      def.clearCache(),
+    ]);
+    await def.cookies.flushStore();
+    const remaining = await def.cookies.get({});
+    state.recentPassportSetCookies = [];
+    if (remaining.length || cleared.some(result => result.status === 'rejected')) {
+      throw new Error('Account storage could not be cleared completely. Please retry sign out.');
+    }
     state.userRegion = '';
-    await def.cookies.flushStore().catch(() => {
-      // Best-effort flush to SQLite cookie store.
-    });
+    state.webcastBaseUrl = webcastBaseUrl;
+    state.regionalWebcastBaseUrl = regionalWebcastBaseUrl;
     return { loggedIn: false };
   },
 

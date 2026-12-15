@@ -1,108 +1,47 @@
 use super::*;
 
-struct LiveFeedCardPalette {
-    ribbon_top: Color32,
-    ribbon_bot: Color32,
-    ribbon_tail: Color32,
-    frame_outer: Color32,
-    frame_corner_dark: Color32,
-    avatar_bg: Color32,
-    avatar_fg: Color32,
-    role_tag: Option<&'static str>,
+use crate::obs_model::{FeedEventColors, LiveFeedStyle};
+use std::borrow::Cow;
+
+fn rgb([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
 }
 
-fn live_feed_card_palette(item: &crate::obs_model::LiveFeedItem) -> LiveFeedCardPalette {
+fn rgba([r, g, b, a]: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+fn event_colors<'a>(style: &'a LiveFeedStyle, item: &LiveFeedItem) -> &'a FeedEventColors {
+    let card = &style.card;
     match item.kind {
-        LiveFeedKind::Follow => LiveFeedCardPalette {
-            ribbon_top: Color32::from_rgb(146, 212, 34),
-            ribbon_bot: Color32::from_rgb(86, 138, 10),
-            ribbon_tail: Color32::from_rgb(62, 104, 8),
-            frame_outer: Color32::from_rgb(118, 178, 20),
-            frame_corner_dark: Color32::from_rgb(76, 122, 12),
-            avatar_bg: Color32::from_rgb(28, 48, 20),
-            avatar_fg: Color32::from_rgb(224, 252, 168),
-            role_tag: Some("FOLLOW"),
-        },
-        LiveFeedKind::Like => LiveFeedCardPalette {
-            ribbon_top: Color32::from_rgb(244, 72, 114),
-            ribbon_bot: Color32::from_rgb(180, 24, 66),
-            ribbon_tail: Color32::from_rgb(132, 16, 48),
-            frame_outer: Color32::from_rgb(218, 44, 88),
-            frame_corner_dark: Color32::from_rgb(148, 22, 58),
-            avatar_bg: Color32::from_rgb(56, 20, 34),
-            avatar_fg: Color32::from_rgb(255, 214, 224),
-            role_tag: Some("LIKE"),
-        },
-        LiveFeedKind::Join => LiveFeedCardPalette {
-            ribbon_top: Color32::from_rgb(58, 146, 184),
-            ribbon_bot: Color32::from_rgb(30, 88, 122),
-            ribbon_tail: Color32::from_rgb(20, 62, 88),
-            frame_outer: Color32::from_rgb(46, 118, 154),
-            frame_corner_dark: Color32::from_rgb(26, 74, 102),
-            avatar_bg: Color32::from_rgb(18, 38, 52),
-            avatar_fg: Color32::from_rgb(186, 234, 252),
-            role_tag: Some("JOIN"),
-        },
-        LiveFeedKind::Chat if item.is_follower => LiveFeedCardPalette {
-            ribbon_top: Color32::from_rgb(138, 198, 30),
-            ribbon_bot: Color32::from_rgb(88, 136, 10),
-            ribbon_tail: Color32::from_rgb(64, 102, 8),
-            frame_outer: Color32::from_rgb(112, 168, 18),
-            frame_corner_dark: Color32::from_rgb(76, 118, 12),
-            avatar_bg: Color32::from_rgb(30, 48, 22),
-            avatar_fg: Color32::from_rgb(217, 249, 157),
-            role_tag: None,
-        },
-        LiveFeedKind::Gift => LiveFeedCardPalette {
-            ribbon_top: Color32::from_rgb(232, 162, 28),
-            ribbon_bot: Color32::from_rgb(168, 98, 10),
-            ribbon_tail: Color32::from_rgb(124, 70, 6),
-            frame_outer: Color32::from_rgb(198, 124, 16),
-            frame_corner_dark: Color32::from_rgb(138, 82, 10),
-            avatar_bg: Color32::from_rgb(54, 34, 14),
-            avatar_fg: Color32::from_rgb(254, 240, 138),
-            role_tag: None,
-        },
-        LiveFeedKind::Share => LiveFeedCardPalette {
-            ribbon_top: Color32::from_rgb(36, 174, 206),
-            ribbon_bot: Color32::from_rgb(18, 114, 142),
-            ribbon_tail: Color32::from_rgb(12, 82, 106),
-            frame_outer: Color32::from_rgb(26, 142, 174),
-            frame_corner_dark: Color32::from_rgb(16, 94, 120),
-            avatar_bg: Color32::from_rgb(16, 42, 56),
-            avatar_fg: Color32::from_rgb(186, 230, 253),
-            role_tag: Some("SHARE"),
-        },
-        LiveFeedKind::Subscribe => LiveFeedCardPalette {
-            ribbon_top: Color32::from_rgb(148, 98, 250),
-            ribbon_bot: Color32::from_rgb(94, 44, 198),
-            ribbon_tail: Color32::from_rgb(66, 28, 148),
-            frame_outer: Color32::from_rgb(124, 68, 232),
-            frame_corner_dark: Color32::from_rgb(80, 38, 168),
-            avatar_bg: Color32::from_rgb(38, 22, 68),
-            avatar_fg: Color32::from_rgb(233, 213, 255),
-            role_tag: Some("SUB"),
-        },
-        LiveFeedKind::HostChat => LiveFeedCardPalette {
-            ribbon_top: Color32::from_rgb(254, 52, 92),
-            ribbon_bot: Color32::from_rgb(184, 22, 58),
-            ribbon_tail: Color32::from_rgb(134, 14, 42),
-            frame_outer: Color32::from_rgb(225, 34, 76),
-            frame_corner_dark: Color32::from_rgb(154, 18, 50),
-            avatar_bg: Color32::from_rgb(58, 18, 32),
-            avatar_fg: Color32::from_rgb(255, 228, 230),
-            role_tag: Some("HOST"),
-        },
-        _ => LiveFeedCardPalette {
-            ribbon_top: Color32::from_rgb(80, 84, 92),
-            ribbon_bot: Color32::from_rgb(44, 47, 54),
-            ribbon_tail: Color32::from_rgb(30, 33, 38),
-            frame_outer: Color32::from_rgb(64, 67, 74),
-            frame_corner_dark: Color32::from_rgb(44, 46, 52),
-            avatar_bg: Color32::from_rgb(42, 47, 58),
-            avatar_fg: Color32::from_rgb(226, 232, 240),
-            role_tag: None,
-        },
+        LiveFeedKind::Follow => &card.follow,
+        LiveFeedKind::Like => &card.like,
+        LiveFeedKind::Join => &card.join,
+        LiveFeedKind::Chat if item.is_follower => &card.chat_follower,
+        LiveFeedKind::Gift => &card.gift,
+        LiveFeedKind::Share => &card.share,
+        LiveFeedKind::Subscribe => &card.subscribe,
+        LiveFeedKind::HostChat => &card.host,
+        _ => &card.chat,
+    }
+}
+
+fn feed_message(item: &LiveFeedItem) -> Cow<'_, str> {
+    match item.kind {
+        LiveFeedKind::Gift if item.diamonds > 0 => format!(
+            "Sent {} x{} ({} diamonds)",
+            item.gift_name, item.count, item.diamonds
+        )
+        .into(),
+        LiveFeedKind::Gift => format!("Sent {} x{}", item.gift_name, item.count).into(),
+        LiveFeedKind::Like if item.count > 1 => {
+            format!("Sent {} likes to the LIVE!", item.count).into()
+        }
+        LiveFeedKind::Like => "Liked the LIVE stream!".into(),
+        LiveFeedKind::Join => "Joined the LIVE room!".into(),
+        LiveFeedKind::Follow => "New follower! Followed your channel".into(),
+        LiveFeedKind::Share => "Shared the LIVE stream!".into(),
+        _ => item.text.as_str().into(),
     }
 }
 
@@ -200,229 +139,227 @@ pub(in crate::app) fn paint_faceted_gem_heart(painter: &egui::Painter, center: P
     );
 }
 
-fn paint_tactical_avatar_frame(
-    painter: &egui::Painter,
+fn paint_avatar(
+    ui: &egui::Ui,
     av_rect: Rect,
-    _pin_top_y: f32,
-    pal: &LiveFeedCardPalette,
-    monogram: &str,
+    pal: &FeedEventColors,
+    brackets: bool,
+    username: &str,
     avatar_tex: Option<&TextureHandle>,
 ) {
-    // Snap avatar box to integer coordinates so borders & monogram glyphs never shimmer on scroll
+    let painter = ui.painter();
     let av_rect = Rect::from_min_size(
         Pos2::new(av_rect.min.x.round(), av_rect.min.y.round()),
-        Vec2::new(av_rect.width().round(), av_rect.height().round()),
+        av_rect.size(),
     );
-
-    // 4 clean L-shaped corner brackets framing the avatar square
-    let b = av_rect.expand(3.0);
-    let arm = 6.0_f32;
-    let bs = Stroke::new(2.0_f32, pal.frame_outer);
-    // Top-left
-    painter.line_segment([b.min, Pos2::new(b.min.x + arm, b.min.y)], bs);
-    painter.line_segment([b.min, Pos2::new(b.min.x, b.min.y + arm)], bs);
-    // Top-right
-    let tr = Pos2::new(b.max.x, b.min.y);
-    painter.line_segment([tr, Pos2::new(tr.x - arm, tr.y)], bs);
-    painter.line_segment([tr, Pos2::new(tr.x, tr.y + arm)], bs);
-    // Bottom-left
-    let bl = Pos2::new(b.min.x, b.max.y);
-    painter.line_segment([bl, Pos2::new(bl.x + arm, bl.y)], bs);
-    painter.line_segment([bl, Pos2::new(bl.x, bl.y - arm)], bs);
-    // Bottom-right
-    painter.line_segment([b.max, Pos2::new(b.max.x - arm, b.max.y)], bs);
-    painter.line_segment([b.max, Pos2::new(b.max.x, b.max.y - arm)], bs);
-
-    // Metallic gold outer bezel + real TikTok profile photo (or clean centered monogram fallback)
-    let inner_clip = av_rect.shrink(2.0);
-    painter.rect_filled(av_rect, CornerRadius::ZERO, pal.avatar_bg);
-    if let Some(tex) = avatar_tex {
-        painter.image(
-            tex.id(),
-            inner_clip,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+    if brackets {
+        // 4 clean L-shaped corner brackets framing the avatar square
+        let b = av_rect.expand(3.0);
+        let arm = 6.0_f32;
+        let bs = Stroke::new(2.0_f32, rgb(pal.frame_outer));
+        // Top-left
+        painter.line_segment([b.min, Pos2::new(b.min.x + arm, b.min.y)], bs);
+        painter.line_segment([b.min, Pos2::new(b.min.x, b.min.y + arm)], bs);
+        // Top-right
+        let tr = Pos2::new(b.max.x, b.min.y);
+        painter.line_segment([tr, Pos2::new(tr.x - arm, tr.y)], bs);
+        painter.line_segment([tr, Pos2::new(tr.x, tr.y + arm)], bs);
+        // Bottom-left
+        let bl = Pos2::new(b.min.x, b.max.y);
+        painter.line_segment([bl, Pos2::new(bl.x + arm, bl.y)], bs);
+        painter.line_segment([bl, Pos2::new(bl.x, bl.y - arm)], bs);
+        // Bottom-right
+        painter.line_segment([b.max, Pos2::new(b.max.x - arm, b.max.y)], bs);
+        painter.line_segment([b.max, Pos2::new(b.max.x, b.max.y - arm)], bs);
+    }
+    let inner = if brackets {
+        av_rect.shrink(2.0)
     } else {
-        let av_painter = painter.with_clip_rect(inner_clip);
-        av_painter.text(
-            Pos2::new(av_rect.center().x.round(), av_rect.center().y.round()),
+        av_rect
+    };
+    let radius = if brackets {
+        CornerRadius::ZERO
+    } else {
+        CornerRadius::same((inner.width() / 2.0) as u8)
+    };
+    if let Some(tex) = avatar_tex {
+        egui::Image::new((tex.id(), inner.size()))
+            .corner_radius(radius)
+            .paint_at(ui, inner);
+    } else {
+        painter.rect_filled(
+            inner,
+            radius,
+            if brackets {
+                rgb(pal.avatar_bg)
+            } else {
+                Color32::from_rgb(52, 62, 79)
+            },
+        );
+        let initial = username
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .unwrap_or('U');
+        painter.with_clip_rect(inner).text(
+            inner.center(),
             egui::Align2::CENTER_CENTER,
-            monogram,
-            FontId::proportional(13.0),
-            pal.avatar_fg,
+            initial.to_uppercase().to_string(),
+            FontId::proportional((inner.height() * 0.48).min(19.0)),
+            if brackets {
+                rgb(pal.avatar_fg)
+            } else {
+                Color32::WHITE
+            },
         );
     }
-    painter.rect_stroke(
-        av_rect,
-        CornerRadius::ZERO,
-        Stroke::new(2.0_f32, Color32::from_rgb(206, 166, 56)),
-        StrokeKind::Inside,
-    );
-    painter.rect_stroke(
-        inner_clip,
-        CornerRadius::ZERO,
-        Stroke::new(1.0_f32, Color32::from_rgb(12, 15, 22)),
-        StrokeKind::Inside,
-    );
+    if brackets {
+        painter.rect_stroke(
+            av_rect,
+            CornerRadius::ZERO,
+            Stroke::new(2.0_f32, Color32::from_rgb(206, 166, 56)),
+            StrokeKind::Inside,
+        );
+        painter.rect_stroke(
+            inner,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, Color32::from_rgb(12, 15, 22)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
-pub(in crate::app) fn paint_live_feed_row(
+fn paint_live_feed_row(
     ui: &mut egui::Ui,
-    item: &crate::obs_model::LiveFeedItem,
-    light_cards: bool,
+    item: &LiveFeedItem,
+    style: &LiveFeedStyle,
     avatar_tex: Option<&TextureHandle>,
 ) {
-    let row_w = ui.available_width().max(200.0);
-
-    // Compact system notices only; all user events (Chat, Follow, Like, Join, Gift, Share, Sub, Host)
-    // render as full RPG/HUD tactical framed cards with real profile pictures.
+    let row_w = ui.available_width();
+    let theme = &style.card;
+    let body_fg = rgba(theme.card_text);
     if item.kind == LiveFeedKind::System {
-        egui::Frame::new()
-            .fill(Color32::from_rgb(20, 24, 34))
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.set_min_width((row_w - 18.0).max(120.0));
-                ui.add(
-                    egui::Label::new(RichText::new(&item.text).color(TEXT_MUTED).size(10.5)).wrap(),
-                );
-            });
+        ui.add(
+            egui::Label::new(
+                RichText::new(&item.text)
+                    .color(body_fg)
+                    .size(theme.font_size),
+            )
+            .wrap(),
+        );
         return;
     }
-
-    // RPG/HUD Tactical Framed Card (Avatar brackets + overlapping swallowtail ribbon + inner gold frame)
-    let pal = live_feed_card_palette(item);
-    let body_bg = if light_cards {
-        Color32::from_rgb(244, 246, 249)
+    let pal = event_colors(style, item);
+    let username_fg = style.username.map(rgba).unwrap_or(if style.ribbon {
+        Color32::WHITE
     } else {
-        Color32::from_rgb(20, 24, 33)
-    };
-    let body_fg = if light_cards {
-        Color32::from_rgb(30, 36, 44)
+        body_fg
+    });
+    let av_size = style.avatar_size;
+    let gap = if theme.avatar_brackets { 16.0 } else { 8.0 };
+    let card_w = (row_w - av_size - gap).max(1.0);
+    let border = theme.border_width;
+    let inset = if theme.inner_border.is_some() {
+        border + 2.0
     } else {
-        Color32::from_rgb(238, 242, 248)
+        0.0
     };
-    let inner_gold = if light_cards {
-        Color32::from_rgb(186, 158, 108)
+    let padding = if border > 0.0 || theme.card_bg[3] != 0 || inset > 0.0 {
+        inset.max(border) + 6.0
     } else {
-        Color32::from_rgb(148, 124, 82)
+        0.0
     };
-
-    let body_text = match item.kind {
-        LiveFeedKind::Gift => {
-            if item.diamonds > 0 {
-                format!(
-                    "Sent {} x{} ({} diamonds)",
-                    item.gift_name, item.count, item.diamonds
-                )
-            } else {
-                format!("Sent {} x{}", item.gift_name, item.count)
-            }
-        }
-        LiveFeedKind::Follow => "New follower! Followed your channel".to_string(),
-        LiveFeedKind::Share => "Shared the LIVE stream!".to_string(),
-        LiveFeedKind::Like => {
-            if item.count > 1 {
-                format!("Sent {} likes to the LIVE!", item.count)
-            } else {
-                "Liked the LIVE stream!".to_string()
-            }
-        }
-        LiveFeedKind::Join => "Joined the LIVE room!".to_string(),
-        _ => item.text.clone(),
+    let body_text = feed_message(item);
+    let ribbon_h = 20.5;
+    let ribbon_above_body = if style.ribbon { 9.0 } else { 0.0 };
+    let pad_y = (padding * 0.6)
+        .max(inset + 1.0)
+        .max(if style.ribbon { 10.0 } else { 1.0 });
+    let text_top = if style.ribbon {
+        (ribbon_h - ribbon_above_body + 2.0_f32).max(pad_y)
+    } else {
+        pad_y
     };
-
-    let avatar_col_w = 40.0_f32;
-    let card_left_offset = avatar_col_w + 6.0;
-    let card_w = (row_w - card_left_offset - 2.0).max(148.0);
-    let ribbon_h = 20.5_f32;
-    let ribbon_above_body = 8.5_f32;
-    let text_wrap_w = (card_w - 28.0).max(96.0);
-
-    let text_galley =
-        ui.painter()
-            .layout(body_text, FontId::proportional(11.5), body_fg, text_wrap_w);
-    let body_h = (text_galley.size().y + 24.0).max(38.0);
-    let total_h = (ribbon_above_body + body_h + 2.0).max(48.0);
-
-    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, total_h), Sense::hover());
-    let painter = ui.painter();
-
-    // 1. Left tactical avatar frame (28x28) with antenna pin, 4 corner brackets, and real user photo
-    let av_size = 28.0_f32;
-    let av_x = full_rect.min.x + 4.0;
-    let av_y = full_rect.min.y + 9.0;
-    let av_rect = Rect::from_min_size(Pos2::new(av_x, av_y), Vec2::splat(av_size));
-    // Prefer first ASCII alphanumeric char so emoji/symbol usernames never render tofu glyphs
-    let monogram = item
-        .username
-        .chars()
-        .find(|c| c.is_ascii_alphanumeric())
-        .or_else(|| item.username.chars().find(|c| c.is_alphanumeric()))
-        .map(|c| c.to_uppercase().to_string())
-        .unwrap_or_else(|| "U".to_string());
-    paint_tactical_avatar_frame(
-        painter,
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = (card_w - padding * 2.0).max(1.0);
+    let font = FontId::proportional(theme.font_size);
+    if !style.ribbon {
+        let name_fmt = egui::TextFormat::simple(font.clone(), username_fg);
+        job.append(item.username.trim(), 0.0, name_fmt.clone());
+        let separator = match item.kind {
+            LiveFeedKind::HostChat => " (Host): ",
+            LiveFeedKind::Chat => ": ",
+            _ => "  ",
+        };
+        job.append(separator, 0.0, name_fmt);
+    }
+    job.append(&body_text, 0.0, egui::TextFormat::simple(font, body_fg));
+    let text = ui.painter().layout_job(job);
+    let body_h = text.size().y + text_top + pad_y;
+    let h =
+        (ribbon_above_body + body_h).max(av_size + if theme.avatar_brackets { 8.0 } else { 0.0 });
+    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, h), Sense::hover());
+    if !ui.is_rect_visible(full_rect) {
+        return;
+    }
+    let av_left = if theme.avatar_brackets { 4.0 } else { 0.0 };
+    let av_y = (h - av_size) * 0.5;
+    let av_rect = Rect::from_min_size(
+        full_rect.min + Vec2::new(av_left, av_y),
+        Vec2::splat(av_size),
+    );
+    paint_avatar(
+        ui,
         av_rect,
-        full_rect.min.y + 1.0,
-        &pal,
-        &monogram,
+        pal,
+        theme.avatar_brackets,
+        &item.username,
         avatar_tex,
     );
-
-    // 2. Message body box with thick themed outer frame, bottom reinforcement bars,
-    //    warm gold inner hairline, 4 inner corner diamonds, and left/right midpoint dot-ticks
+    let painter = ui.painter();
     let body_rect = Rect::from_min_size(
         Pos2::new(
-            full_rect.min.x + card_left_offset,
-            full_rect.min.y + ribbon_above_body,
+            full_rect.right() - card_w,
+            full_rect.top() + (h - body_h + ribbon_above_body) * 0.5,
         ),
         Vec2::new(card_w, body_h),
     );
-    painter.rect_filled(body_rect, CornerRadius::ZERO, body_bg);
-    painter.rect_stroke(
-        body_rect,
-        CornerRadius::ZERO,
-        Stroke::new(2.8_f32, pal.frame_outer),
-        StrokeKind::Inside,
-    );
-    // Dual-tone bottom-left & bottom-right frame accents
-    let corner_bar_w = (card_w * 0.14).clamp(16.0, 28.0);
-    painter.rect_filled(
-        Rect::from_min_size(
-            Pos2::new(body_rect.min.x + 2.5, body_rect.max.y - 4.8),
-            Vec2::new(corner_bar_w, 2.4),
-        ),
-        CornerRadius::ZERO,
-        pal.frame_corner_dark,
-    );
-    painter.rect_filled(
-        Rect::from_min_size(
-            Pos2::new(body_rect.max.x - 2.5 - corner_bar_w, body_rect.max.y - 4.8),
-            Vec2::new(corner_bar_w, 2.4),
-        ),
-        CornerRadius::ZERO,
-        pal.frame_corner_dark,
-    );
-
-    // Inner champagne-gold hairline rectangle
-    let inner_rect = body_rect.shrink(5.0);
-    painter.rect_stroke(
-        inner_rect,
-        CornerRadius::ZERO,
-        Stroke::new(1.0_f32, inner_gold),
-        StrokeKind::Inside,
-    );
-
-    // 3. Wrapped message body text
-    painter.galley(
-        Pos2::new(body_rect.min.x + 14.0, body_rect.min.y + 13.5),
-        text_galley,
-        body_fg,
-    );
-
+    let radius = CornerRadius::same(theme.corner_radius);
+    if theme.card_bg[3] != 0 {
+        painter.rect_filled(body_rect, radius, rgba(theme.card_bg));
+    }
+    if border > 0.0 {
+        painter.rect_stroke(
+            body_rect,
+            radius,
+            Stroke::new(border, rgb(pal.frame_outer)),
+            StrokeKind::Inside,
+        );
+    }
+    if theme.corner_bars {
+        let width = (card_w * 0.14).min(28.0);
+        for x in [body_rect.left() + 2.5, body_rect.right() - width - 2.5] {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    Pos2::new(x, body_rect.bottom() - 4.8),
+                    Vec2::new(width, 2.4),
+                ),
+                CornerRadius::ZERO,
+                rgb(pal.frame_corner_dark),
+            );
+        }
+    }
+    if let Some(color) = theme.inner_border {
+        painter.rect_stroke(
+            body_rect.shrink(inset),
+            CornerRadius::same(theme.corner_radius.saturating_sub(inset as u8)),
+            Stroke::new(1.0_f32, rgba(color)),
+            StrokeKind::Inside,
+        );
+    }
+    painter.galley(body_rect.min + Vec2::new(padding, text_top), text, body_fg);
+    if !style.ribbon {
+        return;
+    }
     // 4. Overlapping swallowtail header ribbon (username + faceted diamond + heart/tier badge)
     let display_name: String = item
         .username
@@ -431,8 +368,7 @@ pub(in crate::app) fn paint_live_feed_row(
         .chars()
         .take(18)
         .collect();
-    let name_galley =
-        painter.layout_no_wrap(display_name, FontId::proportional(10.5), Color32::WHITE);
+    let name_galley = painter.layout_no_wrap(display_name, FontId::proportional(10.5), username_fg);
 
     let gem_val = if item.diamonds > 0 {
         Some(item.diamonds)
@@ -475,7 +411,13 @@ pub(in crate::app) fn paint_live_feed_row(
             Color32::from_rgb(255, 251, 235),
         ))
     } else {
-        pal.role_tag.filter(|_| heart_galley.is_none()).map(|tag| {
+        let role = match item.kind {
+            LiveFeedKind::HostChat => Some("HOST"),
+            LiveFeedKind::Join => Some("JOIN"),
+            LiveFeedKind::Share => Some("SHARE"),
+            _ => None,
+        };
+        role.map(|tag| {
             painter.layout_no_wrap(
                 tag.to_string(),
                 FontId::proportional(9.0),
@@ -496,10 +438,10 @@ pub(in crate::app) fn paint_live_feed_row(
     }
 
     let ribbon_x0 = body_rect.min.x + 7.0;
-    let max_ribbon_w = (card_w - 6.0).max(100.0);
+    let max_ribbon_w = (card_w - 7.0).max(1.0);
     let ribbon_w = content_w.clamp((card_w * 0.52).min(max_ribbon_w), max_ribbon_w);
     let ribbon_rect = Rect::from_min_size(
-        Pos2::new(ribbon_x0, full_rect.min.y),
+        Pos2::new(ribbon_x0, body_rect.top() - ribbon_above_body),
         Vec2::new(ribbon_w, ribbon_h),
     );
 
@@ -515,7 +457,7 @@ pub(in crate::app) fn paint_live_feed_row(
             Pos2::new(ribbon_rect.min.x + 1.0, tail_mid),
             Pos2::new(tail_x + 3.0, tail_mid),
         ],
-        pal.ribbon_tail,
+        rgb(pal.ribbon_tail),
         Stroke::NONE,
     ));
     painter.add(egui::Shape::convex_polygon(
@@ -525,7 +467,7 @@ pub(in crate::app) fn paint_live_feed_row(
             Pos2::new(ribbon_rect.min.x + 1.0, tail_bot),
             Pos2::new(tail_x, tail_bot),
         ],
-        pal.ribbon_tail,
+        rgb(pal.ribbon_tail),
         Stroke::NONE,
     ));
     // Dark fold crease triangle under ribbon left corner
@@ -554,12 +496,12 @@ pub(in crate::app) fn paint_live_feed_row(
     painter.rect_filled(
         Rect::from_min_max(ribbon_rect.min, Pos2::new(ribbon_rect.max.x, split_y)),
         CornerRadius::ZERO,
-        pal.ribbon_top,
+        rgb(pal.ribbon_top),
     );
     painter.rect_filled(
         Rect::from_min_max(Pos2::new(ribbon_rect.min.x, split_y), ribbon_rect.max),
         CornerRadius::ZERO,
-        pal.ribbon_bot,
+        rgb(pal.ribbon_bot),
     );
 
     // Paint ribbon contents (clipped safely to ribbon_rect)
@@ -568,7 +510,7 @@ pub(in crate::app) fn paint_live_feed_row(
     let cy = ribbon_rect.center().y;
     let name_y = cy - name_galley.size().y * 0.5;
     let name_w = name_galley.size().x;
-    r_painter.galley(Pos2::new(cx, name_y), name_galley, Color32::WHITE);
+    r_painter.galley(Pos2::new(cx, name_y), name_galley, username_fg);
     cx += name_w + 8.0;
 
     if let Some(g) = gem_galley {
@@ -595,7 +537,151 @@ pub(in crate::app) fn paint_live_feed_row(
     }
 }
 
+pub(in crate::app) struct FeedCssEditor {
+    css: String,
+    preview: Result<LiveFeedStyle, &'static str>,
+    example: LiveFeedItem,
+}
+
+impl FeedCssEditor {
+    fn new(settings: &crate::obs_model::LiveFeedSettings) -> Self {
+        let mut sample = LiveFeedState::default();
+        sample.ingest_im_events(
+            &json!({"events":[{"kind":"join", "username":"Lucifer", "userId":"1"}]}),
+            "",
+        );
+        Self {
+            css: settings.feed_css.clone(),
+            preview: LiveFeedStyle::compile(&settings.feed_css, settings.light_cards),
+            example: sample.items.pop_front().expect("valid join sample"),
+        }
+    }
+
+    fn body(&mut self, ui: &mut egui::Ui, width: f32, light: bool) {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Standard")
+                .on_hover_text("Clear CSS and use plain messages")
+                .clicked()
+            {
+                self.css.clear();
+                changed = true;
+            }
+            if ui
+                .button("Tactical HUD")
+                .on_hover_text("Insert the ribbon and frame example")
+                .clicked()
+            {
+                self.css = LiveFeedStyle::HUD_CSS.to_owned();
+                changed = true;
+            }
+            ui.label(RichText::new("CSS help").size(11.5).color(OBS_BLUE_ACCENT))
+                .on_hover_text(
+                    ".card: background, color, border-width, border-radius, font-size
+.message: color, font-size   .username: color   .avatar: width
+.join, .gift, .chat, .like, .follow, .share, .host, .sub: border-color
+:root: --ribbon, --avatar-brackets, --corner-bars, --inner-border
+Use px, hex, rgb() or rgba(). Native styling only, not browser CSS.",
+                );
+        });
+        ui.label(
+            RichText::new("Native CSS for the dock and pop-out. Alert Box is separate.")
+                .color(TEXT_MUTED)
+                .size(11.0),
+        );
+        egui::ScrollArea::vertical()
+            .id_salt("feed_code")
+            .min_scrolled_height(138.0)
+            .max_height(138.0)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                changed |= ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.css)
+                            .code_editor()
+                            .desired_rows(7)
+                            .desired_width(ui.available_width() - 12.0)
+                            .hint_text(
+                                ".username { color: #57c7ff; }\n.message { font-size: 14px; }",
+                            ),
+                    )
+                    .changed();
+            });
+        if changed {
+            self.preview = LiveFeedStyle::compile(&self.css, light);
+        }
+        match &self.preview {
+            Ok(style) => {
+                ui.label(RichText::new("Preview").color(TEXT_MUTED).size(11.0));
+                egui::Frame::new()
+                    .fill(feed_background(light))
+                    .inner_margin(Margin::same(8))
+                    .corner_radius(4)
+                    .show(ui, |ui| {
+                        ui.set_width(width - 16.0);
+                        paint_live_feed_row(ui, &self.example, style, None);
+                    });
+            }
+            Err(msg) => {
+                ui.colored_label(Color32::from_rgb(255, 150, 150), *msg);
+            }
+        }
+    }
+}
+
+fn feed_background(light: bool) -> Color32 {
+    if light {
+        Color32::from_rgb(244, 246, 249)
+    } else {
+        BG_STAGE
+    }
+}
+
 impl StudioLiteApp {
+    fn edit_feed_css(&mut self, ctx: &egui::Context) -> bool {
+        let Some(editor) = self.feed_css_editor.as_mut() else {
+            return false;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        let screen = ctx.screen_rect();
+        let light = self.profile.live_feed_settings.light_cards;
+        show_studio_modal(
+            ctx,
+            "live_feed_css",
+            "Live Feed · Custom CSS",
+            None,
+            (screen.width() - 24.0).min(470.0),
+            &mut open,
+            |ui, width| {
+                let editor_height = (screen.height() - 158.0).clamp(110.0, 308.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("feed_css_body")
+                    .min_scrolled_height(editor_height)
+                    .max_height(editor_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        editor.body(ui, width, light);
+                    });
+                modal_footer_sep(ui, width);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    apply = modal_primary_button(ui, "Apply", editor.preview.is_ok()).clicked();
+                    cancel = modal_secondary_button(ui, "Cancel").clicked();
+                });
+            },
+        );
+        if apply && let Ok(style) = editor.preview {
+            self.profile.live_feed_settings.feed_css = std::mem::take(&mut editor.css);
+            self.feed_style = style;
+        }
+        if !open || cancel || apply {
+            self.feed_css_editor = None;
+        }
+        apply
+    }
+
     pub(in crate::app) fn ui_live_feed_dock(&mut self, ctx: &egui::Context) {
         if !self.profile.show_live_feed {
             return;
@@ -620,6 +706,7 @@ impl StudioLiteApp {
                 if vp_ctx.input(|i| i.viewport().close_requested()) {
                     // Closing the detached window cleanly re-docks Live Feed into the main window
                     self.live_feed_popped_out = false;
+                    self.feed_css_editor = None;
                     self.live_feed_settings_open = false;
                     self.live_feed_applied_transparency = None;
                     self.live_feed_popout_icon_applied = false;
@@ -957,9 +1044,7 @@ impl StudioLiteApp {
                                     &mut self.profile.live_feed_settings.popout_clear_bg,
                                     RichText::new("Clear BG").size(10.5),
                                 )
-                                .on_hover_text(
-                                    "Hide empty background so only Live Feed cards float over windows",
-                                )
+                                .on_hover_text("Show only Live Feed messages over other windows")
                                 .changed()
                             {
                                 settings_changed = true;
@@ -972,7 +1057,7 @@ impl StudioLiteApp {
 
             // Scrollable live feed body (reserves bottom 40px for Host chat input bar)
             let feed_h = (ui.available_height() - 40.0).max(90.0);
-            let feed_settings = self.profile.live_feed_settings.clone();
+            let feed_settings = &self.profile.live_feed_settings;
             let clear_feed_bg =
                 is_popout && feed_settings.popout_transparent && feed_settings.popout_clear_bg;
             let feed_fill = if clear_feed_bg {
@@ -982,7 +1067,7 @@ impl StudioLiteApp {
                     POPOUT_COLORKEY_RGB[2],
                 )
             } else {
-                BG_STAGE
+                feed_background(feed_settings.light_cards)
             };
             let feed_stroke = if clear_feed_bg {
                 Stroke::NONE
@@ -998,14 +1083,12 @@ impl StudioLiteApp {
                     ui.set_min_size(Vec2::new((inner_w - 18.0).max(160.0), feed_h - 18.0));
                     ui.set_max_height(feed_h - 18.0);
 
-                    let matching_count = self
+                    if !self
                         .live_feed
                         .items
                         .iter()
-                        .filter(|it| feed_settings.matches(it.kind))
-                        .count();
-
-                    if matching_count == 0 {
+                        .any(|it| feed_settings.matches(it.kind))
+                    {
                         ui.centered_and_justified(|ui| {
                             let empty_txt = if self.is_live {
                                 "Waiting for activity..."
@@ -1052,12 +1135,7 @@ impl StudioLiteApp {
                                         }
                                         None
                                     };
-                                    paint_live_feed_row(
-                                        ui,
-                                        item,
-                                        feed_settings.light_cards,
-                                        avatar_tex,
-                                    );
+                                    paint_live_feed_row(ui, item, &self.feed_style, avatar_tex);
                                 }
                             });
                     }
@@ -1162,143 +1240,138 @@ impl StudioLiteApp {
                                     }
                                 });
                             });
-                            ui.separator();
-
-                            ui.label(RichText::new("Filter").color(TEXT_MUTED).size(10.5));
-                            egui::Frame::new()
-                                .fill(BG_STAGE)
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(5))
-                                .inner_margin(Margin::same(2))
+                            egui::ScrollArea::vertical()
+                                .id_salt("live_feed_preferences")
+                                .min_scrolled_height(
+                                    (ctx.screen_rect().height() - 138.0).clamp(105.0, 390.0),
+                                )
+                                .max_height((ctx.screen_rect().height() - 138.0).max(105.0))
+                                .auto_shrink([false, true])
                                 .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        let seg_w = ((pop_w - 38.0) / 4.0).floor().max(42.0);
-                                        for filter in LiveFeedFilter::ALL {
-                                            let active =
-                                                self.profile.live_feed_settings.filter == filter;
-                                            let btn = egui::Button::new(
-                                                RichText::new(filter.label()).size(10.5).color(
-                                                    if active {
-                                                        Color32::WHITE
+                                    ui.separator();
+                                    ui.label(RichText::new("Filter").color(TEXT_MUTED).size(10.5));
+                                    egui::Frame::new()
+                                        .fill(BG_STAGE)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::same(2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 2.0;
+                                                let seg_w =
+                                                    ((pop_w - 38.0) / 4.0).floor().max(42.0);
+                                                for filter in LiveFeedFilter::ALL {
+                                                    let active =
+                                                        self.profile.live_feed_settings.filter
+                                                            == filter;
+                                                    let btn = egui::Button::new(
+                                                        RichText::new(filter.label())
+                                                            .size(10.5)
+                                                            .color(if active {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            }),
+                                                    )
+                                                    .fill(if active {
+                                                        OBS_BLUE_SELECTED
                                                     } else {
-                                                        TEXT_MUTED
-                                                    },
-                                                ),
-                                            )
-                                            .fill(if active {
-                                                OBS_BLUE_SELECTED
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            })
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(4));
-                                            if ui.add_sized([seg_w, 22.0], btn).clicked() {
-                                                self.profile.live_feed_settings.filter = filter;
+                                                        Color32::TRANSPARENT
+                                                    })
+                                                    .stroke(Stroke::NONE)
+                                                    .corner_radius(CornerRadius::same(4));
+                                                    if ui.add_sized([seg_w, 22.0], btn).clicked() {
+                                                        self.profile.live_feed_settings.filter =
+                                                            filter;
+                                                        settings_changed = true;
+                                                    }
+                                                }
+                                            });
+                                        });
+
+                                    ui.label(
+                                        RichText::new("Show Events").color(TEXT_MUTED).size(10.5),
+                                    );
+                                    let s = &mut self.profile.live_feed_settings;
+                                    settings_changed |=
+                                        ui.checkbox(&mut s.show_chat, "Comments").changed();
+                                    settings_changed |=
+                                        ui.checkbox(&mut s.show_gifts, "Gifts").changed();
+                                    settings_changed |= ui
+                                        .checkbox(
+                                            &mut s.show_follows_shares,
+                                            "Follows, Shares & Subs",
+                                        )
+                                        .changed();
+                                    settings_changed |=
+                                        ui.checkbox(&mut s.show_likes, "Likes").changed();
+                                    settings_changed |=
+                                        ui.checkbox(&mut s.show_joins, "Joins").changed();
+
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Appearance")
+                                                .color(TEXT_MUTED)
+                                                .size(10.5),
+                                        );
+                                        for (label, light) in [("Dark", false), ("Light", true)] {
+                                            if ui
+                                                .selectable_value(&mut s.light_cards, light, label)
+                                                .changed()
+                                            {
+                                                self.feed_style =
+                                                    LiveFeedStyle::compile(&s.feed_css, light)
+                                                        .unwrap_or_else(|_| {
+                                                            LiveFeedStyle::standard(light)
+                                                        });
                                                 settings_changed = true;
                                             }
                                         }
                                     });
-                                });
-
-                            ui.label(RichText::new("Show Events").color(TEXT_MUTED).size(10.5));
-                            let s = &mut self.profile.live_feed_settings;
-                            settings_changed |= ui.checkbox(&mut s.show_chat, "Comments").changed();
-                            settings_changed |= ui.checkbox(&mut s.show_gifts, "Gifts").changed();
-                            settings_changed |= ui
-                                .checkbox(&mut s.show_follows_shares, "Follows, Shares & Subs")
-                                .changed();
-                            settings_changed |= ui.checkbox(&mut s.show_likes, "Likes").changed();
-                            settings_changed |= ui.checkbox(&mut s.show_joins, "Joins").changed();
-
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Card Theme").color(TEXT_MUTED).size(10.5));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    let is_light = self.profile.live_feed_settings.light_cards;
                                     if ui
                                         .add_sized(
-                                            [48.0, 22.0],
-                                            egui::Button::new(
-                                                RichText::new("Light").size(10.5).color(
-                                                    if is_light {
-                                                        Color32::WHITE
-                                                    } else {
-                                                        TEXT_MUTED
-                                                    },
-                                                ),
-                                            )
-                                            .fill(if is_light {
-                                                OBS_BLUE_SELECTED
-                                            } else {
-                                                BG_STAGE
-                                            })
-                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                            .corner_radius(CornerRadius::same(4)),
+                                            [ui.available_width(), 25.0],
+                                            egui::Button::new("Custom CSS..."),
                                         )
                                         .clicked()
                                     {
-                                        self.profile.live_feed_settings.light_cards = true;
-                                        settings_changed = true;
+                                        self.feed_css_editor = Some(FeedCssEditor::new(s));
+                                        close_pop = true;
                                     }
-                                    if ui
-                                        .add_sized(
-                                            [48.0, 22.0],
-                                            egui::Button::new(
-                                                RichText::new("Dark").size(10.5).color(
-                                                    if !is_light {
-                                                        Color32::WHITE
-                                                    } else {
-                                                        TEXT_MUTED
-                                                    },
-                                                ),
-                                            )
-                                            .fill(if !is_light {
-                                                OBS_BLUE_SELECTED
-                                            } else {
-                                                BG_STAGE
-                                            })
-                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                            .corner_radius(CornerRadius::same(4)),
+                                    settings_changed |= ui
+                                        .checkbox(
+                                            &mut self.profile.live_feed_settings.auto_scroll,
+                                            "Auto-scroll to latest",
                                         )
+                                        .changed();
+
+                                    ui.separator();
+                                    let clear_btn = egui::Button::new(
+                                        RichText::new("Clear Feed").size(11.0).color(
+                                            if has_items {
+                                                Color32::from_rgb(254, 202, 202)
+                                            } else {
+                                                TEXT_MUTED
+                                            },
+                                        ),
+                                    )
+                                    .fill(if has_items {
+                                        Color32::from_rgb(56, 22, 30)
+                                    } else {
+                                        BG_STAGE
+                                    })
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(5));
+                                    if ui
+                                        .add_enabled(has_items, clear_btn)
+                                        .on_hover_text("Clear messages in this panel")
                                         .clicked()
                                     {
-                                        self.profile.live_feed_settings.light_cards = false;
-                                        settings_changed = true;
+                                        clear_now = true;
+                                        close_pop = true;
                                     }
                                 });
-                            });
-                            settings_changed |= ui
-                                .checkbox(
-                                    &mut self.profile.live_feed_settings.auto_scroll,
-                                    "Auto-scroll to latest",
-                                )
-                                .changed();
-
-                            ui.separator();
-                            let clear_btn = egui::Button::new(
-                                RichText::new("Clear Feed").size(11.0).color(if has_items {
-                                    Color32::from_rgb(254, 202, 202)
-                                } else {
-                                    TEXT_MUTED
-                                }),
-                            )
-                            .fill(if has_items {
-                                Color32::from_rgb(56, 22, 30)
-                            } else {
-                                BG_STAGE
-                            })
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(5));
-                            if ui
-                                .add_enabled(has_items, clear_btn)
-                                .on_hover_text("Clear messages in this panel")
-                                .clicked()
-                            {
-                                clear_now = true;
-                                close_pop = true;
-                            }
                         });
                 });
 
@@ -1314,6 +1387,8 @@ impl StudioLiteApp {
                 self.live_feed_settings_open = false;
             }
         }
+
+        settings_changed |= self.edit_feed_css(ctx);
 
         if !avatars_to_fetch.is_empty()
             && let Some(client) = self.bridge.clone()

@@ -170,6 +170,22 @@ test('resolveAudioEncoder and resolveVideoEncoder resolve real 1.41.2 plugin nam
   assert.equal(qsvFallback.codecName, 'ByteVC0');
 });
 
+test('explicit H.264 encoders stay distinct and cannot silently switch to a different backend', () => {
+  const plugins = ['ByteVC0', 'H264_NVENC', 'H264_NVENC_EX'];
+  for (const name of plugins) {
+    assert.equal(resolveVideoEncoder(plugins, name).codecName, name);
+  }
+  assert.equal(resolveVideoEncoder(plugins, 'h264').codecName, 'H264_NVENC_EX');
+  assert.equal(resolveVideoEncoder(['ByteVC0'], 'h264').codecName, 'ByteVC0');
+  assert.equal(resolveVideoEncoder(['H264_NVENC'], 'H264_NVENC_EX').codecName, 'H264_NVENC');
+  assert.equal(resolveVideoEncoder(['H264_NVENC_EX'], 'H264_NVENC').codecName, 'H264_NVENC_EX');
+  for (const request of ['H264_NVENC_EX', 'NVENC', 'H264_AMF', 'QSV']) {
+    assert.throws(() => resolveVideoEncoder(['ByteVC0'], request), /unavailable/);
+  }
+  assert.throws(() => resolveVideoEncoder([], 'H264_NVENC'), /H264_NVENC.*unavailable/);
+  assert.throws(() => resolveVideoEncoder(['H264_NVENC'], 'ByteVC0'), /ByteVC0.*unavailable/);
+});
+
 test('normalizeStartStreamConfig and ls_rtmp.StartStream round-trip VideoCodec, AudioCodec, audioTrack=1, and SEI', (t) => {
   const protoPath = ensureProtoJsonPathOrSkip(t);
   if (!protoPath) return;
@@ -188,7 +204,6 @@ test('normalizeStartStreamConfig and ls_rtmp.StartStream round-trip VideoCodec, 
       width: 1080,
       height: 1920,
       fps: 60,
-      isPortrait: true,
       isGameTopic: false,
       streamConfig: {
         streamId: '2138196182345711700',
@@ -584,7 +599,7 @@ test('buildAudioSettingParam, buildFavCreateParam, buildRecordStreamConfig, and 
     mute: false,
     syncOffset: 120,
     downMixMono: true,
-    balanceing: -0.5,
+    balanceing: 0.25,
     monitorType: 3,
   });
   assert.equal(normalizeAudioMonitorType('monitor_only'), 2);
@@ -627,6 +642,9 @@ test('buildAudioSettingParam, buildFavCreateParam, buildRecordStreamConfig, and 
   assert.equal(decodedRec.reason, 1);
   assert.equal(decodedRec.streams[0].streamInfo.type, 2);
   assert.equal(decodedRec.streams[0].streamInfo.url, 'C:\\Videos\\out.mp4');
+  assert.equal(decodedRec.streams[0].videoCodec.codecName, 'H264_NVENC_EX');
+  assert.equal(decodedRec.streams[0].videoCodec.bitrate, 10000);
+  assert.equal(JSON.parse(decodedRec.streams[0].videoCodec.codecParamJson).preset, 'p2');
   assert.equal(decodedRec.streams[0].audioCodec.codecName, 'FDK_AAC');
 
   assert.equal(buildCanvasTransitionFilterPayload({ kind: 'cut', durationMs: 300 }), null);
@@ -636,6 +654,231 @@ test('buildAudioSettingParam, buildFavCreateParam, buildRecordStreamConfig, and 
   assert.equal(decodedFade.filterType, 1);
   assert.equal(decodedFade.canvasFilter.transitionFilter.transitionType, 4);
   assert.equal(Number(decodedFade.canvasFilter.transitionFilter.durationMs), 450);
+});
+
+test('recording a still without audio uses silent PCM, never a capture device, and rejects empty output', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-rec-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const outputPath = path.join(dir, 'still.mp4');
+  const state = { mediaSdkReady: true, activeCanvasId: 'canvas', activeVisualIds: [], audioChannelMap: new Map() };
+  const sources = new Set();
+  const streamEventListeners = new Set();
+  const handlers = require('../app/rpc/stream.js')({
+    state, path, fs, buildRecordStreamConfig, streamEventListeners,
+    enumerateMediaEncoders: async () => ({
+      videoEncoders: ['ByteVC0', 'H264_NVENC_EX', 'H264_NVENC'],
+      audioEncoders: ['FDK_AAC', 'FFMPEG_AAC'],
+    }),
+    initMediaSdk: async () => {}, waitForActiveVisualTextures: async () => {},
+    checkAllDynamicVisualsForSizeChanges: async () => {},
+    async callMediaSdk(method, p) {
+      switch (method) {
+        case 'ls_audio.CreatePCMAudio':
+          assert.equal(p.audioUniAttr.audioTrack, 1);
+          sources.add('pcm');
+          return { audioId: 'pcm' };
+        case 'ls_audio.UpdatePCM':
+          assert.ok(sources.has(p.audioId));
+          for (const channel of [p.buffer.bufferL, p.buffer.bufferR]) {
+            assert.equal(channel.length, p.captureParam.frames * 4);
+            assert.ok(channel.length && channel.every(value => value === 0));
+          }
+          return {};
+        case 'ls_audio.RemoveAudio': sources.delete(p.audioId); return {};
+        case 'ls_rtmp.StartStream':
+          assert.equal(sources.size, state.audioChannelMap.size ? 0 : 1);
+          assert.equal(p.streams[0].videoCodec.codecName, state.audioChannelMap.size ? 'ByteVC0' : 'H264_NVENC');
+          assert.equal(p.streams[0].audioCodec.codecName, 'FFMPEG_AAC');
+          fs.writeFileSync(outputPath, '');
+          return {};
+        case 'ls_rtmp.StopStream':
+          for (const notify of streamEventListeners) notify({ streamId: p.streamIds[0] }, { status: 'disconnected' });
+          return {};
+        default: assert.fail(`Unexpected recording input: ${method}`);
+      }
+    },
+  });
+  await assert.rejects(handlers['mediasdk.startRecording']({ outputDir: dir, outputPath }), /visible source/);
+  state.activeVisualIds.push('still');
+  await assert.rejects(
+    handlers['mediasdk.startRecording']({ outputDir: dir, outputPath, videoCodec: 'H264_AMF' }),
+    /H264_AMF.*unavailable/
+  );
+  for (const channel of [null, 'speaker']) {
+    if (channel) state.audioChannelMap.set(channel, { audioId: 'real' });
+    const videoCodec = channel ? 'ByteVC0' : 'H264_NVENC';
+    const result = await handlers['mediasdk.startRecording']({
+      outputDir: dir, outputPath, videoCodec, audioCodec: 'FFMPEG_AAC',
+    });
+    assert.equal(result.videoEncoder, videoCodec);
+    await assert.rejects(handlers['mediasdk.stopRecording'](), /No recording data/);
+    assert.equal(sources.size, 0);
+    assert.equal(state.isRecording, false);
+  }
+});
+
+test('default microphone replacement keeps a mixer mute even if the old endpoint vanished', async () => {
+  const entry = {
+    kind: 'mic', usesDefault: true, deviceId: 'old', audioId: 'input1', isLyrax: true,
+    lastChannel: { id: 'mic', kind: 'mic', device: { id: 'default' }, muted: false, volume: 0.7 },
+  };
+  const state = { mediaSdkReady: true, audioChannelMap: new Map([['mic', entry]]) };
+  const updates = [];
+  const audio = require('../app/rpc/audio.js')({
+    state,
+    async callMediaSdk(_method, { audioId, audioUniAttr }) {
+      if (audioId === 'input1') throw new Error('endpoint removed');
+      updates.push(audioUniAttr.settingParam);
+    },
+  });
+  await assert.rejects(
+    audio['mediasdk.updateAudioChannel']({ id: 'mic', muted: true, syncOffsetMs: 125 }),
+    /endpoint removed/
+  );
+  const [change] = detectDefaultAudioChanges(state.audioChannelMap, { id: 'usb' }, null);
+  const device = resolveAudioDeviceForChannel(entry.lastChannel, { defaultInput: change.newDevice });
+  assert.equal(device.deviceId, 'usb');
+  const creation = buildAudioSettingParam(entry.lastChannel);
+  assert.equal(creation.mute, true);
+  assert.equal(creation.volume, 0.7);
+  assert.equal(creation.syncOffset, 125);
+  entry.audioId = 'input2';
+  await audio['mediasdk.updateAudioChannel']({ id: 'mic', volume: 0.4 });
+  await audio['mediasdk.updateAudioChannel']({ id: 'mic', muted: false });
+  assert.deepEqual(updates[0], { ...creation, volume: 0.4 });
+  assert.deepEqual(updates[1], { mute: false });
+  assert.equal(buildAudioSettingParam(entry.lastChannel).mute, false);
+});
+
+test('microphone balance uses native center and fader changes leave timing, routing and DSP alone', async () => {
+  for (const [balance, expected] of [[undefined, 0.5], [0, 0.5], [-1, 0], [1, 1], [NaN, 0.5]]) {
+    assert.equal(buildAudioSettingParam({ balance }).balanceing, expected);
+  }
+  const entry = { audioId: 'a', kind: 'mic', isLyrax: true, lastChannel: { mono: true, ansOption: 2 } };
+  const state = { mediaSdkReady: true, audioChannelMap: new Map([['mic', entry]]) };
+  const updates = [];
+  const audio = require('../app/rpc/audio.js')({
+    state, async callMediaSdk(_, { audioUniAttr }) { updates.push(audioUniAttr); },
+  });
+  const set = params => audio['mediasdk.updateAudioChannel']({ id: 'mic', ...params });
+  await set({ syncOffsetMs: 180 });
+  await set({ syncOffsetMs: 180, mono: true, ansOption: 2 });
+  await set({ volume: 0.75 });
+  await set({ mono: false, ansOption: 0 });
+  assert.equal(updates[0].settingParam.balanceing, 0.5);
+  assert.equal(updates[0].settingParam.downMixMono, true);
+  assert.deepEqual(updates.slice(1), [
+    { settingParam: { volume: 0.75 } },
+    { settingParam: { downMixMono: false }, ansOption: 0 },
+  ]);
+});
+
+test('recorder waits for its own trailer even if LIVE disconnects first', async () => {
+  const streamEventListeners = new Set();
+  const state = { mediaSdkReady: true, isRecording: true, activeRecordStreamId: 'rec', activeRecordOutputPath: 'test.mp4' };
+  let closed = false;
+  const handlers = require('../app/rpc/stream.js')({
+    state, streamEventListeners, fs: { statSync: () => ({ size: closed ? 2048 : 48 }) },
+    async callMediaSdk() {
+      for (const notify of streamEventListeners) notify({ streamId: 'live' }, { status: 'disconnected' });
+      setImmediate(() => {
+        closed = true;
+        for (const notify of streamEventListeners) notify({ streamId: 'rec' }, { status: 'disconnected' });
+      });
+    },
+  });
+  const result = await handlers['mediasdk.stopRecording']();
+  assert.equal(result.stopped && closed, true);
+  assert.equal(streamEventListeners.size, 0);
+});
+
+test('a disconnect cannot turn nonempty partial recording bytes into a saved file', async () => {
+  const state = {
+    mediaSdkReady: true, isRecording: true, activeRecordStreamId: 'rec',
+    activeRecordOutputPath: 'partial.mp4',
+  };
+  const handlers = require('../app/rpc/stream.js')({
+    state,
+    streamEventListeners: new Set(),
+    fs: { statSync: () => ({ size: 1024 }) },
+    async callMediaSdk() {
+      state.mediaSdkReady = false;
+    },
+  });
+  await assert.rejects(handlers['mediasdk.stopRecording'](), /disconnected/);
+  assert.equal(state.isRecording, false);
+  state.mediaSdkReady = true;
+  await assert.rejects(handlers['mediasdk.stopRecording'](), /No active recording/);
+});
+
+test('an SDK disconnect rejects a pending stream start and its video confirmation together', async () => {
+  const streamEventListeners = new Set();
+  const state = { mediaSdkReady: true, audioChannelMap: new Map([['mic', {}]]) };
+  const handlers = require('../app/rpc/stream.js')({
+    state, streamEventListeners, resolveAudioEncoder, resolveVideoEncoder, normalizeStartStreamConfig,
+    initMediaSdk: async () => {}, elevateMediaProcessPriorities() {}, ensureCanvasReady: async () => {},
+    ensureHeadlessSharedTextureSurface: async () => {}, waitForActiveVisualTextures: async () => {},
+    checkAllDynamicVisualsForSizeChanges: async () => {}, captureGuard: { takeScreenChecks() {} },
+    enumerateMediaEncoders: async () => ({
+      audioEncoders: ['FDK_AAC'],
+      videoEncoders: ['ByteVC0', 'H264_NVENC_EX', 'H264_NVENC'],
+    }),
+    async callMediaSdk(method, params) {
+      if (method === 'ls_rtmp.SetStreamRoomID') return {};
+      assert.equal(method, 'ls_rtmp.StartStream');
+      assert.equal(params.streams[0].videoCodec.codecName, 'H264_NVENC');
+      state.mediaSdkReady = false;
+      state.activeStreamId = null;
+      for (const listener of streamEventListeners) {
+        listener({}, { status: 'error', errorMessage: 'SDK disconnected' });
+      }
+      throw new Error('RPC disconnected');
+    },
+  });
+  await assert.rejects(handlers['mediasdk.startStream']({
+    roomId: '123', videoCodecName: 'H264_NVENC',
+    streamConfig: {
+      streamId: '456', streamInfo: { url: 'rtmp://example.test/live' }, videoCodec: { codecName: 'ByteVC0' },
+    },
+  }), /disconnected/);
+  assert.equal(state.isStreaming, false);
+  assert.equal(streamEventListeners.size, 0);
+});
+
+test('shutdown finishes an in-flight room on its original host and retries only unconfirmed closure', async () => {
+  let notifyCreating;
+  let completeCreation;
+  const creating = new Promise(resolve => { notifyCreating = resolve; });
+  const state = { mediaSdkReady: true, webcastBaseUrl: 'https://webcast.tiktokv.com' };
+  const requests = [];
+  const handlers = require('../app/rpc/stream.js')({
+    state, buildCreateRoomTopicParams, liveIm: { stop() {} },
+    syncSessionCookiesAcrossDomains: async () => {},
+    async ttFetchJson(url, options) {
+      if (url.endsWith('/create_info/')) return { status_code: 0, data: {} };
+      if (url.endsWith('/create/')) {
+        return new Promise(resolve => {
+          completeCreation = resolve;
+          notifyCreating();
+        });
+      }
+      requests.push([url, options.body]);
+      return { status_code: requests.length === 1 ? 500 : 0 };
+    },
+  });
+  const opening = handlers['webcast.createRoom']({ title: 'Test' });
+  await creating;
+  state.shuttingDown = true;
+  const closing = handlers['webcast.finishRoom']();
+  const alsoClosing = handlers['webcast.finishRoom']();
+  completeCreation({ status_code: 0, data: { id_str: '7123456789012345678' } });
+  await opening;
+  await Promise.all([closing, alsoClosing].map(result => assert.rejects(result, /did not confirm/)));
+  state.webcastBaseUrl = 'https://changed.example.test';
+  await handlers['webcast.finishRoom']();
+  await handlers['webcast.finishRoom']();
+  const close = ['https://webcast.tiktokv.com/webcast/room/ping/anchor/', 'room_id=7123456789012345678&status=4'];
+  assert.deepEqual(requests, [close, close]);
 });
 
 test('detectDefaultAudioChanges detects Windows default input/output switches while preserving explicit devices', () => {

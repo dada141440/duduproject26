@@ -19,7 +19,6 @@ module.exports = function createStreamRpcHandlers(ctx) {
     https,
     initMediaSdk,
     liveIm,
-    normalizeEnumeratedAudioEncoders,
     normalizeStartStreamConfig,
     os,
     parseGameTagsResponse,
@@ -33,6 +32,93 @@ module.exports = function createStreamRpcHandlers(ctx) {
     ttFetchJson,
     waitForActiveVisualTextures,
   } = ctx;
+
+  // The room exists before StartStream confirms video and survives RTMP resyncs.
+  // Keep its owner here so a lost parent or SDK can still finish it.
+  let creatingRoom = null;
+  let activeRoom = null;
+  let finishingRoom = null;
+
+  function trackRoomCreation(create) {
+    return async params => {
+      if (creatingRoom || finishingRoom || state.shuttingDown || !state.mediaSdkReady) {
+        throw new Error('The streaming engine is not ready to create a room.');
+      }
+      if (activeRoom) {
+        throw new Error('The previous LIVE room has not been closed.');
+      }
+      creatingRoom = create(params);
+      try {
+        const response = await creatingRoom;
+        if (response?.status_code === 0) {
+          const id = String(response.data?.id_str || '').trim();
+          if (!id) throw new Error('TikTok did not return a LIVE room ID.');
+          activeRoom = { id, host: state.webcastBaseUrl };
+        }
+        return response;
+      } finally {
+        creatingRoom = null;
+      }
+    };
+  }
+
+  async function finishRoom({ roomId } = {}) {
+    if (creatingRoom) await creatingRoom;
+    if (activeRoom && roomId && String(roomId) !== activeRoom.id) {
+      throw new Error('LIVE room ID changed.');
+    }
+    if (finishingRoom) return finishingRoom;
+    liveIm.stop();
+    if (!activeRoom) return { skipped: true };
+    const form = new URLSearchParams({ room_id: activeRoom.id, status: '4' });
+    finishingRoom = ttFetchJson(`${activeRoom.host}/webcast/room/ping/anchor/`, {
+      method: 'POST',
+      timeoutMs: 5000,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+      body: form.toString(),
+    }).then(response => {
+      if (response?.status_code !== 0) {
+        throw new Error('TikTok did not confirm the end of the LIVE room.');
+      }
+      activeRoom = null;
+      return response;
+    });
+    try {
+      return await finishingRoom;
+    } finally {
+      finishingRoom = null;
+    }
+  }
+
+  function requireMediaSdk() {
+    if (!state.mediaSdkReady || state.shuttingDown) {
+      throw new Error('Media engine disconnected. Restart Studio Lite.');
+    }
+  }
+
+  async function releaseRecordingAudio() {
+    const audioId = state.recordingPcmId;
+    state.recordingPcmId = null;
+    if (audioId) await callMediaSdk('ls_audio.RemoveAudio', { audioId });
+  }
+
+  // The recording muxer waits for track 1 before flushing video. Use the
+  // SDK's planar PCM input (1.41.2 sound effects), never a user's mic.
+  async function createRecordingAudio() {
+    if (state.audioChannelMap.size) return;
+    const { audioId } = await callMediaSdk('ls_audio.CreatePCMAudio', {
+      audioUniAttr: { type: 3, audioTrack: 1, settingParam: { monitorType: 1 }, captureParam: {} },
+    });
+    if (!audioId || audioId === '0') throw new Error('Could not create the silent recording track.');
+    state.recordingPcmId = audioId;
+    const frames = 4800;
+    const silence = Buffer.alloc(frames * Float32Array.BYTES_PER_ELEMENT);
+    await callMediaSdk('ls_audio.UpdatePCM', {
+      audioId,
+      captureParam: { samplePerSec: 48000, frames, channels: 2, audioFormat: 8, channelLayout: 2, planes: 2 },
+      buffer: { bufferL: silence, bufferR: silence },
+    });
+  }
 
   return {
   'bridge.ping': async () => ({
@@ -97,7 +183,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
   },
 
   // Exact port of getCreateRoomParams (H in 30186.09d686bd.js) + sr() (/webcast/room/create/ in 8504.a255e9e0.js)
-  'webcast.createRoom': async (params) => {
+  'webcast.createRoom': trackRoomCreation(async (params) => {
     await syncSessionCookiesAcrossDomains().catch(() => {});
 
     const hostCandidates = Array.from(
@@ -154,6 +240,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
     const bodyStr = form.toString();
     let lastResp = null;
     for (const host of Array.from(new Set([activeHost, ...hostCandidates]))) {
+      requireMediaSdk();
       try {
         const resp = await ttFetchJson(`${host}/webcast/room/create/`, {
           method: 'POST',
@@ -170,7 +257,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
       }
     }
     return lastResp || { status_code: -1, data: { message: 'No response from Webcast server' } };
-  },
+  }),
 
   'webcast.pingAnchor': async (params) => {
     const form = new URLSearchParams();
@@ -184,33 +271,18 @@ module.exports = function createStreamRpcHandlers(ctx) {
     });
   },
 
-  'webcast.finishRoom': async (params) => {
-    liveIm.stop();
-    const form = new URLSearchParams();
-    form.set('room_id', String(params.roomId || ''));
-    form.set('status', '4');
-    return ttFetchJson(`${state.webcastBaseUrl}/webcast/room/ping/anchor/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-      body: form.toString(),
-    });
-  },
+  'webcast.finishRoom': finishRoom,
 
   'mediasdk.init': async (params) => initMediaSdk(params),
 
   // Real local file recording via MediaSDK STREAM_RECORD_FFMPEG (2) + START_RECORD (1)
   'mediasdk.startRecording': async (params = {}) => {
     await initMediaSdk();
-    if (!state.activeCanvasId) {
+    if (!state.activeCanvasId || !state.activeVisualIds.length) {
       throw new Error('Add at least one visible source before recording');
     }
     if (state.activeRecordStreamId) {
-      await callMediaSdk('ls_rtmp.StopStream', {
-        streamIds: [String(state.activeRecordStreamId)],
-        reason: 2, // STOP_NORMAL
-      }).catch(() => {});
-      state.activeRecordStreamId = null;
-      state.isRecording = false;
+      throw new Error('A recording is already active.');
     }
 
     const outDir = String(
@@ -228,14 +300,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
     const outputPath = String(params.outputPath || path.join(outDir, `recording_${stamp}.${ext}`));
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
 
-    const [vEncResp, aEncResp] = await Promise.all([
-      callMediaSdk('ls_layout.EnumVideoENC', {}).catch(() => ({ videoENCs: [] })),
-      callMediaSdk('ls_layout.EnumAudioENC', {}).catch(() => ({ codecNames: [] })),
-    ]);
-    const availVideo = (vEncResp && Array.isArray(vEncResp.videoENCs) && vEncResp.videoENCs) || [];
-    const availAudio = normalizeEnumeratedAudioEncoders(
-      (aEncResp && Array.isArray(aEncResp.codecNames) && aEncResp.codecNames) || []
-    );
+    const { videoEncoders, audioEncoders } = await enumerateMediaEncoders();
 
     const built = buildRecordStreamConfig({
       streamId: `rec_${Date.now()}`,
@@ -246,16 +311,25 @@ module.exports = function createStreamRpcHandlers(ctx) {
       audioBitrateKbps: Number(params.audioBitrateKbps) || 160,
       preferredVideoCodec: params.videoCodec || '',
       preferredAudioCodec: params.audioCodec || 'FDK_AAC',
-      availableVideoEncoders: availVideo,
-      availableAudioEncoders: availAudio,
+      availableVideoEncoders: videoEncoders,
+      availableAudioEncoders: audioEncoders,
     });
 
     await waitForActiveVisualTextures(300, 700).catch(() => {});
     await checkAllDynamicVisualsForSizeChanges({ forceRefresh: true }).catch(() => {});
-    await callMediaSdk('ls_rtmp.StartStream', {
-      streams: [built.streamConfig],
-      reason: 1, // START_RECORD
-    });
+    try {
+      requireMediaSdk();
+      await createRecordingAudio();
+      requireMediaSdk();
+      await callMediaSdk('ls_rtmp.StartStream', {
+        streams: [built.streamConfig],
+        reason: 1, // START_RECORD
+      });
+      requireMediaSdk();
+    } catch (err) {
+      await releaseRecordingAudio();
+      throw err;
+    }
 
     state.activeRecordStreamId = built.streamConfig.streamId;
     state.activeRecordOutputPath = outputPath;
@@ -274,14 +348,42 @@ module.exports = function createStreamRpcHandlers(ctx) {
   'mediasdk.stopRecording': async () => {
     const sid = String(state.activeRecordStreamId || '');
     const outputPath = state.activeRecordOutputPath || '';
-    state.activeRecordStreamId = null;
-    state.isRecording = false;
-    state.recordStartedAtMs = 0;
-    if (state.mediaSdkReady && sid) {
+    requireMediaSdk();
+    if (!sid || !outputPath || state.stoppingRecording) throw new Error('No active recording to finalize.');
+    state.stoppingRecording = true;
+    // StopStream acknowledges while FFmpeg still owns the file. Wait for
+    // this recorder's trailer before releasing audio or exiting the app.
+    let finish;
+    const closed = new Promise(resolve => { finish = resolve; });
+    const onStop = (evt, classified) => {
+      if (evt.streamId !== sid && state.mediaSdkReady) return;
+      if (classified.status === 'disconnected') finish(null);
+      if (classified.status === 'error') finish(classified.errorMessage || 'Recording failed.');
+    };
+    streamEventListeners.add(onStop);
+    let timeout;
+    try {
       await callMediaSdk('ls_rtmp.StopStream', {
         streamIds: [sid],
         reason: 2, // STOP_NORMAL
-      }).catch(() => {});
+      });
+      requireMediaSdk();
+      timeout = setTimeout(() => finish('Timed out waiting for the recording to close.'), 4500);
+      const failure = await closed;
+      if (failure) throw new Error(failure);
+    } finally {
+      clearTimeout(timeout);
+      streamEventListeners.delete(onStop);
+      state.activeRecordStreamId = null;
+      state.activeRecordOutputPath = '';
+      state.isRecording = false;
+      state.stoppingRecording = false;
+      state.recordStartedAtMs = 0;
+      await releaseRecordingAudio();
+    }
+    requireMediaSdk();
+    if (!fs.statSync(outputPath, { throwIfNoEntry: false })?.size) {
+      throw new Error('No recording data was written. Check the source and output folder.');
     }
     return { stopped: true, outputPath };
   },
@@ -341,9 +443,8 @@ module.exports = function createStreamRpcHandlers(ctx) {
     const width = Number(params.width) || state.canvasWidth || 1920;
     const height = Number(params.height) || state.canvasHeight || 1080;
     const fps = Number(params.fps) || state.canvasFps || 60;
-    const isPortrait =
-      typeof params.isPortrait === 'boolean' ? params.isPortrait : height > width;
-    const layoutMode = isPortrait ? 1 : 0;
+    // Match syncObsScene: switching modes here would discard the preflighted visuals.
+    const layoutMode = height > width ? 1 : 0;
 
     await initMediaSdk({ width, height, fps });
     elevateMediaProcessPriorities();
@@ -438,7 +539,6 @@ module.exports = function createStreamRpcHandlers(ctx) {
         width,
         height,
         fps,
-        isPortrait,
         streamConfig: rawCfg,
       },
       resolvedVideo,
@@ -464,8 +564,10 @@ module.exports = function createStreamRpcHandlers(ctx) {
       await callMediaSdk('ls_rtmp.SetStreamRoomID', { roomId }).catch(() => {});
     }
 
+    requireMediaSdk();
     state.activeStreamId = streamId;
     state.isStreaming = false;
+    ctx.captureGuard.takeScreenChecks();
     state.lastStreamError = null;
     state.lastStreamEvent = null;
     state.seiSentForStreamId = null;
@@ -474,6 +576,8 @@ module.exports = function createStreamRpcHandlers(ctx) {
 
     await waitForActiveVisualTextures(250, 650).catch(() => {});
     await checkAllDynamicVisualsForSizeChanges({ forceRefresh: true }).catch(() => {});
+    requireMediaSdk();
+    if (state.activeStreamId !== streamId) throw new Error('Stream start was cancelled.');
     const waitTimeoutMs = Math.max(3000, Number(params.confirmTimeoutMs) || 12000);
 
     let cleanupWait = () => {};
@@ -580,17 +684,24 @@ module.exports = function createStreamRpcHandlers(ctx) {
     });
 
     try {
-      await callMediaSdk('ls_rtmp.StartStream', {
-        streams: [streamCfg],
-        reason: 0, // START_STREAM
-      });
-      startPollLoop();
-      await confirmationPromise;
-
+      // A disconnect can reject both the RPC and its event listener in the same callback.
+      await Promise.all([
+        callMediaSdk('ls_rtmp.StartStream', {
+          streams: [streamCfg],
+          reason: 0, // START_STREAM
+        }).then(startPollLoop),
+        confirmationPromise,
+      ]);
+      requireMediaSdk();
+      if (state.activeStreamId !== streamId) throw new Error('Stream start was cancelled.');
       state.isStreaming = true;
       if (state.seiSentForStreamId !== streamId) {
         state.seiSentForStreamId = streamId;
         await pushLiveStudioSei(width, height);
+      }
+      requireMediaSdk();
+      if (state.activeStreamId !== streamId || !state.isStreaming) {
+        throw new Error(state.lastStreamError || 'Stream stopped during startup.');
       }
 
       return {
@@ -603,6 +714,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
       };
     } catch (err) {
       cleanupWait();
+      if (!state.mediaSdkReady || state.activeStreamId !== streamId) throw err;
       const errMsg = err instanceof Error ? err.message : String(err);
       state.isStreaming = false;
       state.lastStreamError = errMsg;
@@ -623,12 +735,14 @@ module.exports = function createStreamRpcHandlers(ctx) {
     state.isStreaming = false;
     state.activeStreamId = null;
     state.seiSentForStreamId = null;
-    if (!state.mediaSdkReady || !sid) return { stopped: true };
+    requireMediaSdk();
+    if (!sid) throw new Error('No active stream to stop.');
     const res = await callMediaSdk('ls_rtmp.StopStream', {
       streamIds: [sid],
       reason: 2, // STOP_NORMAL
     });
     await callMediaSdk('ls_rtmp.SetStreamRoomID', { roomId: '' }).catch(() => {});
+    requireMediaSdk();
     return { stopped: true, sdkResult: res };
   },
 
@@ -666,8 +780,9 @@ module.exports = function createStreamRpcHandlers(ctx) {
       sid ? callMediaSdk('ls_rtmp.GetActiveStatistic', { streamId: sid }).catch(() => ({})) : {},
       sid ? callMediaSdk('ls_rtmp.IsStreamInProcess', { streamId: sid }).catch(() => null) : null,
     ]);
+    requireMediaSdk();
     let isStreaming = false;
-    if (sid) {
+    if (sid && sid === state.activeStreamId) {
       if (inProc && typeof inProc.isStreaming === 'boolean') {
         isStreaming = inProc.isStreaming;
         state.isStreaming = isStreaming;
@@ -675,10 +790,12 @@ module.exports = function createStreamRpcHandlers(ctx) {
         isStreaming = Boolean(state.isStreaming);
       }
     }
+    const screenChecks = ctx.captureGuard.takeScreenChecks();
     if (isStreaming) ctx.captureGuard.monitor();
     return {
       ready: true,
       isStreaming,
+      screenChecks,
       lastStreamError: state.lastStreamError || null,
       videoEncoder: state.activeVideoEncoder || null,
       audioEncoder: state.activeAudioEncoder || null,

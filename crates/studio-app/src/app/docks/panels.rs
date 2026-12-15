@@ -251,18 +251,28 @@ impl StudioLiteApp {
                             &format!("Drops {}", self.telemetry_drops),
                             drop_col,
                         );
-                        let shown_kbps = if self.is_live && self.telemetry_bitrate_kbps > 0.0 {
-                            self.telemetry_bitrate_kbps.round() as i32
-                        } else {
-                            self.profile.bitrate_kbps
-                        };
-                        paint_telemetry_pill(ui, &format!("{shown_kbps} kbps"), TEXT_SECONDARY);
-                        let shown_fps = if self.is_live && self.telemetry_fps > 0.0 {
-                            self.telemetry_fps
-                        } else {
-                            self.profile.fps as f64
-                        };
-                        paint_telemetry_pill(ui, &format!("{shown_fps:.1} FPS"), TEXT_PRIMARY);
+                        paint_telemetry_pill(
+                            ui,
+                            &format!(
+                                "Target {} kbps · {} FPS",
+                                self.profile.bitrate_kbps, self.profile.fps
+                            ),
+                            TEXT_SECONDARY,
+                        );
+                        if self.is_live {
+                            if self.health_ticks == 0 {
+                                paint_telemetry_pill(ui, "Awaiting stats", TEXT_SECONDARY);
+                            } else {
+                                paint_telemetry_pill(
+                                    ui,
+                                    &format!(
+                                        "{:.0} kbps · {:.1} FPS",
+                                        self.telemetry_bitrate_kbps, self.telemetry_fps
+                                    ),
+                                    TEXT_PRIMARY,
+                                );
+                            }
+                        }
                         if let Some(sync_msg) = &self.stream_sync_status {
                             paint_telemetry_pill(ui, sync_msg, STATE_AMBER);
                         } else if self.is_live && self.telemetry_delay_ms >= 800 {
@@ -412,7 +422,38 @@ impl StudioLiteApp {
             );
         });
 
-        let header_line_y = inner_rect.min.y + 22.0;
+        let header_line_y = inner_rect.min.y + 51.0;
+        let wide = inner_rect.width() >= 156.0;
+        let tab_width = (inner_rect.width() - 4.0) * 0.5;
+        for (portrait, title, ratio) in [(false, "Landscape", "16:9"), (true, "Portrait", "9:16")] {
+            let active = self.profile.is_portrait == portrait;
+            let enabled = self.can_resize_canvas();
+            let x = inner_rect.left() + if portrait { tab_width + 4.0 } else { 0.0 };
+            let rect = Rect::from_min_size(
+                Pos2::new(x, inner_rect.top() + 22.0),
+                Vec2::new(tab_width, 24.0),
+            );
+            let label = if wide { title } else { ratio };
+            let mut tab = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            if !enabled {
+                tab.disable();
+            }
+            let response = tab
+                .put(
+                    rect,
+                    egui::Button::new(RichText::new(label).size(11.5)).selected(active),
+                )
+                .on_hover_text(format!(
+                    "{title} ({ratio}) — separate scenes and resolution"
+                ))
+                .on_disabled_hover_text(
+                    "Stop streaming or recording and wait for pending tasks to finish.",
+                );
+            if response.clicked() && !active {
+                let (width, height) = self.profile.alternate_size();
+                self.switch_scene_mode(width, height);
+            }
+        }
         let footer_line_y = (inner_rect.max.y - 32.0).max(header_line_y + 36.0);
         ui.painter().line_segment(
             [
@@ -447,7 +488,7 @@ impl StudioLiteApp {
                 .layout(Layout::top_down(Align::LEFT)),
         );
         egui::ScrollArea::vertical()
-            .id_salt("obs_scenes_scroll")
+            .id_salt(("obs_scenes_scroll", self.profile.is_portrait))
             .max_height(body_rect.height())
             .show(&mut body_ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -563,28 +604,11 @@ impl StudioLiteApp {
             }
             self.scene_rename_idx = None;
         }
-        if let Some(idx) = duplicate_idx
-            && let Some(src) = self.profile.scenes.get(idx).cloned()
-        {
-            let mut cloned = src;
-            cloned.id = next_unique_id("scene");
-            cloned.name = format!("{} Copy", cloned.name);
-            for l in &mut cloned.layers {
-                l.id = next_unique_id("layer");
-            }
-            self.profile.scenes.push(cloned);
-            self.profile.active_scene_idx = self.profile.scenes.len() - 1;
-            self.selected_layer_id = self.active_scene().layers.last().map(|l| l.id.clone());
-            self.mark_scene_dirty();
+        if let Some(idx) = duplicate_idx {
+            self.duplicate_scene(idx);
         }
         if let Some((idx, delta)) = move_dir {
-            let target = (idx as isize + delta) as usize;
-            if move_item(&mut self.profile.scenes, idx, target) {
-                if self.profile.active_scene_idx == idx {
-                    self.profile.active_scene_idx = target;
-                }
-                self.save_profile();
-            }
+            self.move_scene(idx, (idx as isize + delta) as usize);
         }
         if let Some(idx) = remove_idx {
             self.pending_confirm = Some(ConfirmAction::RemoveScene(idx));
@@ -638,10 +662,8 @@ impl StudioLiteApp {
         )
         .clicked()
             && cur_idx > 0
-            && move_item(&mut self.profile.scenes, cur_idx, cur_idx - 1)
         {
-            self.profile.active_scene_idx -= 1;
-            self.save_profile();
+            self.move_scene(cur_idx, cur_idx - 1);
         }
         let can_down = cur_idx + 1 < self.profile.scenes.len();
         if icon_button(
@@ -654,10 +676,8 @@ impl StudioLiteApp {
         )
         .clicked()
             && can_down
-            && move_item(&mut self.profile.scenes, cur_idx, cur_idx + 1)
         {
-            self.profile.active_scene_idx += 1;
-            self.save_profile();
+            self.move_scene(cur_idx, cur_idx + 1);
         }
         footer_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.available_width() < 50.0 {

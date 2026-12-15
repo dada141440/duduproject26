@@ -1,11 +1,13 @@
 'use strict';
 
+const visuals = require('../runtime/visual_sources.js');
+const capture = require('../runtime/audio_capture.js');
+
 module.exports = function createSceneRpcHandlers(ctx) {
   const {
     analyzeBitmapPixels,
     app,
     applyLayoutCanvasViewport,
-    buildAudioSettingParam,
     buildSceneLayerSignature,
     buildVisualUniAttrForEntry,
     callMediaSdk,
@@ -28,6 +30,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     initMediaSdk,
     isDefaultAudioDeviceId,
     isProcessPidAlive,
+    layoutCanvasId,
     mergeCaptureWindows,
     nativeImage,
     normalizeAecOption,
@@ -39,7 +42,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     resolveAppAudioTarget,
     resolveAudioDeviceForChannel,
     resolveLiveWindowParam,
-    scheduleGameHookFallback,
+    scheduleWindowFallback,
     sendEvent,
     shouldUseMediaSdkSceneTransition,
     state,
@@ -57,7 +60,26 @@ module.exports = function createSceneRpcHandlers(ctx) {
     });
   };
 
+  // Use the same sources for detection and attachment. Some OpenGL/SDL
+  // windows only appear in the native Windows picker, not in EnumGames.
+  async function windowLists(nativeWindows) {
+    const [windows, games] = await Promise.all([
+      callMediaSdk('ls_window.EnumWindows', { includeMinimized: true, showIcon: false })
+        .catch(() => null),
+      callMediaSdk('ls_game.EnumGames', { showIcon: false }).catch(() => null),
+    ]);
+    const liveWindowList = windows?.windowParams || [];
+    const liveGameList = games?.gameParams || [];
+    return { liveWindowList, liveGameList,
+      combinedWindows: [...liveGameList, ...liveWindowList, ...(nativeWindows || [])] };
+  }
+
   return {
+  'mediasdk.probeWindows': async ({ waitingWindows, nativeWindows }) => {
+    const { combinedWindows } = await windowLists(nativeWindows);
+    return { found: waitingWindows.some(w => resolveLiveWindowParam(w.payload, combinedWindows).matchedLive) };
+  },
+
   'mediasdk.listSources': async () => {
     await initMediaSdk();
     const [
@@ -72,6 +94,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
       defOut,
       appAudiosRaw,
       appAudioSupportRes,
+      bonjourInstalled,
     ] = await Promise.all([
       callMediaSdk('ls_monitor.EnumMonitors', {}).catch(() => ({ monitorParam: [] })),
       callMediaSdk('ls_game.EnumGames', { showIcon: false }).catch(() => ({ gameParams: [] })),
@@ -87,6 +110,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
       callMediaSdk('ls_audio.GetDefaultOutput', {}).catch(() => null),
       callMediaSdk('ls_audio.EnumAppAudio', {}).catch(() => ({ audioDevices: [] })),
       callMediaSdk('ls_audio.SystemSupportAppAudio', {}).catch(() => ({ support: false })),
+      fs.existsSync(path.resolve(__dirname, '../../../.mobile_cast_installed'))
+        ? visuals.checkBonjour(callMediaSdk).catch(() => null)
+        : null,
     ]);
 
     const { audioEncoders, videoEncoders } = encoders;
@@ -133,6 +159,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
       defaultMicId,
       defaultSpeakerId,
       appAudioSupported,
+      bonjourInstalled,
       videoEncoders,
       audioEncoders,
       bridgePid: process.pid,
@@ -192,46 +219,42 @@ module.exports = function createSceneRpcHandlers(ctx) {
       const sc = await callMediaSdk('ls_layout.CreateScene', {
         sceneInfo: { layoutMode, sceneId: nextSdkSceneId },
       }).catch(() => null);
-      if (sc && Array.isArray(sc.canvasIds) && sc.canvasIds.length > 0) {
+      const newCanvasId = layoutCanvasId(sc, layoutMode);
+      if (newCanvasId) {
         const newSceneId = sc.sceneId ? String(sc.sceneId) : nextSdkSceneId;
-        const newCanvasId = sc.canvasIds[0];
         const filterId = await ensureCanvasTransitionFilter(state.activeTransitionConfig, [
           oldCanvasId,
           newCanvasId,
         ]);
 
-        // Release exclusive hardware camera devices from outgoing scene if also needed in incoming scene
+        // The outgoing and incoming canvases cannot own the same camera or CastMate service.
+        const incomingCast = desiredLayers.some(l => l.kind === 'mobile_cast');
         const incomingCameraKeys = new Set(
           desiredLayers
             .filter((l) => String(l.kind || '').trim().toLowerCase() === 'camera')
             .map((l) => String(l.sourceKey || ''))
         );
         const retainedOldEntries = [];
-        const releaseOldCameraIds = [];
+        const releaseOldIds = [];
         for (const [cid, entry] of state.visualLayerMap.entries()) {
-          if (entry.kind === 'camera' && incomingCameraKeys.has(String(entry.layer?.sourceKey || ''))) {
+          if ((entry.kind === 'mobile_cast' && incomingCast) ||
+              (entry.kind === 'camera' && incomingCameraKeys.has(String(entry.layer?.sourceKey || '')))) {
             clearVisualResyncTimer(entry.visualId);
-            await destroyEntryVisualFilters(entry).catch(() => {
-              // Best-effort cleanup of outgoing camera filters during scene transition.
-            });
-            releaseOldCameraIds.push(entry.visualId);
+            await destroyEntryVisualFilters(entry).catch(() => {});
+            releaseOldIds.push(entry.visualId);
             state.visualRuntimeState.delete(entry.visualId);
           } else {
             retainedOldEntries.push([cid, entry]);
           }
         }
-        if (releaseOldCameraIds.length > 0) {
+        if (releaseOldIds.length > 0) {
           await callMediaSdk('ls_canvas.RemoveLayers', {
             canvasId: oldCanvasId,
-            layerIds: releaseOldCameraIds,
-          }).catch(() => {
-            // Best-effort cleanup: outgoing camera layers may already be detached.
-          });
+            layerIds: releaseOldIds,
+          }).catch(() => {});
           await callMediaSdk('ls_visual.Remove', {
-            visualIds: releaseOldCameraIds,
-          }).catch(() => {
-            // Best-effort cleanup: outgoing camera visuals may already be removed.
-          });
+            visualIds: releaseOldIds,
+          }).catch(() => {});
         }
 
         state.activeSceneId = newSceneId;
@@ -333,8 +356,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
 
     const [
       enumMonResp,
-      enumWinResp,
-      enumGameResp,
+      { liveWindowList, liveGameList, combinedWindows },
       enumAppAudioResp,
       defInResp,
       defOutResp,
@@ -342,15 +364,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
       needsMonitors
         ? callMediaSdk('ls_monitor.EnumMonitors', {}).catch(() => ({ monitorParam: [] }))
         : Promise.resolve({ monitorParam: [] }),
-      needsWindows
-        ? callMediaSdk('ls_window.EnumWindows', {
-            includeMinimized: true,
-            showIcon: false,
-          }).catch(() => ({ windowParams: [] }))
-        : Promise.resolve({ windowParams: [] }),
-      needsWindows
-        ? callMediaSdk('ls_game.EnumGames', { showIcon: false }).catch(() => ({ gameParams: [] }))
-        : Promise.resolve({ gameParams: [] }),
+      needsWindows ? windowLists(params.nativeWindows) : { combinedWindows: [] },
       hasAppAudio
         ? callMediaSdk('ls_audio.EnumAppAudio', {}).catch(() => ({ audioDevices: [] }))
         : Promise.resolve({ audioDevices: [] }),
@@ -362,28 +376,19 @@ module.exports = function createSceneRpcHandlers(ctx) {
         : Promise.resolve(null),
     ]);
 
-    const liveWindowList =
-      enumWinResp && Array.isArray(enumWinResp.windowParams) ? enumWinResp.windowParams : [];
-    const liveGameList =
-      enumGameResp && Array.isArray(enumGameResp.gameParams) ? enumGameResp.gameParams : [];
-
-    const combinedWindows = [];
-    const seenHwnds = new Set();
-    for (const w of [...liveWindowList, ...liveGameList]) {
-      if (!w) continue;
-      const key = String(w.hwnd || '');
-      if (key && seenHwnds.has(key)) continue;
-      if (key) seenHwnds.add(key);
-      combinedWindows.push(w);
-    }
+    const waitingWindows = [];
     const liveSources = {
       monitors: enumMonResp && Array.isArray(enumMonResp.monitorParam) ? enumMonResp.monitorParam : [],
-      windows: combinedWindows,
     };
 
     // 2. Create or update each layer in Z-order (bottom to top)
     const orderedVisualIds = [];
     const newlyAddedVisuals = [];
+    const sourceFailures = new Map();
+    const sourceFailed = (layer, err) => {
+      sourceFailures.set(String(layer.id), new Error(`${layer.name || layer.kind}: ${err.message || err}`));
+      warnScene('createVisual', err, { layerId: String(layer.id) });
+    };
 
     for (const layer of desiredLayers) {
       const clientId = String(layer.id);
@@ -391,7 +396,13 @@ module.exports = function createSceneRpcHandlers(ctx) {
       const sig = buildSceneLayerSignature(layer);
 
       let existing = state.visualLayerMap.get(clientId);
-      if (existing && existing.signature !== sig) {
+      const target = normKind === 'game' || normKind === 'window'
+        ? resolveLiveWindowParam(layer.payload, combinedWindows) : null;
+      const unavailable = target && !target.matchedLive;
+      const reopened = existing && target?.matchedLive &&
+        (String(existing.windowParam?.hwnd) !== String(target.windowParam.hwnd) ||
+         String(existing.windowParam?.pid) !== String(target.windowParam.pid));
+      if (existing && (existing.signature !== sig || unavailable || reopened)) {
         clearGameFallbackTimer(clientId);
         clearVisualResyncTimer(existing.visualId);
         await destroyEntryVisualFilters(existing);
@@ -412,12 +423,26 @@ module.exports = function createSceneRpcHandlers(ctx) {
         existing = null;
       }
 
+      if (unavailable) {
+        const payload = target.windowParam;
+        if (!payload.executeName && !payload.titleName && !payload.hwnd) {
+          sourceFailed(layer, new Error('Select a window in Properties.'));
+        } else {
+          waitingWindows.push({ id: clientId, name: layer.name || payload.titleName || payload.executeName, payload });
+        }
+        continue;
+      }
       if (!existing) {
         try {
-          const created = await createVisualForLayer(layer, width, height, fps, liveSources);
-          if (created && created.visualId) {
+          if (normKind === 'mobile_cast' && [...state.visualLayerMap.values()].some(e => e.backend === 'ls_bytelink')) {
+            throw new Error('Only one Mobile Cast receiver can run at a time. Hide the other phone source first.');
+          }
+          const created = await createVisualForLayer(layer, width, height, fps, target ? { target } : liveSources);
+          if (created?.visualId && created.visualId !== '0') {
             const entry = {
               visualId: created.visualId,
+              sourceId: created.sourceId,
+              audioOnly: created.audioOnly,
               kind: normKind,
               effectiveType: created.effectiveType,
               backend: created.backend,
@@ -449,29 +474,25 @@ module.exports = function createSceneRpcHandlers(ctx) {
               entry,
               visualId: created.visualId,
             });
+          } else {
+            throw new Error('MediaSDK did not create a usable visual.');
           }
         } catch (err) {
-          sendEvent('bridge.warn', {
-            stage: 'createVisual',
-            layerId: clientId,
-            message: String(err),
-          });
+          if (normKind === 'browser') destroyBrowserSource(clientId);
+          sourceFailed(layer, err);
         }
       } else {
         existing.layer = { ...layer };
+        if (existing.backend === 'ls_browser') {
+          state.browserWindows.get(clientId)?.setAutoFit(Boolean(layer.payload?.autoFitBounds));
+        }
         if (
           (existing.backend === 'ls_game_client_wgc' ||
             existing.backend === 'ls_window' ||
             existing.backend === 'ls_game') &&
           existing.matchedLive
         ) {
-          const liveRefreshed = resolveLiveWindowParam(
-            existing.windowParam || layer.payload || {},
-            liveSources.windows || []
-          );
-          if (liveRefreshed.matchedLive) {
-            existing.windowParam = liveRefreshed.windowParam;
-          }
+          if (target?.matchedLive) existing.windowParam = target.windowParam;
           await refreshVisualClientCrop(existing, { waitForFrameMs: 0 }).catch((err) =>
             warnScene('refreshVisualClientCrop', err, { visualId: existing.visualId })
           );
@@ -501,34 +522,29 @@ module.exports = function createSceneRpcHandlers(ctx) {
       };
       if (newlyAddedVisuals.length > 0) {
         const newlyAddedVisualIds = newlyAddedVisuals.map((item) => item.visualId);
-        const attach = () => callMediaSdk('ls_canvas.AddLayers', {
-          canvasId: state.activeCanvasId, layerIds: newlyAddedVisualIds,
-        });
-        try {
-          if (state.usingLayoutScene) {
-            await callMediaSdk('ls_layout.AddVisuals', {
-              canvasInfo: layoutCanvasInfo, visualIds: newlyAddedVisualIds,
-            }).catch(attach);
-          } else {
-            await attach();
-          }
-        } catch (err) {
-          // Do not report unattached textures as usable or cache them as a successful sync.
+        const failures = await visuals.attachVisuals(
+          callMediaSdk, layoutCanvasInfo, state.usingLayoutScene, newlyAddedVisualIds
+        );
+        if (failures) {
           for (const { clientId, entry } of newlyAddedVisuals) {
+            if (!failures.has(entry.visualId)) continue;
+            sourceFailed(entry.layer, failures.get(entry.visualId));
             state.visualLayerMap.delete(clientId);
             state.visualRuntimeState.delete(entry.visualId);
             if (entry.kind === 'browser') destroyBrowserSource(clientId);
           }
-          await callMediaSdk('ls_visual.Remove', { visualIds: newlyAddedVisualIds })
-            .catch(cleanupErr => warnScene('removeUnattachedVisuals', cleanupErr));
-          await discardIncomingScene();
-          throw err;
+          await callMediaSdk('ls_visual.Remove', { visualIds: [...failures.keys()] })
+            .catch(err => warnScene('removeUnattachedVisuals', err));
+          for (let i = orderedVisualIds.length - 1; i >= 0; --i) {
+            if (failures.has(orderedVisualIds[i])) orderedVisualIds.splice(i, 1);
+          }
         }
 
         // Wait briefly for newly added window/game sources to deliver their first frame and
         // native ApplyGameWindowClientClip insets BEFORE applying SetVisualUniAttr so we never
         // overwrite client-area clipping and can report exact client sourceWidth/sourceHeight.
         for (const added of newlyAddedVisuals) {
+          if (failures?.has(added.visualId)) continue;
           const isWinOrGame =
             added.entry.backend === 'ls_game_client_wgc' ||
             added.entry.backend === 'ls_window' ||
@@ -560,8 +576,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
             warnScene('syncVisualFilters', err, { layerId: added.clientId, visualId: added.visualId })
           );
 
-          if (added.entry.backend === 'ls_game' && added.entry.matchedLive && added.entry.windowParam) {
-            scheduleGameHookFallback(added.clientId, added.visualId);
+          if ((added.entry.backend === 'ls_game' || added.entry.backend === 'ls_game_client_wgc') &&
+              added.entry.matchedLive && added.entry.windowParam) {
+            scheduleWindowFallback(added.clientId, added.visualId);
           }
         }
       }
@@ -576,12 +593,17 @@ module.exports = function createSceneRpcHandlers(ctx) {
       }
     }
 
+    if (desiredLayers.length && !orderedVisualIds.length &&
+        (sourceFailures.size || pendingSceneSwitchTransition || params.prepareLive)) {
+      state.activeVisualIds = [];
+      await discardIncomingScene();
+      if (sourceFailures.size) throw sourceFailures.values().next().value;
+      if (waitingWindows.length) throw new Error(`Open ${waitingWindows[0].name} before switching scenes or going LIVE.`);
+      throw new Error('No sources could be attached to the incoming scene.');
+    }
     if (pendingSceneSwitchTransition) {
       const { newSceneId, layoutMode: switchMode, durMs, outgoing } = pendingSceneSwitchTransition;
       try {
-        if (desiredLayers.length && !orderedVisualIds.length) {
-          throw new Error('No sources could be attached to the incoming scene.');
-        }
         await callMediaSdk('ls_layout.SwitchScene', {
           sceneInfo: { layoutMode: switchMode, sceneId: newSceneId },
         });
@@ -610,7 +632,11 @@ module.exports = function createSceneRpcHandlers(ctx) {
     state.activeVisualIds = orderedVisualIds;
     state.lastSceneSyncAt = Date.now();
 
-    if (params.prepareLive) await ctx.captureGuard.beforeLive(desiredLayers);
+    if (params.prepareLive) {
+      // Start the frame deadline after the engine has finished activating the display.
+      await stSurfacePromise;
+      await ctx.captureGuard.beforeLive(desiredLayers, { waitingWindows, sourceFailures });
+    }
 
     const syncedLayers = desiredLayers
       .map((layer) => {
@@ -626,6 +652,10 @@ module.exports = function createSceneRpcHandlers(ctx) {
             Number(entry.sourceHeight) || Number(layer.sourceHeight) || height
           ),
           method: String(entry.method || entry.backend || entry.kind || 'unknown'),
+          // Preview must follow a reopened game without changing the saved scene.
+          previewHwnd: entry.matchedLive && entry.windowParam?.hwnd
+            ? String(entry.windowParam.hwnd)
+            : undefined,
         };
       })
       .filter(Boolean);
@@ -638,13 +668,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
 
     for (const [clientAid, entry] of state.audioChannelMap.entries()) {
       if (!desiredAudioIds.has(clientAid)) {
-        await callMediaSdk('ls_audio.StopAudioCapture', { audioId: entry.audioId }).catch(() => {
-          // Best-effort audio teardown: removed channel may already be stopped.
-        });
-        await callMediaSdk('ls_audio.RemoveAudio', { audioId: entry.audioId }).catch(() => {
-          // Best-effort audio teardown: removed channel may already be gone.
-        });
-        state.rawAudioPeaks.delete(entry.audioId);
+        await capture.releaseCapture(callMediaSdk, state, entry);
         state.audioChannelMap.delete(clientAid);
       }
     }
@@ -690,6 +714,15 @@ module.exports = function createSceneRpcHandlers(ctx) {
           device: res.device,
         };
       }
+      // A transient default-device query failure is not a device change. Do
+      // not switch to the first enumerated mic (or tear down a running one).
+      const current = state.audioChannelMap.get(clientAid);
+      const preferred = normKind === 'speaker' ? liveAudioDevices.defaultOutput : liveAudioDevices.defaultInput;
+      if (current?.usesDefault && current.kind === normKind && !preferred?.id &&
+          isDefaultAudioDeviceId(ch.device?.id)) {
+        return { ch, clientAid, normKind, resolved: true, usesDefault: true,
+          deviceId: current.deviceId, device: { id: current.deviceId } };
+      }
       const res = resolveAudioDeviceForChannel(ch, liveAudioDevices);
       return {
         ch,
@@ -722,7 +755,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
       const existing = state.audioChannelMap.get(item.clientAid);
       if (
         existing &&
-        existing.isLyrax &&
+        existing.requestedLyrax &&
         existing.deviceId === item.deviceId &&
         existing.kind === item.normKind
       ) {
@@ -746,120 +779,32 @@ module.exports = function createSceneRpcHandlers(ctx) {
     }
 
     for (const item of resolvedChannels) {
-      const { ch, clientAid, normKind, resolved, usesDefault, deviceId: devId, device: devObj } = item;
-
-      let existing = state.audioChannelMap.get(clientAid);
-      if (!resolved || !devId || !devObj) {
-        if (existing) {
-          await callMediaSdk('ls_audio.StopAudioCapture', { audioId: existing.audioId }).catch(() => {
-            // Best-effort audio teardown when device becomes unavailable.
-          });
-          await callMediaSdk('ls_audio.RemoveAudio', { audioId: existing.audioId }).catch(() => {
-            // Best-effort audio teardown when device becomes unavailable.
-          });
-          state.rawAudioPeaks.delete(existing.audioId);
-          state.audioChannelMap.delete(clientAid);
-        }
-        continue;
-      }
-
+      const { ch, clientAid, normKind, resolved, usesDefault, deviceId } = item;
+      const existing = state.audioChannelMap.get(clientAid);
       const wantLyrax = clientAid === lyraxOwnerClientId;
-
-      if (
-        existing &&
-        (existing.deviceId !== devId ||
-          existing.kind !== normKind ||
-          Boolean(existing.isLyrax) !== wantLyrax)
-      ) {
-        await callMediaSdk('ls_audio.StopAudioCapture', { audioId: existing.audioId }).catch(() => {
-          // Best-effort audio teardown before switching device/mode.
-        });
-        await callMediaSdk('ls_audio.RemoveAudio', { audioId: existing.audioId }).catch(() => {
-          // Best-effort audio teardown before switching device/mode.
-        });
-        state.rawAudioPeaks.delete(existing.audioId);
-        state.audioChannelMap.delete(clientAid);
-        existing = null;
-      }
-
-      const settingParam = buildAudioSettingParam(ch);
-      const { ansOption, agcOption } = normalizeAudioOptions(ch.ansOption, ch.agcOption);
-      const aecOption = normalizeAecOption(ch.aecOption);
-
-      if (!existing) {
-        let createdRes = null;
-        let actualIsLyrax = false;
-        if (normKind === 'app') {
-          createdRes = await callMediaSdk('ls_audio.CreateAPPAudio', {
-            audioUniAttr: {
-              type: 2, // AUDIO_APP
-              audioTrack: 1, // AUDIO_TRACK_0
-              device: devObj,
-              settingParam,
-              captureParam: {},
-            },
-            excludePid: false,
-          }).catch(() => null);
-        } else {
-          const inputType = normKind === 'speaker' ? 2 : 1;
-          const baseWasReq = {
-            audioUniAttr: {
-              type: 1, // AUDIO_WAS
-              audioTrack: 1, // AUDIO_TRACK_0
-              device: devObj,
-              settingParam,
-              captureParam: {},
-            },
-            audioInputType: inputType,
-            isLyrax: wantLyrax,
-          };
-          createdRes = await callMediaSdk('ls_audio.CreateWASAudio', baseWasReq).catch(() => null);
-          if (createdRes && createdRes.audioId) {
-            actualIsLyrax = wantLyrax;
-          } else if (wantLyrax) {
-            createdRes = await callMediaSdk('ls_audio.CreateWASAudio', {
-              ...baseWasReq,
-              isLyrax: false,
-            }).catch(() => null);
-            actualIsLyrax = false;
-          }
-        }
-
-        if (createdRes && createdRes.audioId) {
-          state.audioChannelMap.set(clientAid, {
-            audioId: createdRes.audioId,
-            kind: normKind,
-            deviceId: devId,
-            usesDefault,
-            isLyrax: actualIsLyrax,
-            lastChannel: ch,
-          });
-          await callMediaSdk('ls_audio.StartAudioCapture', {
-            audioId: createdRes.audioId,
-          }).catch((err) => warnScene('startAudioCapture', err, { audioId: createdRes.audioId }));
-          const uniAttrUpdate = actualIsLyrax
-            ? { settingParam, ansOption, agcOption, aecOption }
-            : { settingParam };
-          await callMediaSdk('ls_audio.SetAudioUniAttr', {
-            audioId: createdRes.audioId,
-            audioUniAttr: uniAttrUpdate,
-          }).catch((err) => warnScene('setAudioUniAttr', err, { audioId: createdRes.audioId }));
-        }
-      } else {
+      if (existing && resolved && existing.deviceId === deviceId &&
+          existing.kind === normKind && existing.requestedLyrax === wantLyrax) {
         existing.lastChannel = ch;
         existing.usesDefault = usesDefault;
-        const uniAttrUpdate = existing.isLyrax
-          ? { settingParam, ansOption, agcOption, aecOption }
-          : { settingParam };
-        await callMediaSdk('ls_audio.SetAudioUniAttr', {
-          audioId: existing.audioId,
-          audioUniAttr: uniAttrUpdate,
-        }).catch((err) => warnScene('setAudioUniAttr', err, { audioId: existing.audioId }));
+        await capture.applyControls(callMediaSdk, existing).catch(err =>
+          warnScene('setAudioUniAttr', err, { audioId: existing.audioId }));
+        continue;
+      }
+      if (existing) {
+        await capture.releaseCapture(callMediaSdk, state, existing);
+        state.audioChannelMap.delete(clientAid);
+      }
+      if (!resolved) continue;
+      try {
+        const entry = await capture.openCapture(callMediaSdk, state, item, wantLyrax);
+        state.audioChannelMap.set(clientAid, entry);
+      } catch (err) {
+        warnScene('startAudioCapture', err, { channelId: clientAid });
       }
     }
 
     state.activeAudioIds = Array.from(state.audioChannelMap.values()).map((v) => v.audioId);
-    await stSurfacePromise;
+    const surfaceReady = await stSurfacePromise;
 
     return {
       synced: true,
@@ -867,6 +812,12 @@ module.exports = function createSceneRpcHandlers(ctx) {
       visualCount: state.activeVisualIds.length,
       audioCount: state.activeAudioIds.length,
       layers: syncedLayers,
+      waitingWindows,
+      previewSurface: surfaceReady && state.stTextureHandle ? {
+        pid: Number(state.mediaServerPid),
+        handle: state.stTextureHandle,
+        serial: state.stTextureSeq,
+      } : undefined,
       bridgePid: process.pid,
       mediaServerPid: state.mediaServerPid,
     };
@@ -881,6 +832,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
     }
     const nextLayer = params.layer || {};
     entry.layer = { ...(entry.layer || {}), ...nextLayer };
+    if (entry.backend === 'ls_browser') {
+      state.browserWindows.get(clientId)?.setAutoFit(Boolean(entry.layer.payload?.autoFitBounds));
+    }
     const uniAttr = buildVisualUniAttrForEntry(
       entry,
       entry.layer,
@@ -917,10 +871,8 @@ module.exports = function createSceneRpcHandlers(ctx) {
     if (!fs.existsSync(filePath)) {
       return { updated: false, error: 'file not found' };
     }
-    await callMediaSdk('ls_image.SetFile', {
-      visualId: entry.visualId,
-      path: filePath,
-    });
+    if (entry.backend !== 'ls_image' || entry.kind === 'browser') return { updated: false };
+    await visuals.replaceImageSource(callMediaSdk, entry, filePath);
     if (entry.layer) {
       entry.layer.imagePath = filePath;
       if (entry.kind === 'alert_box') {

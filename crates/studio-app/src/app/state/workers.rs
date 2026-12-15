@@ -1,10 +1,16 @@
 use super::*;
+use crate::app::memory_guard::{MemoryGuard, Pressure};
+use std::sync::Mutex;
+
+#[cfg(windows)]
+mod surface;
 
 pub(in crate::app) struct ActiveCanvasDrag {
     pub(in crate::app) layer_id: String,
     pub(in crate::app) handle: DragHandle,
     pub(in crate::app) last_bridge_push: Instant,
     pub(in crate::app) raw_layer: ObsLayer,
+    pub(in crate::app) hit_uv: Rect,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -29,18 +35,25 @@ pub(in crate::app) fn optimize_bridge_response_pids(resp: &Value) {
     }
 }
 
+pub(in crate::app) enum ProgramPreview {
+    Single,
+    Shared,
+    Separate(Vec<ObsLayer>),
+    OnAirOnly,
+}
+
 pub(in crate::app) struct PreviewJob {
+    pub(in crate::app) capture_at: Instant,
     pub(in crate::app) preview_gen: u64,
     pub(in crate::app) program_gen: u64,
     pub(in crate::app) canvas_w: i32,
     pub(in crate::app) canvas_h: i32,
     pub(in crate::app) target_phys_size: Option<(u32, u32)>,
+    pub(in crate::app) surface: Option<PreviewSurface>,
     pub(in crate::app) userdata_dir: PathBuf,
-    pub(in crate::app) studio_mode: bool,
     pub(in crate::app) layers: Vec<ObsLayer>,
-    pub(in crate::app) prog_layers: Option<Vec<ObsLayer>>,
-    pub(in crate::app) has_camera_or_media: bool,
-    pub(in crate::app) has_mediasdk_capture_layer: bool,
+    pub(in crate::app) program: ProgramPreview,
+    pub(in crate::app) awaiting_scene: bool,
     pub(in crate::app) allow_mediasdk_snapshot: bool,
     pub(in crate::app) fast_scale: bool,
     pub(in crate::app) is_dragging: bool,
@@ -58,197 +71,452 @@ pub(in crate::app) struct ActiveTransitionAnim {
     pub(in crate::app) started_at: Option<Instant>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SnapshotTarget {
+    surface: Option<PreviewSurface>,
+    program: bool,
+    generation: u64,
+    size: (u32, u32),
+}
+
+// SDK snapshots can take seconds on a busy GPU. Keep one readback in flight,
+// never a queue of them, and leave GDI, browser overlays and the other pane free.
+struct SnapshotWorker {
+    requests: mpsc::SyncSender<(Arc<BridgeClient>, SnapshotTarget)>,
+    results: mpsc::Receiver<Option<ColorImage>>,
+    pending: Option<SnapshotTarget>,
+    showing: Option<SnapshotTarget>,
+}
+
+impl SnapshotWorker {
+    fn spawn() -> Self {
+        let (requests, rx) = mpsc::sync_channel::<(Arc<BridgeClient>, SnapshotTarget)>(1);
+        let (tx, results) = mpsc::sync_channel(1);
+        let _ = thread::Builder::new()
+            .name("ttl-preview-snapshot".into())
+            .spawn(move || {
+                set_current_thread_below_normal();
+                while let Ok((client, target)) = rx.recv() {
+                    let (w, h) = target.size;
+                    let image = client
+                        .call(
+                            "mediasdk.capturePreviewFrame",
+                            json!({ "maxWidth": w, "maxHeight": h, "jpegQuality": 92 }),
+                            Duration::from_millis(2200),
+                        )
+                        .ok()
+                        .filter(|snap| snap["ok"] == true)
+                        .and_then(|snap| {
+                            load_image_file_to_color_image(
+                                Path::new(snap["path"].as_str()?),
+                                Some(target.size),
+                            )
+                        });
+                    if tx.send(image).is_err() {
+                        break;
+                    }
+                }
+            });
+        Self {
+            requests,
+            results,
+            pending: None,
+            showing: None,
+        }
+    }
+
+    fn poll(&mut self, target: Option<SnapshotTarget>) -> Option<ColorImage> {
+        if self.showing != target {
+            self.showing = None;
+        }
+        let image = self.results.try_recv().ok()?;
+        if self.pending.take() != target {
+            return None;
+        }
+        if image.is_some() {
+            self.showing = target;
+        }
+        image
+    }
+
+    fn request(&mut self, client: &Arc<BridgeClient>, target: SnapshotTarget) {
+        if self.pending.is_none() && self.requests.try_send((client.clone(), target)).is_ok() {
+            self.pending = Some(target);
+        }
+    }
+}
+
+impl PreviewJob {
+    // Only the preview target changes. Never resize the program canvas or encoder.
+    fn limit_for_pressure(&mut self, pressure: Pressure) {
+        if pressure == Pressure::Critical {
+            self.target_phys_size = effective_preview_target_size(
+                self.target_phys_size,
+                self.canvas_w,
+                self.canvas_h,
+                960,
+            );
+        }
+    }
+
+    // Few CPU cores leave little room beside the game and encoder, so the editor copy is
+    // kept small. The program canvas and encoder are never touched.
+    fn limit_for_machine(&mut self, cores: usize) {
+        if let Some(cap) = preview_cap_for_cores(cores) {
+            self.target_phys_size = effective_preview_target_size(
+                self.target_phys_size,
+                self.canvas_w,
+                self.canvas_h,
+                cap,
+            );
+        }
+    }
+
+    fn snapshot_target(&self) -> SnapshotTarget {
+        let program = !matches!(self.program, ProgramPreview::Single);
+        SnapshotTarget {
+            surface: self.surface,
+            program,
+            generation: if program {
+                self.program_gen
+            } else {
+                self.preview_gen
+            },
+            // The job already carries the physical stage size and Eco cap.
+            // A second, smaller limit here forces a blurry upscale on fallback.
+            size: self.target_phys_size.unwrap_or_else(|| {
+                effective_preview_target_size(
+                    None,
+                    self.canvas_w,
+                    self.canvas_h,
+                    crate::obs_model::MAX_PREVIEW_DIM,
+                )
+                .expect("positive canvas dimensions")
+            }),
+        }
+    }
+
+    fn on_air_layers(&self) -> Option<&[ObsLayer]> {
+        match &self.program {
+            ProgramPreview::Single | ProgramPreview::Shared => Some(&self.layers),
+            ProgramPreview::Separate(layers) => Some(layers),
+            ProgramPreview::OnAirOnly => None,
+        }
+    }
+
+    fn compose_on_air(
+        &self,
+        cache: &mut PreviewImageCache,
+        snapshots: &mut Option<SnapshotWorker>,
+        #[cfg(windows)] reader: &mut surface::SurfaceReader,
+    ) -> Option<ColorImage> {
+        let layers = self.on_air_layers();
+        let mut compose = || {
+            let layers = layers?;
+            compose_local_obs_preview(
+                self.canvas_w,
+                self.canvas_h,
+                layers,
+                cache,
+                self.target_phys_size,
+                self.fast_scale,
+                Some(&self.userdata_dir),
+            )
+        };
+        // The SDK owns video frames and the complete filter stack. Do not
+        // replace its canvas with an unfiltered GDI frame, even in Eco mode.
+        let needs_canvas = layers.is_some_and(|layers| {
+            layers.iter().any(|l| {
+                l.visible
+                    && (matches!(
+                        l.kind,
+                        LayerKind::Camera
+                            | LayerKind::Media
+                            | LayerKind::MobileCast
+                            | LayerKind::Browser
+                    ) || l.filters.iter().any(|f| f.enabled)
+                        || (matches!(l.kind, LayerKind::Window | LayerKind::Game)
+                            && crate::obs_model::is_scrcpy_window(&l.payload)))
+            })
+        });
+        // Do not publish a local frame missing native video during a scene resync.
+        if needs_canvas && self.awaiting_scene && self.client_opt.is_none() {
+            return None;
+        }
+        let local = if needs_canvas { None } else { compose() };
+        let needs_snapshot = needs_canvas
+            || (self.allow_mediasdk_snapshot
+                && (layers.is_none()
+                    || (!self.is_dragging
+                        && local.as_ref().is_some_and(|r| r.needs_mediasdk_fallback))));
+        if needs_snapshot && let Some(client) = &self.client_opt {
+            let target = self.snapshot_target();
+            // Publish shared GPU frames on this tick. Only the slow JPEG fallback
+            // needs another thread and a later poll of its single pending result.
+            #[cfg(windows)]
+            if let Some(image) = reader.frame(target.surface, target.size) {
+                return Some(image);
+            }
+            let worker = snapshots.get_or_insert_with(SnapshotWorker::spawn);
+            let image = worker.poll(Some(target));
+            worker.request(client, target);
+            // Keep native video between captures, including transient readback failures.
+            if needs_canvas || worker.showing.is_some() {
+                return image;
+            }
+        } else if let Some(worker) = snapshots {
+            worker.poll(None);
+        }
+        local.or_else(compose).map(|r| r.image)
+    }
+}
+
+fn preview_cap_for_cores(cores: usize) -> Option<u32> {
+    match cores {
+        0 => None,
+        1..=2 => Some(960),
+        3..=4 => Some(1280),
+        _ => None,
+    }
+}
+
+type Frame = Arc<ColorImage>;
+
+// One pending image per pane. Only swap pointers under the lock, never copy
+// pixels, upload textures or wait on the UI thread from the renderer.
+#[derive(Default)]
+struct LatestFrames {
+    preview: Option<(u64, Frame)>,
+    program: Option<(u64, Frame)>,
+}
+
+impl LatestFrames {
+    fn current(self, preview: u64, program: u64) -> (Option<Frame>, Option<Frame>) {
+        let valid = |slot: Option<(u64, Frame)>, generation| {
+            slot.filter(|(g, _)| *g == generation).map(|(_, img)| img)
+        };
+        (valid(self.preview, preview), valid(self.program, program))
+    }
+}
+
+/// A frame the UI never picked up is replaced; its pixels can be reused when no pane
+/// still shares them.
+fn recycle_frame(old: Option<(u64, Frame)>) {
+    if let Some(image) = old.and_then(|(_, frame)| Arc::into_inner(frame)) {
+        recycle_frame_buffer(image.pixels);
+    }
+}
+
+#[derive(Default)]
+struct PreviewOutput {
+    preview: Option<(u64, u64)>,
+    program: Option<(u64, u64)>,
+}
+
+impl PreviewOutput {
+    fn publish(
+        &mut self,
+        frames: &Mutex<LatestFrames>,
+        image: ColorImage,
+        preview_gen: Option<u64>,
+        program_gen: Option<u64>,
+    ) -> bool {
+        let hash = preview_frame_fingerprint(&image);
+        let preview = preview_gen.filter(|&g| self.preview != Some((g, hash)));
+        let program = program_gen.filter(|&g| self.program != Some((g, hash)));
+        if preview.is_none() && program.is_none() {
+            // Unchanged screen: keep the buffer for the next frame.
+            recycle_frame_buffer(image.pixels);
+            return false;
+        }
+        let image = Arc::new(image);
+        let mut pending = frames.lock().unwrap();
+        // The panes share immutable pixels, not texture handles: transitions
+        // can still retain one outgoing texture independently of the other.
+        if let Some(g) = program {
+            self.program = Some((g, hash));
+            if preview.is_none() {
+                recycle_frame(pending.program.replace((g, image)));
+                return true;
+            }
+            recycle_frame(pending.program.replace((g, image.clone())));
+        }
+        if let Some(g) = preview {
+            self.preview = Some((g, hash));
+            recycle_frame(pending.preview.replace((g, image)));
+        }
+        true
+    }
+}
+
+enum CacheCommand {
+    Invalidate(String),
+    ReleaseIdle,
+}
+
+pub(in crate::app) struct PreviewWorker {
+    jobs: mpsc::SyncSender<PreviewJob>,
+    paused: Arc<AtomicBool>,
+    frames: Arc<Mutex<LatestFrames>>,
+    cache_commands: mpsc::Sender<CacheCommand>,
+}
+
+impl PreviewWorker {
+    pub(in crate::app) fn take_frames(
+        &self,
+        preview: u64,
+        program: u64,
+    ) -> (Option<Frame>, Option<Frame>) {
+        let pending = std::mem::take(&mut *self.frames.lock().unwrap());
+        pending.current(preview, program)
+    }
+
+    pub(in crate::app) fn invalidate_image(&self, path: &str) {
+        let _ = self
+            .cache_commands
+            .send(CacheCommand::Invalidate(path.to_owned()));
+    }
+
+    pub(in crate::app) fn release_idle_cache(&self) {
+        let _ = self.cache_commands.send(CacheCommand::ReleaseIdle);
+    }
+
+    pub(super) fn submit(&self, job: PreviewJob) {
+        self.paused.store(false, Ordering::Release);
+        // Bound queued work to one frame even when the GPU is saturated.
+        let _ = self.jobs.try_send(job);
+    }
+
+    pub(super) fn pause(&self) {
+        self.paused.store(true, Ordering::Release);
+    }
+}
+
 pub(in crate::app) fn spawn_preview_worker(
-    cache: Arc<std::sync::Mutex<PreviewImageCache>>,
-    inflight: Arc<AtomicBool>,
+    mut cache: PreviewImageCache,
+    monitor: Option<MemoryGuard>,
     tx: mpsc::Sender<WorkerMsg>,
     egui_ctx: egui::Context,
-) -> mpsc::SyncSender<PreviewJob> {
-    let (job_tx, job_rx) = mpsc::sync_channel::<PreviewJob>(1);
+) -> PreviewWorker {
+    let (jobs, job_rx) = mpsc::sync_channel::<PreviewJob>(1);
+    let frames = Arc::new(Mutex::new(LatestFrames::default()));
+    let (cache_commands, commands) = mpsc::channel();
+    let worker = PreviewWorker {
+        jobs,
+        frames: frames.clone(),
+        cache_commands,
+        paused: Arc::new(AtomicBool::new(false)),
+    };
+    let paused = worker.paused.clone();
     let _ = thread::Builder::new()
         .name("ttl-preview-worker".into())
         .spawn(move || {
             set_current_thread_below_normal();
-            let mut last_mediasdk_snap = Instant::now() - Duration::from_secs(10);
-            let mut sdk_preview_gen = None;
-            let mut sdk_program_gen = None;
-            let mut last_preview_sig: Option<(u64, usize, usize, u64)> = None;
-            let mut last_program_sig: Option<(u64, usize, usize, u64)> = None;
+            let mut snapshots = None;
+            let mut output = PreviewOutput::default();
             type BoundsCacheVal = ((i32, i32, i32, i32), (u32, u32, u32, u32, u32, u32));
             let mut last_browser_bounds: HashMap<String, BoundsCacheVal> = HashMap::new();
-            while let Ok(job) = job_rx.recv() {
-                let (req_w, req_h) = job
-                    .target_phys_size
-                    .map(|(w, h)| (w.clamp(160, 1920), h.clamp(90, 1920)))
-                    .unwrap_or((1280, 720));
-
-                let mut frame_img = None;
-                let compose = || {
-                    let mut guard = cache.lock().ok()?;
-                    compose_local_obs_preview(
+            #[cfg(windows)]
+            let mut reader = surface::SurfaceReader::default();
+            let mut previous = Pressure::Normal;
+            let cores = thread::available_parallelism().map_or(0, |n| n.get());
+            let mut next_trim = Instant::now();
+            loop {
+                // Even a minimized editor can age out unused assets. The idle
+                // timeout also drops the SDK reader without touching the UI.
+                let job = match job_rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(job) => Some(job),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        #[cfg(windows)]
+                        {
+                            reader = surface::SurfaceReader::default();
+                        }
+                        snapshots = None;
+                        None
+                    }
+                };
+                for command in commands.try_iter() {
+                    match command {
+                        CacheCommand::Invalidate(path) => cache.invalidate_path(&path),
+                        CacheCommand::ReleaseIdle => {
+                            if paused.load(Ordering::Acquire) {
+                                cache.trim_memory();
+                                last_browser_bounds.clear();
+                                trim_process_working_set();
+                            }
+                        }
+                    }
+                }
+                let pressure = monitor
+                    .as_ref()
+                    .map_or(Pressure::Normal, MemoryGuard::pressure);
+                if pressure != Pressure::Normal {
+                    let now = Instant::now();
+                    if pressure != previous || now >= next_trim {
+                        cache.trim_inactive(pressure == Pressure::Critical);
+                        next_trim = now + Duration::from_secs(10);
+                    }
+                }
+                previous = pressure;
+                let Some(mut job) = job else { continue };
+                if let Some(wait) = job.capture_at.checked_duration_since(Instant::now()) {
+                    thread::sleep(wait);
+                }
+                if paused.load(Ordering::Acquire) {
+                    continue;
+                }
+                job.limit_for_machine(cores);
+                job.limit_for_pressure(pressure);
+                let mut sent_any = false;
+                let single = matches!(job.program, ProgramPreview::Single);
+                let shared = matches!(job.program, ProgramPreview::Shared);
+                if let Some(image) = job.compose_on_air(
+                    &mut cache,
+                    &mut snapshots,
+                    #[cfg(windows)]
+                    &mut reader,
+                ) {
+                    sent_any |= output.publish(
+                        &frames,
+                        image,
+                        (single || shared).then_some(job.preview_gen),
+                        (!single).then_some(job.program_gen),
+                    );
+                }
+                if !single
+                    && !shared
+                    && !job.layers.is_empty()
+                    && let Some(frame) = compose_local_obs_preview(
                         job.canvas_w,
                         job.canvas_h,
                         &job.layers,
-                        &mut guard,
+                        &mut cache,
                         job.target_phys_size,
-                        job.fast_scale || job.is_dragging,
-                        Some(job.userdata_dir.as_path()),
+                        job.fast_scale,
+                        Some(&job.userdata_dir),
                     )
-                };
-                // The local GDI compositor has no camera, video or phone frames. Switching
-                // to it during a drag drops those sources even when the SDK is still healthy.
-                let prefer_sdk =
-                    job.has_camera_or_media && !job.studio_mode && job.client_opt.is_some();
-                let local_res = if prefer_sdk { None } else { compose() };
-
-                let snap_cooldown_ms = if prefer_sdk && !job.is_dragging {
-                    16
-                } else {
-                    33
-                };
-                let snap_cooldown_ok = (prefer_sdk
-                    || (!job.is_dragging && job.allow_mediasdk_snapshot))
-                    && last_mediasdk_snap.elapsed() >= Duration::from_millis(snap_cooldown_ms);
-                let should_query_mediasdk = snap_cooldown_ok
-                    && !job.studio_mode
-                    && job.has_mediasdk_capture_layer
-                    && (job.has_camera_or_media
-                        || local_res
-                            .as_ref()
-                            .is_none_or(|res| res.needs_mediasdk_fallback));
-
-                if should_query_mediasdk && let Some(client) = &job.client_opt {
-                    last_mediasdk_snap = Instant::now();
-                    let snap_w = req_w.min(960);
-                    let snap_h = req_h.min(960);
-                    if let Ok(snap) = client.call(
-                        "mediasdk.capturePreviewFrame",
-                        json!({ "maxWidth": snap_w, "maxHeight": snap_h, "jpegQuality": 65 }),
-                        Duration::from_millis(2200),
-                    ) && snap["ok"].as_bool().unwrap_or(false)
-                        && let Some(p) = snap["path"].as_str()
-                    {
-                        frame_img =
-                            load_image_file_to_color_image(Path::new(p), job.target_phys_size);
-                    }
-                }
-
-                // Keep a successful SDK frame between snapshots, but never drop a valid
-                // local composition when capture fails or the scene generation changes.
-                if frame_img.is_some() {
-                    sdk_preview_gen = Some(job.preview_gen);
-                } else if should_query_mediasdk
-                    || sdk_preview_gen != Some(job.preview_gen)
-                    || (job.is_dragging && !prefer_sdk)
-                    || job.studio_mode
-                    || job.client_opt.is_none()
-                    || !job.allow_mediasdk_snapshot && !prefer_sdk
-                    || local_res
-                        .as_ref()
-                        .is_some_and(|r| !r.needs_mediasdk_fallback)
                 {
-                    sdk_preview_gen = None;
-                    frame_img = local_res.or_else(compose).map(|r| r.image);
+                    sent_any |= output.publish(&frames, frame.image, Some(job.preview_gen), None);
                 }
-
-                let mut sent_any = false;
-                if let Some(p_layers) = job.prog_layers {
-                    let mut prog_img = None;
-                    let has_video = p_layers.iter().any(|l| {
-                        l.visible
-                            && matches!(
-                                l.kind,
-                                LayerKind::Camera | LayerKind::Media | LayerKind::MobileCast
-                            )
-                    });
-                    if (job.allow_mediasdk_snapshot || has_video)
-                        && last_mediasdk_snap.elapsed()
-                            >= Duration::from_millis(if has_video { 33 } else { 300 })
-                        && let Some(client) = &job.client_opt
-                    {
-                        sdk_program_gen = None;
-                        last_mediasdk_snap = Instant::now();
-                        if let Ok(snap) = client.call(
-                            "mediasdk.capturePreviewFrame",
-                            json!({ "maxWidth": req_w, "maxHeight": req_h, "jpegQuality": 78 }),
-                            Duration::from_millis(1800),
-                        ) && snap["ok"].as_bool().unwrap_or(false)
-                            && let Some(p) = snap["path"].as_str()
-                        {
-                            prog_img =
-                                load_image_file_to_color_image(Path::new(p), job.target_phys_size);
-                        }
-                    }
-                    if prog_img.is_some() {
-                        sdk_program_gen = Some(job.program_gen);
-                    } else if (sdk_program_gen != Some(job.program_gen)
-                        || job.client_opt.is_none()
-                        || !(job.allow_mediasdk_snapshot || has_video))
-                        && let Ok(mut guard) = cache.lock()
-                        && let Some(res) = compose_local_obs_preview(
-                            job.canvas_w,
-                            job.canvas_h,
-                            &p_layers,
-                            &mut guard,
-                            job.target_phys_size,
-                            job.fast_scale,
-                            Some(job.userdata_dir.as_path()),
-                        )
-                    {
-                        prog_img = Some(res.image);
-                    }
-                    if let Some(img) = prog_img {
-                        let sig = (
-                            job.program_gen,
-                            img.size[0],
-                            img.size[1],
-                            preview_frame_fingerprint(&img),
-                        );
-                        if last_program_sig != Some(sig) {
-                            last_program_sig = Some(sig);
-                            let _ = tx.send(WorkerMsg::ProgramPreviewFrameReady {
-                                scene_gen: job.program_gen,
-                                image: img,
-                            });
-                            sent_any = true;
-                        }
-                    }
-                }
-
-                if let Some(img) = frame_img {
-                    let sig = (
-                        job.preview_gen,
-                        img.size[0],
-                        img.size[1],
-                        preview_frame_fingerprint(&img),
-                    );
-                    if last_preview_sig != Some(sig) {
-                        last_preview_sig = Some(sig);
-                        let _ = tx.send(WorkerMsg::PreviewFrameReady {
-                            scene_gen: job.preview_gen,
-                            image: img,
-                        });
-                        sent_any = true;
-                    }
-                }
-                if !job.is_dragging
-                    && job
-                        .layers
-                        .iter()
-                        .any(|l| l.visible && l.kind == LayerKind::Browser)
-                    && let Ok(mut guard) = cache.lock()
-                {
+                let extra = match &job.program {
+                    ProgramPreview::Separate(layers) => layers.as_slice(),
+                    _ => &[],
+                };
+                let mut browsers = job
+                    .layers
+                    .iter()
+                    .chain(extra)
+                    .filter(|l| {
+                        l.visible && l.kind == LayerKind::Browser && browser_auto_fit_enabled(l)
+                    })
+                    .peekable();
+                if !job.is_dragging && browsers.peek().is_some() {
                     let mut changed_bounds = Vec::new();
-                    for layer in &job.layers {
-                        if !layer.visible
-                            || layer.kind != LayerKind::Browser
-                            || !browser_auto_fit_enabled(layer)
-                        {
-                            continue;
-                        }
+                    for layer in browsers {
                         let path = browser_frame_latest_path(&job.userdata_dir, &layer.id);
                         let path_str = path.to_string_lossy();
-                        if let Some(b) = guard.visible_content_bounds(path_str.as_ref()) {
+                        if let Some(b) = cache.visible_content_bounds(path_str.as_ref()) {
                             let crop_key = (
                                 layer.crop_left.round() as i32,
                                 layer.crop_top.round() as i32,
@@ -275,29 +543,152 @@ pub(in crate::app) fn spawn_preview_worker(
                     }
                 }
 
-                inflight.store(false, Ordering::SeqCst);
                 if sent_any {
                     egui_ctx.request_repaint();
                 }
             }
         });
-    job_tx
+    worker
+}
+
+#[cfg(test)]
+fn next_frames(worker: &PreviewWorker) -> LatestFrames {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let frames = std::mem::take(&mut *worker.frames.lock().unwrap());
+        if frames.preview.is_some() || frames.program.is_some() {
+            return frames;
+        }
+        assert!(Instant::now() < deadline, "no preview frame received");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn empty_preview_keeps_program_moving_in_both_orientations() {
+    let (tx, _rx) = mpsc::channel();
+    let mut cache = PreviewImageCache::default();
+    let colors = [[19, 190, 71, 255], [200, 110, 77, 255]];
+    for (i, rgba) in colors.into_iter().enumerate() {
+        cache.put_original(
+            format!("mem://program{i}"),
+            image::RgbaImage::from_pixel(64, 64, image::Rgba(rgba)),
+        );
+    }
+    let worker = spawn_preview_worker(cache, None, tx, egui::Context::default());
+    for (w, h) in [(160, 90), (90, 160)] {
+        for (i, rgba) in colors.into_iter().enumerate() {
+            let layer = ObsLayer {
+                kind: LayerKind::Image,
+                image_path: format!("mem://program{i}"),
+                width: w as f32,
+                height: h as f32,
+                ..Default::default()
+            };
+            worker.pause();
+            worker.submit(PreviewJob {
+                capture_at: Instant::now(),
+                preview_gen: 1,
+                program_gen: 2,
+                canvas_w: w,
+                canvas_h: h,
+                target_phys_size: None,
+                surface: None,
+                userdata_dir: PathBuf::new(),
+                layers: Vec::new(),
+                program: ProgramPreview::Separate(vec![layer]),
+                awaiting_scene: false,
+                allow_mediasdk_snapshot: true,
+                fast_scale: true,
+                is_dragging: false,
+                client_opt: None,
+            });
+            let pending = next_frames(&worker);
+            assert!(pending.preview.is_none());
+            let (scene_gen, image) = pending.program.unwrap();
+            assert_eq!(scene_gen, 2);
+            assert_eq!(image.size, [w as usize, h as usize]);
+            assert_eq!(image.pixels.last().unwrap().to_array(), rgba);
+        }
+    }
+}
+
+#[test]
+fn shared_program_refreshes_after_preview_switch_even_for_a_static_frame() {
+    let frames = Mutex::new(LatestFrames::default());
+    let mut output = PreviewOutput::default();
+    let frame = || ColorImage::new([90, 160], Color32::BLUE);
+    output.publish(&frames, frame(), Some(1), Some(2));
+    let (preview, program) = std::mem::take(&mut *frames.lock().unwrap()).current(1, 2);
+    assert!(Arc::ptr_eq(&preview.unwrap(), &program.unwrap()));
+    output.publish(&frames, frame(), Some(1), Some(3));
+    let (preview, program) = frames.into_inner().unwrap().current(1, 3);
+    assert!(preview.is_none());
+    assert_eq!(program.unwrap().pixels[0], Color32::BLUE);
+}
+
+#[test]
+fn slow_ui_displays_latest_frame_and_rejects_a_superseded_scene() {
+    let frames = Mutex::new(LatestFrames::default());
+    let mut output = PreviewOutput::default();
+    let image = |value| ColorImage::new([8, 8], Color32::from_gray(value));
+    output.publish(&frames, image(0), Some(4), Some(7));
+    for value in 1..=100 {
+        output.publish(&frames, image(value), Some(4), None);
+    }
+    let (preview, program) = frames.into_inner().unwrap().current(4, 8);
+    assert_eq!(preview.unwrap().pixels[0], Color32::from_gray(100));
+    assert!(program.is_none());
+}
+
+#[test]
+fn critical_pressure_only_downscales_the_editor_and_preserves_a_smaller_eco_target() {
+    for (w, h) in [(1920, 1080), (1080, 1920)] {
+        let make_job = |target| PreviewJob {
+            capture_at: Instant::now(),
+            preview_gen: 1,
+            program_gen: 2,
+            canvas_w: w,
+            canvas_h: h,
+            target_phys_size: Some(target),
+            surface: None,
+            userdata_dir: PathBuf::new(),
+            layers: Vec::new(),
+            program: ProgramPreview::OnAirOnly,
+            awaiting_scene: false,
+            allow_mediasdk_snapshot: true,
+            fast_scale: false,
+            is_dragging: false,
+            client_opt: None,
+        };
+        let full = (w as u32, h as u32);
+        for pressure in [Pressure::High, Pressure::Critical, Pressure::Normal] {
+            let mut job = make_job(full);
+            job.limit_for_pressure(pressure);
+            let expected = if pressure == Pressure::Critical {
+                (full.0 / 2, full.1 / 2)
+            } else {
+                full
+            };
+            assert_eq!(job.snapshot_target().size, expected);
+            assert_eq!((job.canvas_w, job.canvas_h), (w, h));
+        }
+        let eco = (full.0 / 3, full.1 / 3);
+        let mut job = make_job(eco);
+        job.limit_for_pressure(Pressure::Critical);
+        assert_eq!(job.snapshot_target().size, eco);
+    }
 }
 
 #[test]
 fn unavailable_capture_does_not_freeze_or_discard_other_sources() {
-    let (tx, rx) = mpsc::channel();
+    let (tx, _rx) = mpsc::channel();
     let mut cache = PreviewImageCache::default();
     cache.put_original(
         "mem://visible".into(),
         image::RgbaImage::from_pixel(64, 64, image::Rgba([7, 210, 60, 255])),
     );
-    let worker = spawn_preview_worker(
-        Arc::new(std::sync::Mutex::new(cache)),
-        Arc::new(AtomicBool::new(false)),
-        tx,
-        egui::Context::default(),
-    );
+    let worker = spawn_preview_worker(cache, None, tx, egui::Context::default());
     for (generation, visible) in [(1, true), (2, false), (3, true)] {
         let layers = vec![
             ObsLayer {
@@ -312,30 +703,24 @@ fn unavailable_capture_does_not_freeze_or_discard_other_sources() {
                 ..Default::default()
             },
         ];
-        worker
-            .send(PreviewJob {
-                preview_gen: generation,
-                program_gen: 0,
-                canvas_w: 160,
-                canvas_h: 90,
-                target_phys_size: Some((160, 90)),
-                userdata_dir: PathBuf::new(),
-                studio_mode: false,
-                layers,
-                prog_layers: None,
-                has_camera_or_media: false,
-                has_mediasdk_capture_layer: true,
-                allow_mediasdk_snapshot: true,
-                fast_scale: true,
-                is_dragging: false,
-                client_opt: None,
-            })
-            .unwrap();
-        let WorkerMsg::PreviewFrameReady { scene_gen, image } =
-            rx.recv_timeout(Duration::from_secs(2)).unwrap()
-        else {
-            panic!("expected a newly composed frame");
-        };
+        worker.submit(PreviewJob {
+            capture_at: Instant::now(),
+            preview_gen: generation,
+            program_gen: 0,
+            canvas_w: 160,
+            canvas_h: 90,
+            target_phys_size: Some((160, 90)),
+            surface: None,
+            userdata_dir: PathBuf::new(),
+            layers,
+            program: ProgramPreview::Single,
+            awaiting_scene: false,
+            allow_mediasdk_snapshot: true,
+            fast_scale: true,
+            is_dragging: false,
+            client_opt: None,
+        });
+        let (scene_gen, image) = next_frames(&worker).preview.unwrap();
         assert_eq!(scene_gen, generation);
         assert_eq!(
             image.pixels[0].to_array(),
@@ -500,4 +885,12 @@ pub(in crate::app) fn spawn_avatar_worker(
             });
     }
     req_tx
+}
+
+#[test]
+fn small_machines_get_a_smaller_editor_preview() {
+    assert_eq!(preview_cap_for_cores(2), Some(960));
+    assert_eq!(preview_cap_for_cores(4), Some(1280));
+    assert_eq!(preview_cap_for_cores(8), None);
+    assert_eq!(preview_cap_for_cores(0), None);
 }

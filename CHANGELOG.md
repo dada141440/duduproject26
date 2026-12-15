@@ -2,6 +2,47 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
+## [1.6.2] - 2026-12-15
+
+### Added
+- Switch between Landscape and Portrait in Scenes. Each mode remembers its own scenes, selection and resolution. The first switch copies the existing scenes. Switching clears undo history and is disabled during streaming and recording.
+- Live Feed now shows plain messages by default. Open the feed gear → Custom CSS to preview a Tactical HUD preset or your own styles, apply them to both views, or reset to Standard. Alert Box styling is independent.
+- Setup now shows engine download size, average speed, estimated time left, elapsed time and unpacked file count separately from overall installation progress.
+- Display previews keep moving when a game or window closes. Preview follows the window selected by the engine after reopening, and no longer halves its refresh rate when switching focus before going live.
+- **Help > LIVE Diagnostics**: review and copy recent screen capture, encoder and outgoing video statistics during or after a broadcast. Reports exclude account details, source names, images and raw logs.
+- **TikTok LIVE notices**: host dialogs and brief notifications show the display text delivered by TikTok, independently of Live Feed filters. Chat messages do not trigger moderation warnings.
+
+### Fixed
+- Browser Source selection, movement and resizing now follow the visible overlay as alerts change. Transparent margins no longer block sources underneath.
+- Auto-sync reconnect now tries three times with increasing delays before ending the broadcast, and the message says how many attempts failed. Pressing Stop during reconnect cancels retries without reporting a dropped connection.
+- A source the canvas rejects once is retried after a short delay before it is reported as failed.
+- On PCs with 4 or fewer available CPU threads the editor preview is capped at 1280 pixels (960 with 2 threads or fewer). Streaming and recording output are unchanged.
+- Added **Lock orientation outside the Scenes tabs** in Settings > Video (on by default). While it is on, the canvas can change resolution but cannot flip between landscape and portrait, in the View menu, in Settings, or from the bandwidth preset.
+- The canvas size and orientation can no longer be changed while streaming or recording, from any code path.
+- Preview pixel buffers are recycled between frames instead of being allocated for every frame.
+- Preview keeps only the latest frame for each pane and reuses graphics resources across scene changes. Image caches discard the least recently used entries first. Preview copies of large images are scaled to at most 3840 pixels on the longest side.
+- When Windows is critically low on memory, the editor temporarily limits preview to 960 pixels on the longest side. Active transitions, LIVE and recording settings are preserved. Memory diagnostics for Lite and its child processes are saved in `memory.log` in the userdata folder (up to 256 KiB).
+- Browser Source supports native video capture up to 60 FPS and defaults to Full HD for new landscape or portrait sources. Setup can add browser support to an existing engine without reinstalling optional extensions.
+- Media, browser video and phone casting keep the last preview frame during minimize and refresh from the program canvas on restore. Moving focus to another app no longer limits preview frame rate.
+- Mobile Cast now checks AirPlay discovery before opening an iPhone receiver, prevents competing phone receivers and updates the preview when the phone rotates. Existing receiver names are preserved.
+- Starting LIVE now checks for moving video from the capture itself if the first frame checks fail. Animated overlays cannot stand in for a missing capture. If video is still unavailable, the message identifies the affected source and suggests how to restore it.
+- Window Capture labels scrcpy's video window as **Phone screen [scrcpy.exe]** and keeps the top of the phone screen visible from the first frame. Refreshing the list keeps the selected window, and a missing video feed can recover without switching to another device.
+- Preview now shows enabled source filters, including Chroma Key. Keyed areas reveal the layers below instead of showing the green backdrop.
+- Game Capture and Window Capture now wait for a closed game or app to reopen and reconnect automatically. Minecraft Java can reconnect after restarting without selecting the launcher or an unrelated Java window.
+- Media Source now fits video to portrait and landscape canvases, accepts non-ASCII file names, and applies volume and mute changes. Browser overlays such as SociaBuzz and Alert Box now update in the output as well as the preview.
+- Centered audio now plays on both sides. New microphones and the default Mic/Aux mix single-channel inputs to both ears. Scene edits and volume changes no longer reset microphone timing. Recording waits for the file to finish closing before reporting success.
+- Switching orientation keeps visible locked sources in frame. A rejected layer no longer removes other newly added sources. Studio Mode keeps Program separate from an empty Preview and retains the latest transition request.
+- Unreadable profiles no longer get silently overwritten. Invalid scene selections keep the scene collection, and nonpositive dimensions or frame rates revert to valid defaults.
+- Fixed zero-byte recordings of still images without mixer channels. Recording now reports empty output instead of treating it as a saved video.
+- Updating the official app to 1.42.0 no longer replaces Lite's compatible 1.41.2 engine. Setup also repairs an incomplete engine that causes `ls_browser.CreateParam` errors during device scans.
+- Fixed `Uninstall.exe` being left behind when the Finish screen stayed open. Clean removal now preserves unrelated files at the installation folder's top level and reports locked files instead of claiming success.
+- Fixed blank portrait previews and failed source attachment when rotating or changing scenes. LIVE setup checks for captures entirely outside the canvas, and output orientation follows the canvas dimensions even with older profiles.
+
+## [1.6.1] - 2026-12-14
+
+### Fixed
+- Removed Mobile Casting from Windows Setup. Install it from **Tools > Extension Hub** and restart Studio Lite.
+
 ## [1.6.0] - 2026-12-13
 
 ### Added

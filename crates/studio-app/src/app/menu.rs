@@ -73,9 +73,16 @@ impl StudioLiteApp {
             AddSourceChoice::Layer(LayerKind::MobileCast) => {
                 if !self.mobile_cast_installed {
                     self.hub.open = true;
+                } else if let Some(layer) = self
+                    .active_scene()
+                    .layers
+                    .iter()
+                    .find(|layer| layer.kind == LayerKind::MobileCast && layer.visible)
+                {
+                    self.edit_source_layer_id = Some(layer.id.clone());
                 } else {
                     self.add_source_kind = LayerKind::MobileCast;
-                    self.add_source_idx = 0;
+                    self.add_source_selection = None;
                     self.add_source_name =
                         format!("Mobile Cast {}", self.active_scene().layers.len() + 1);
                     self.show_add_source_modal = true;
@@ -139,6 +146,7 @@ impl StudioLiteApp {
     }
 
     pub(super) fn toggle_feed_popout(&mut self) {
+        self.feed_css_editor = None;
         self.live_feed_popped_out = !self.live_feed_popped_out;
         self.live_feed_settings_open = false;
         self.live_feed_applied_transparency = None;
@@ -202,12 +210,13 @@ impl StudioLiteApp {
             self.execute_hotkey_action(HotkeyAction::ToggleEcoMode);
         }
         ui.separator();
-        ui.add_enabled_ui(!self.is_live, |ui| {
+        let can_flip = self.can_resize_canvas() && !self.profile.lock_orientation;
+        ui.add_enabled_ui(can_flip, |ui| {
             for (portrait, label) in [(false, "Landscape (16:9)"), (true, "Portrait (9:16)")] {
                 let active = self.profile.is_portrait == portrait;
                 if ui.radio(active, label).clicked() {
                     if !active {
-                        self.apply_orientation(portrait);
+                        self.apply_canvas_size(self.profile.height, self.profile.width);
                     }
                     ui.close_menu();
                 }
@@ -232,6 +241,7 @@ impl StudioLiteApp {
             }
         }
         if checked(ui, "Live Feed", self.profile.show_live_feed) {
+            self.feed_css_editor = None;
             self.profile.show_live_feed = !self.profile.show_live_feed;
             self.save_profile();
         }
@@ -406,6 +416,9 @@ impl StudioLiteApp {
                         }
                     });
                     menu(ui, "Help", |ui| {
+                        if menu_command(ui, "LIVE Diagnostics...", true, None) {
+                            self.diagnostics.open = true;
+                        }
                         for (label, tab) in [
                             ("Keyboard Shortcuts...", SettingsTab::Hotkeys),
                             ("Engine & Updates...", SettingsTab::Stream),

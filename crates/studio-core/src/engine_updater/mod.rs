@@ -1,5 +1,6 @@
 use crate::bridge_client::{
-    cleanup_stale_staged_runtime_processes, is_supported_runtime_version, parse_semver_tuple,
+    cleanup_stale_staged_runtime_processes, is_reparse_point, is_supported_runtime_version,
+    parse_semver_tuple, ready_runtime_version, runtime_file_ready, runtime_files_ready,
     staged_runtime_version, validate_runtime_version,
 };
 use flate2::read::DeflateDecoder;
@@ -65,7 +66,7 @@ pub fn install_camera_support(
     validate_runtime_version(Some(version))?;
     let (manifest, hashes) =
         download::load_manifest(url, cancel, |p| camera_file(p).then_some(false))?;
-    let stage = project_root.join(".camera_staging");
+    let stage = project_root.join(format!(".camera_staging-{}", std::process::id()));
     let _guard = download::prepare_stage(&stage)?;
     download::stage_files(
         url,
@@ -76,7 +77,7 @@ pub fn install_camera_support(
         "Downloading Camera Support...",
         &mut on_progress,
     )?;
-    crate::authenticode::verify_staged_directory_authenticode(&stage, true)?;
+    crate::authenticode::verify_staged_directory_authenticode(&stage, true, cancel)?;
     if !camera_support_ready(&stage) {
         return Err("Incomplete camera package".into());
     }
@@ -119,14 +120,15 @@ pub use nsis::{
 use nsis::{fetch_nsis_md5_manifest, inflate_raw_deflate};
 use winhttp::winhttp_client;
 
+/// Pinned to the last upstream commit that touched `gift-ids.json` (fec90fe2, 2026-08-07)
+/// so a changed, removed or hijacked upstream repository cannot silently alter the Viewer
+/// Wishes gift catalog. Bump the pinned commit deliberately when refreshing the catalog.
+const GIFT_CATALOG_URL: &str = "https://raw.githubusercontent.com/WaGi-Coding/tiktok-gift-ids/fec90fe263d9fc9f209043e891bcc097727268f1/gift-ids.json";
+
 /// Catalog data only; no executable content is fetched for Viewer Wishes.
 pub fn download_wishes_catalog(cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>, String> {
-    let (status, data) = winhttp_client::https_get_bytes(
-        "https://raw.githubusercontent.com/WaGi-Coding/tiktok-gift-ids/main/gift-ids.json",
-        None,
-        Some(cancel),
-        |_| {},
-    )?;
+    let (status, data) =
+        winhttp_client::https_get_bytes(GIFT_CATALOG_URL, None, Some(cancel), |_| {})?;
     if status != 200 {
         return Err(format!("Gift catalog download failed (HTTP {status})"));
     }
@@ -169,9 +171,20 @@ const EXCLUDED_TOP_EXT: &[&str] = &[".pdb", ".log", ".backup", ".zip", ".html", 
 
 const EXCLUDED_MEDIASDK_PLUGINS: &[&str] = &[
     "effect_universal_canvas_filter.dll",
-    "browser_visual_source.dll",
     "graffiti_visual_source.dll",
 ];
+
+// Publish the dependency first and the native source last.
+const BROWSER_FILES: [&str; 2] = [
+    "capture_service_client.dll",
+    "resources/app/electron/sdk/lib/MediaSDK_V2/plugins/browser_visual_source.dll",
+];
+
+fn browser_support_ready(rt: &Path) -> bool {
+    BROWSER_FILES
+        .iter()
+        .all(|p| runtime_file_ready(&rt.join(p)))
+}
 
 /// Non-executable static assets omitted from TikTok's own `md5.json` in v1.41.2.
 /// Every other extracted file MUST be present in `md5.json` and pass MD5 verification.
@@ -309,6 +322,36 @@ pub struct EngineUpdateCheck {
     pub latest: EngineReleaseInfo,
     pub update_available: bool,
     pub supported: bool,
+}
+
+const PINNED_VERSION: &str = "1.41.2";
+const PINNED_URL: &str = "https://www.tiktok.com/tos-live-studio/releases/979472295/1.41.2/win32-x64/tiktok_live_studio-1.41.2-x64.exe";
+
+fn pinned_release() -> EngineReleaseInfo {
+    EngineReleaseInfo {
+        version: PINNED_VERSION.into(),
+        url: PINNED_URL.into(),
+        md5: "c31a4353dbf7b41cd6d630b54106cbd5".into(),
+        pack_size_mb: 820,
+    }
+}
+
+impl EngineUpdateCheck {
+    pub fn is_browser_repair(&self) -> bool {
+        self.update_available
+            && self.supported
+            && self.installed_version.as_deref() == Some(self.latest.version.as_str())
+    }
+
+    /// A phased rollout can advertise a newer ABI than Lite supports.
+    pub fn for_install(mut self) -> Self {
+        if !self.supported {
+            self.latest = pinned_release();
+            self.supported = is_supported_runtime_version(&self.latest.version);
+            self.update_available = false;
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,17 +531,44 @@ pub fn classify_engine_file(rel_slash: &str) -> Option<bool> {
     None
 }
 
-/// Checks TikTok's official public release settings API for the latest Windows engine version.
+// Offer the matching signed package even when the public rollout has moved
+// beyond the supported SDK. This is an opt-in update, never a boot prerequisite.
+pub(crate) fn browser_repair_offer(project_root: &Path) -> Option<EngineUpdateCheck> {
+    if browser_support_ready(&project_root.join(".runtime")) {
+        return None;
+    }
+    let installed = ready_runtime_version(project_root)?;
+    (installed == PINNED_VERSION).then(|| EngineUpdateCheck {
+        installed_version: Some(installed),
+        latest: pinned_release(),
+        update_available: true,
+        supported: true,
+    })
+}
+
+/// Checks for a local repair or a newer official Windows engine.
 pub fn check_latest_tiktok_engine(project_root: &Path) -> Result<EngineUpdateCheck, String> {
+    check_engine_release(project_root, &AtomicBool::new(false))
+}
+
+pub fn check_engine_release(
+    project_root: &Path,
+    cancel: &AtomicBool,
+) -> Result<EngineUpdateCheck, String> {
+    check_cancelled(cancel)?;
+    if let Some(repair) = browser_repair_offer(project_root) {
+        return Ok(repair);
+    }
     let installed_version = staged_runtime_version(project_root);
     let query_ver = installed_version.as_deref().unwrap_or("1.40.0");
     let mut last_err = String::new();
 
     for host in SETTINGS_HOSTS {
+        check_cancelled(cancel)?;
         let url = format!(
             "{host}/service/settings/v3/?caller_name=live_studio_upgrade_windows&aid=8311&device_platform=win&version_code={query_ver}"
         );
-        match winhttp_client::https_get_bytes(&url, None, None, |_| {}) {
+        match winhttp_client::https_get_bytes(&url, None, Some(cancel), |_| {}) {
             Ok((200, bytes)) => {
                 let text = String::from_utf8_lossy(&bytes);
                 match parse_tiktok_settings_release(&text) {
@@ -532,26 +602,68 @@ pub fn check_latest_tiktok_engine(project_root: &Path) -> Result<EngineUpdateChe
     Err(format!("Failed to check TikTok engine updates: {last_err}"))
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst).map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
-    let entries =
-        std::fs::read_dir(src).map_err(|e| format!("Failed reading {}: {e}", src.display()))?;
-    for entry in entries.flatten() {
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
-            std::fs::copy(&src_path, &dst_path).map_err(|e| {
-                format!(
-                    "Failed copying {} -> {}: {e}",
-                    src_path.display(),
-                    dst_path.display()
-                )
-            })?;
-        }
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err("Download cancelled".into());
     }
     Ok(())
+}
+
+fn copy_bridge_entry(src: &Path, dst: &Path) -> Result<(), String> {
+    if is_reparse_point(src) || is_reparse_point(dst) {
+        return Err(format!(
+            "Refusing to copy a linked bridge path: {}",
+            src.display()
+        ));
+    }
+    if src.is_dir() {
+        std::fs::create_dir_all(dst).map_err(|e| format!("Creating {}: {e}", dst.display()))?;
+        let entries =
+            std::fs::read_dir(src).map_err(|e| format!("Reading {}: {e}", src.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Reading {}: {e}", src.display()))?;
+            copy_bridge_entry(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        std::fs::copy(src, dst)
+            .map_err(|e| format!("Copying {} to {}: {e}", src.display(), dst.display()))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn copy_bridge(project_root: &Path, app_dst: &Path) -> Result<(), String> {
+    let src = project_root.join("bridge/app");
+    for name in [
+        "bridge.js",
+        "protocol_core.js",
+        "browser_source_preload.js",
+        "rpc",
+        "protocol",
+        "runtime",
+    ] {
+        copy_bridge_entry(&src.join(name), &app_dst.join(name))?;
+    }
+    if !app_dst
+        .join("node_modules/protobufjs/package.json")
+        .is_file()
+    {
+        copy_bridge_entry(&src.join("node_modules"), &app_dst.join("node_modules"))?;
+    }
+    Ok(())
+}
+
+// Stored outside .runtime so an engine replacement or deferred first install retains the choice.
+pub const INSTALL_MARKER: &str = ".studio-lite-install";
+
+pub fn installed_start_menu_preference(project_root: &Path) -> Option<bool> {
+    match std::fs::read(project_root.join(INSTALL_MARKER))
+        .ok()?
+        .as_slice()
+    {
+        b"start-menu=0" => Some(false),
+        b"start-menu=1" => Some(true),
+        _ => None,
+    }
 }
 
 /// Creates or refreshes both the Windows Start Menu shortcut (so pressing the Windows key and
@@ -590,14 +702,16 @@ pub fn ensure_windows_start_menu_shortcut(project_root: &Path) {
             .join("assets")
             .join("icon.ico");
         let local_lnk = project_root.join("TikTok LIVE Studio Lite.lnk");
-        let start_menu_lnk = std::env::var_os("APPDATA").map(|appdata| {
-            PathBuf::from(appdata)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs")
-                .join("TikTok LIVE Studio Lite.lnk")
-        });
+        let start_menu_lnk = std::env::var_os("APPDATA")
+            .filter(|_| installed_start_menu_preference(project_root) != Some(false))
+            .map(|appdata| {
+                PathBuf::from(appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join("TikTok LIVE Studio Lite.lnk")
+            });
 
         let stamp_path = project_root.join(".runtime").join(".shortcut_stamp");
         let expected_stamp = format!(
@@ -660,16 +774,121 @@ pub fn ensure_windows_start_menu_shortcut(project_root: &Path) {
     let _ = project_root;
 }
 
-/// Downloads the core engine files from TikTok's
-/// official CDN using HTTP Range on the non-solid NSIS archive, inflates them into a staged
-/// `.runtime_staging` directory, extracts `mediasdk_proto.json`, removes `main-bundle.js`, and
-/// atomically swaps `.runtime` so the app runs 100% standalone with zero bloat.
+fn require_browser_support(stage: &Path) -> Result<(), String> {
+    if !browser_support_ready(stage) {
+        return Err("Incomplete Browser Source package; installation not activated.".into());
+    }
+    Ok(())
+}
+
+fn publish_browser_support(stage: &Path, rt: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    require_browser_support(stage)?;
+    for file in BROWSER_FILES {
+        let dst = rt.join(file);
+        if dst.is_dir()
+            || dst
+                .ancestors()
+                .take_while(|p| p.starts_with(rt))
+                .any(is_reparse_point)
+        {
+            return Err(format!(
+                "Unsafe Browser Source destination: {}",
+                dst.display()
+            ));
+        }
+    }
+    check_cancelled(cancel)?;
+    // Same-version replacements only. Each rename publishes a complete signed DLL;
+    // an interruption before the plug-in arrives leaves a retryable legacy engine.
+    for file in BROWSER_FILES {
+        std::fs::rename(stage.join(file), rt.join(file))
+            .map_err(|e| format!("Installing {file}: {e}"))?;
+    }
+    Ok(())
+}
+
+pub struct PreparedBrowserRepair {
+    stage: StagingDirGuard,
+    runtime: PathBuf,
+}
+
+impl PreparedBrowserRepair {
+    pub fn activate(self, cancel: &AtomicBool) -> Result<(), String> {
+        publish_browser_support(&self.stage.path, &self.runtime, cancel)
+    }
+}
+
+/// Stage just the missing browser support before Setup commits an existing engine.
+pub fn prepare_browser_repair(
+    project_root: &Path,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(EngineDownloadProgress),
+) -> Result<Option<PreparedBrowserRepair>, String> {
+    if browser_repair_offer(project_root).is_none() {
+        return Ok(None);
+    }
+    check_cancelled(cancel)?;
+    let (manifest, hashes) = download::load_manifest(PINNED_URL, cancel, |path| {
+        BROWSER_FILES
+            .iter()
+            .any(|p| path.eq_ignore_ascii_case(p))
+            .then_some(false)
+    })?;
+    let stage = project_root.join(format!(".browser_staging-{}", std::process::id()));
+    let guard = download::prepare_stage(&stage)?;
+    download::stage_files(
+        PINNED_URL,
+        manifest,
+        &hashes,
+        &stage,
+        cancel,
+        "Downloading Browser Source...",
+        on_progress,
+    )?;
+    require_browser_support(&stage)?;
+    crate::authenticode::verify_staged_directory_authenticode(&stage, true, cancel)?;
+    Ok(Some(PreparedBrowserRepair {
+        stage: guard,
+        runtime: project_root.join(".runtime"),
+    }))
+}
+
 pub fn install_or_update_engine_from_cdn(
     project_root: &Path,
     release: &EngineReleaseInfo,
     cancel: &AtomicBool,
-    mut on_progress: impl FnMut(EngineDownloadProgress),
+    on_progress: impl FnMut(EngineDownloadProgress),
 ) -> Result<String, String> {
+    // Do not swap a working same-version engine: that would remove Mobile
+    // Casting, its driver marker, and other independently installed extensions.
+    if release.version == PINNED_VERSION
+        && release.url == PINNED_URL
+        && ready_runtime_version(project_root).as_deref() == Some(PINNED_VERSION)
+    {
+        if let Some(repair) = prepare_browser_repair(project_root, cancel, on_progress)? {
+            repair.activate(cancel)?;
+        }
+        return Ok(release.version.clone());
+    }
+    prepare_engine_from_cdn(project_root, project_root, release, cancel, on_progress)?
+        .activate(cancel)?;
+    ensure_windows_start_menu_shortcut(project_root);
+    Ok(release.version.clone())
+}
+
+pub struct PreparedEngine<'a> {
+    project_root: &'a Path,
+    stage: StagingDirGuard,
+}
+
+/// Verify the engine with the bridge being installed, without changing the active installation.
+pub fn prepare_engine_from_cdn<'a>(
+    project_root: &'a Path,
+    payload_root: &Path,
+    release: &EngineReleaseInfo,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(EngineDownloadProgress),
+) -> Result<PreparedEngine<'a>, String> {
     if !is_allowed_tiktok_release_url(&release.url) {
         return Err(format!("Refused non-TikTok release URL: {}", release.url));
     }
@@ -683,19 +902,20 @@ pub fn install_or_update_engine_from_cdn(
         files_total: 0,
     });
 
+    check_cancelled(cancel)?;
     // An explicit engine update should also refresh camera support if it was installed.
     let with_camera = is_camera_installed(project_root);
     let (manifest, hashes) = download::load_manifest(&release.url, cancel, |p| {
         classify_engine_file(p).or_else(|| (with_camera && camera_file(p)).then_some(false))
     })?;
     let files_total = manifest.files.len();
-    let temp_main_bundle = manifest
-        .files
-        .iter()
-        .any(|f| f.temp_only)
-        .then(|| project_root.join(".runtime_staging/_tmp_main_bundle.js"));
-    let staging_dir = project_root.join(".runtime_staging");
-    let mut staging_guard = download::prepare_stage(&staging_dir)?;
+    if !manifest.files.iter().any(|f| f.temp_only) {
+        return Err(
+            "TikTok package is missing main-bundle.js; cannot verify MediaSDK schema".into(),
+        );
+    }
+    let staging_dir = project_root.join(format!(".runtime_staging-{}", std::process::id()));
+    let staging_guard = download::prepare_stage(&staging_dir)?;
     let total_batch_bytes = download::stage_files(
         &release.url,
         manifest,
@@ -705,8 +925,8 @@ pub fn install_or_update_engine_from_cdn(
         &format!("Downloading TikTok engine v{}...", release.version),
         &mut on_progress,
     )?;
+    require_browser_support(&staging_dir)?;
     let files_done = files_total;
-
     // Verify Windows Authenticode signatures fail-closed on EVERY staged `.exe` and `.dll`
     // BEFORE running `TikTok LIVE Studio.exe` to extract the protobuf schema or committing into
     // `.runtime`. On any failure, `staging_guard` deletes `.runtime_staging` automatically and
@@ -718,7 +938,9 @@ pub fn install_or_update_engine_from_cdn(
         files_done,
         files_total,
     });
-    crate::authenticode::verify_staged_directory_authenticode(&staging_dir, true)?;
+    check_cancelled(cancel)?;
+    crate::authenticode::verify_staged_directory_authenticode(&staging_dir, true, cancel)?;
+    check_cancelled(cancel)?;
 
     // 4. Populate headless bridge app & extract MediaSDK protobuf schema from temp main-bundle.js
     on_progress(EngineDownloadProgress {
@@ -744,33 +966,14 @@ pub fn install_or_update_engine_from_cdn(
     std::fs::write(app_dst.join("package.json"), runtime_pkg)
         .map_err(|e| format!("Failed writing runtime package.json: {e}"))?;
 
-    for fname in ["bridge.js", "protocol_core.js", "browser_source_preload.js"] {
-        let src = project_root.join("bridge").join("app").join(fname);
-        if !src.is_file() {
-            let _ = std::fs::remove_dir_all(&staging_dir);
-            return Err(format!("Missing bridge script: {}", src.display()));
-        }
-        std::fs::copy(&src, app_dst.join(fname))
-            .map_err(|e| format!("Failed copying {fname}: {e}"))?;
-    }
-    for subdir in ["rpc", "protocol", "runtime"] {
-        let sub_src = project_root.join("bridge").join("app").join(subdir);
-        if sub_src.is_dir() {
-            copy_dir_recursive(&sub_src, &app_dst.join(subdir))?;
-        }
-    }
-    let node_modules_src = project_root.join("bridge").join("app").join("node_modules");
-    if node_modules_src.is_dir() {
-        copy_dir_recursive(&node_modules_src, &app_dst.join("node_modules"))?;
-    }
+    check_cancelled(cancel)?;
+    copy_bridge(payload_root, &app_dst)?;
+    check_cancelled(cancel)?;
 
-    let proto_cache_dir = project_root.join("bridge").join("proto");
-    let _ = std::fs::create_dir_all(&proto_cache_dir);
-    let proto_cache_file = proto_cache_dir.join("mediasdk_proto.json");
     let proto_runtime_file = proto_dst_dir.join("mediasdk_proto.json");
-
-    if let Some(mb_path) = temp_main_bundle {
-        let extractor = project_root
+    {
+        let mb_path = staging_dir.join("_tmp_main_bundle.js");
+        let extractor = payload_root
             .join("scripts")
             .join("extract_mediasdk_proto.js");
         let staged_exe = staging_dir.join("TikTok LIVE Studio.exe");
@@ -792,9 +995,10 @@ pub fn install_or_update_engine_from_cdn(
             .output()
             .map_err(|e| format!("Failed running schema extractor: {e}"))?;
         // Remove temporary main-bundle.js immediately so zero OG bundle bloat remains on disk
-        let _ = std::fs::remove_file(&mb_path);
+        check_cancelled(cancel)?;
+        std::fs::remove_file(&mb_path)
+            .map_err(|e| format!("Removing temporary engine bundle: {e}"))?;
         if !output.status.success() || !proto_runtime_file.is_file() {
-            let _ = std::fs::remove_dir_all(&staging_dir);
             let stderr_snip = String::from_utf8_lossy(&output.stderr)
                 .trim()
                 .chars()
@@ -814,12 +1018,6 @@ pub fn install_or_update_engine_from_cdn(
                 "Failed extracting MediaSDK protobuf schema ({detail})"
             ));
         }
-        let _ = std::fs::copy(&proto_runtime_file, &proto_cache_file);
-    } else if proto_cache_file.is_file() {
-        let _ = std::fs::copy(&proto_cache_file, &proto_runtime_file);
-    } else {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return Err("main-bundle.js was missing from manifest and no cached schema exists".into());
     }
 
     let marker = serde_json::to_string_pretty(&json!({
@@ -832,7 +1030,11 @@ pub fn install_or_update_engine_from_cdn(
     std::fs::write(staging_dir.join(".staged_source.json"), marker)
         .map_err(|e| format!("Failed writing .staged_source.json: {e}"))?;
 
-    // 5. Atomically swap `.runtime_staging` into `.runtime`
+    if !runtime_files_ready(&staging_dir) {
+        return Err(
+            "Incomplete TikTok LIVE engine or MediaSDK schema; installation not activated.".into(),
+        );
+    }
     on_progress(EngineDownloadProgress {
         stage: "Finalizing standalone engine...".into(),
         downloaded_bytes: total_batch_bytes,
@@ -841,34 +1043,100 @@ pub fn install_or_update_engine_from_cdn(
         files_total,
     });
 
-    cleanup_stale_staged_runtime_processes(project_root);
-    let runtime_dir = project_root.join(".runtime");
-    let old_dir = project_root.join(".runtime_old");
-    if old_dir.exists() {
-        let _ = std::fs::remove_dir_all(&old_dir);
-    }
-    if runtime_dir.exists() {
-        std::fs::rename(&runtime_dir, &old_dir)
-            .map_err(|e| format!("Close running engine before updating (.runtime locked): {e}"))?;
-    }
-    if let Err(e) = std::fs::rename(&staging_dir, &runtime_dir) {
-        if old_dir.exists() {
-            let _ = std::fs::rename(&old_dir, &runtime_dir);
-        }
-        return Err(format!("Failed activating new .runtime: {e}"));
-    }
-    staging_guard.mark_committed();
-    if old_dir.exists() {
-        let _ = std::fs::remove_dir_all(&old_dir);
-    }
-    ensure_windows_start_menu_shortcut(project_root);
+    check_cancelled(cancel)?;
+    Ok(PreparedEngine {
+        project_root,
+        stage: staging_guard,
+    })
+}
 
-    Ok(release.version.clone())
+pub fn is_studio_runtime(rt: &Path) -> bool {
+    !is_reparse_point(rt)
+        && ((rt.join("TikTok LIVE Studio.exe").is_file()
+            && rt.join("resources/app/bridge.js").is_file())
+            || std::fs::read_to_string(rt.join(".staged_source.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{feff}')).ok())
+                .is_some_and(|m| m["standalone"] == true && m["version"].is_string()))
+}
+
+impl PreparedEngine<'_> {
+    pub fn activate(mut self, cancel: &AtomicBool) -> Result<(), String> {
+        let runtime = self.project_root.join(".runtime");
+        let old = self
+            .project_root
+            .join(format!(".runtime_old-{}", std::process::id()));
+        let replace = runtime
+            .try_exists()
+            .map_err(|e| format!("Checking .runtime: {e}"))?;
+        if is_reparse_point(&runtime)
+            || (replace
+                && !is_studio_runtime(&runtime)
+                && std::fs::read_dir(&runtime)
+                    .map_err(|e| format!("Reading .runtime: {e}"))?
+                    .next()
+                    .is_some())
+        {
+            return Err("The .runtime folder contains an unknown installation. Move it before installing the engine.".into());
+        }
+        check_cancelled(cancel)?;
+        cleanup_stale_staged_runtime_processes(self.project_root);
+        // Last cancellation point. Once the first rename succeeds, finish or roll back.
+        check_cancelled(cancel)?;
+        if replace {
+            std::fs::rename(&runtime, &old).map_err(|e| {
+                format!("Close running engine before updating (.runtime locked): {e}")
+            })?;
+        }
+        if let Err(e) = std::fs::rename(&self.stage.path, &runtime) {
+            if replace {
+                std::fs::rename(&old, &runtime).map_err(|rollback| {
+                    format!(
+                        "Activating engine: {e}. Could not restore {}: {rollback}",
+                        old.display()
+                    )
+                })?;
+            }
+            return Err(format!("Failed activating new .runtime: {e}"));
+        }
+        self.stage.mark_committed();
+        if replace {
+            std::fs::remove_dir_all(&old)
+                .map_err(|e| format!("Removing {}: {e}", old.display()))?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_uses_a_supported_package_during_a_newer_rollout() {
+        let check = EngineUpdateCheck {
+            installed_version: Some("1.42.0".into()),
+            latest: EngineReleaseInfo {
+                version: "1.42.0".into(),
+                url: "https://www.tiktok.com/unsupported.exe".into(),
+                md5: String::new(),
+                pack_size_mb: 0,
+            },
+            supported: false,
+            update_available: false,
+        };
+        let install = check.for_install();
+        assert!(install.supported);
+        assert!(is_allowed_tiktok_release_url(&install.latest.url));
+        assert!(
+            install
+                .latest
+                .url
+                .contains(&format!("/{}/", install.latest.version))
+        );
+        assert!(validate_runtime_version(Some(&install.latest.version)).is_ok());
+        assert_eq!(install.clone().for_install(), install);
+    }
 
     #[test]
     fn parses_official_tiktok_settings_release_and_rejects_untrusted_hosts() {
@@ -903,6 +1171,10 @@ mod tests {
             Some(false)
         );
         assert_eq!(classify_engine_file("ttnet.json"), Some(false));
+        assert_eq!(
+            classify_engine_file("capture_service_client.dll"),
+            Some(false)
+        );
         assert_eq!(classify_engine_file("locales/en-US.pak"), Some(false));
         assert_eq!(classify_engine_file("data/icudtl.dat"), Some(false));
         assert_eq!(
@@ -935,6 +1207,15 @@ mod tests {
             ),
             Some(false)
         );
+
+        for file in [
+            "fav_visual_source.dll",
+            "image_visual_source.dll",
+            "browser_visual_source.dll",
+        ] {
+            let path = format!("resources/app/electron/sdk/lib/MediaSDK_V2/plugins/{file}");
+            assert_eq!(classify_engine_file(&path), Some(false));
+        }
 
         // Bloat must be excluded
         assert_eq!(classify_engine_file("lynx.dll"), None);
@@ -1210,6 +1491,57 @@ mod tests {
             "committed staging dir must not be deleted"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancellation_after_verification_preserves_active_runtime_and_staging_collisions() {
+        let root = std::env::temp_dir().join(format!("ttl_commit_test_{}", std::process::id()));
+        let runtime = root.join(".runtime");
+        let stage = root.join("stage");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let previous = br#"{"standalone":true,"version":"1.41.2"}"#;
+        std::fs::write(runtime.join(".staged_source.json"), previous).unwrap();
+        let prepared = PreparedEngine {
+            project_root: &root,
+            stage: download::prepare_stage(&stage).unwrap(),
+        };
+        std::fs::write(stage.join("file"), b"verified").unwrap();
+        assert!(download::prepare_stage(&stage).is_err());
+        assert!(stage.join("file").is_file());
+        let error = prepared.activate(&AtomicBool::new(true)).unwrap_err();
+        assert!(error.contains("cancelled"));
+        assert_eq!(
+            std::fs::read(runtime.join(".staged_source.json")).unwrap(),
+            previous
+        );
+        assert!(!stage.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn browser_repair_rejects_partial_or_cancelled_packages_and_keeps_extensions() {
+        let root = std::env::temp_dir().join(format!("ttl_browser_test_{}", std::process::id()));
+        let _cleanup = download::prepare_stage(&root).unwrap();
+        let rt = root.join(".runtime");
+        let stage = root.join("stage");
+        let [client, plugin] = BROWSER_FILES;
+        for dir in [&rt, &stage] {
+            std::fs::create_dir_all(dir.join(plugin).parent().unwrap()).unwrap();
+        }
+        let marker = rt.join(".mobile_cast_installed");
+        std::fs::write(&marker, b"driver hashes").unwrap();
+        std::fs::write(rt.join(client), b"old").unwrap();
+        std::fs::write(stage.join(client), b"new").unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(publish_browser_support(&stage, &rt, &cancel).is_err());
+        std::fs::write(stage.join(plugin), b"browser").unwrap();
+        assert!(publish_browser_support(&stage, &rt, &AtomicBool::new(true)).is_err());
+        assert_eq!(std::fs::read(rt.join(client)).unwrap(), b"old");
+        assert!(!rt.join(plugin).exists());
+        publish_browser_support(&stage, &rt, &cancel).unwrap();
+        assert_eq!(std::fs::read(rt.join(client)).unwrap(), b"new");
+        assert_eq!(std::fs::read(rt.join(plugin)).unwrap(), b"browser");
+        assert_eq!(std::fs::read(marker).unwrap(), b"driver hashes");
     }
 
     #[test]

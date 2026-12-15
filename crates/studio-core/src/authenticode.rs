@@ -10,6 +10,7 @@
 //! every `.exe` and `.dll` before any binary is executed or committed into `.runtime`.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Verified Authenticode signer metadata returned on successful cryptographic trust verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,7 @@ pub fn is_authenticode_target_binary(path: &Path) -> bool {
 pub fn verify_staged_directory_authenticode(
     staging_dir: &Path,
     require_trusted_engine_signer: bool,
+    cancel: &AtomicBool,
 ) -> Result<usize, String> {
     let mut binaries = Vec::new();
     collect_pe_binaries_recursive(staging_dir, &mut binaries)?;
@@ -67,6 +69,9 @@ pub fn verify_staged_directory_authenticode(
         ));
     }
     for bin_path in &binaries {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Download cancelled".into());
+        }
         let info = verify_file_authenticode(bin_path).map_err(|e| {
             let rel = bin_path
                 .strip_prefix(staging_dir)
@@ -695,7 +700,12 @@ mod tests {
         let unsigned_dll = tmp.join("unsigned.dll");
         std::fs::write(&unsigned_dll, b"MZnot-a-signed-pe-binary").unwrap();
         assert!(verify_file_authenticode(&unsigned_dll).is_err());
-        assert!(verify_staged_directory_authenticode(&tmp, true).is_err());
+        assert!(verify_staged_directory_authenticode(&tmp, true, &AtomicBool::new(false)).is_err());
+        assert!(
+            verify_staged_directory_authenticode(&tmp, true, &AtomicBool::new(true))
+                .unwrap_err()
+                .contains("cancelled")
+        );
 
         // 2. Tampered copy of a signed Windows binary (flip a byte inside the hashed PE body,
         // NOT trailing certificate-table padding excluded from Authenticode PE hashing) must fail closed.

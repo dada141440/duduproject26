@@ -6,6 +6,17 @@ mod workers;
 
 pub(in crate::app) use workers::*;
 
+pub(in crate::app) fn native_capture_candidates(layers: &[Value]) -> Vec<Value> {
+    if layers
+        .iter()
+        .any(|l| l["visible"] != false && matches!(l["kind"].as_str(), Some("game" | "window")))
+    {
+        crate::win_preview::capture_windows()
+    } else {
+        Vec::new()
+    }
+}
+
 // Broadcast Studio Color System
 pub(in crate::app) const BG_STAGE: Color32 = Color32::from_rgb(11, 13, 17); // #0B0D11
 pub(in crate::app) const BG_CANVAS: Color32 = Color32::from_rgb(7, 8, 11); // #07080B
@@ -106,6 +117,19 @@ pub(in crate::app) struct SceneSnapshot {
     pub(in crate::app) active_scene_idx: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub(in crate::app) struct PreviewSurface {
+    pid: u32,
+    handle: usize,
+    serial: u64,
+}
+
+pub(in crate::app) struct SyncedScene {
+    pub(in crate::app) layers: Vec<SyncedLayerInfo>,
+    pub(in crate::app) waiting: Vec<Value>,
+    pub(in crate::app) surface: Option<PreviewSurface>,
+}
+
 pub(in crate::app) enum WorkerMsg {
     BridgeReady {
         client: Arc<BridgeClient>,
@@ -132,14 +156,6 @@ pub(in crate::app) enum WorkerMsg {
         end_time: i64,
     },
     BoostedUsersUpdated(i64),
-    PreviewFrameReady {
-        scene_gen: u64,
-        image: ColorImage,
-    },
-    ProgramPreviewFrameReady {
-        scene_gen: u64,
-        image: ColorImage,
-    },
     BrowserContentBoundsReady(Vec<BrowserContentBounds>),
     AudioPeaksUpdated(HashMap<String, [f32; 2]>),
     ImageFilePicked {
@@ -170,8 +186,12 @@ pub(in crate::app) enum WorkerMsg {
         stream_id: String,
         output_path: String,
     },
-    RecordingStopped(String),
-    SceneSynced(Vec<SyncedLayerInfo>),
+    RecordingStopped(Result<String, String>),
+    SceneSynced(Result<SyncedScene, String>),
+    WindowsProbed {
+        generation: u64,
+        found: bool,
+    },
     LiveStarted {
         room_id: String,
         stream_id: String,
@@ -189,6 +209,7 @@ pub(in crate::app) enum WorkerMsg {
         image: Option<ColorImage>,
     },
     StreamSyncState(Option<String>),
+    LiveSample(diagnostics::Sample),
     TelemetryTick {
         send_bitrate_kbps: f64,
         enc_fps: f64,
@@ -265,19 +286,38 @@ pub(in crate::app) fn profile_file_path(project_root: &Path) -> PathBuf {
 
 pub(crate) const APP_WINDOW_TITLE: &str = "TikTok LIVE Studio Lite";
 
-pub(in crate::app) fn load_saved_profile(project_root: &Path) -> (ObsProfile, bool) {
-    let path = profile_file_path(project_root);
-    if !path.exists() {
-        let fresh = ObsProfile {
-            audio_channels: default_initial_audio_channels(),
-            audio_default_migrated: true,
-            ..ObsProfile::default()
-        };
-        return (fresh, false);
+fn fresh_profile() -> ObsProfile {
+    ObsProfile {
+        audio_channels: default_initial_audio_channels(),
+        audio_default_migrated: true,
+        mic_mono_migrated: true,
+        ..ObsProfile::default()
     }
-    if let Ok(raw) = std::fs::read_to_string(path)
-        && let Ok(mut prof) = serde_json::from_str::<ObsProfile>(raw.trim_start_matches('\u{feff}'))
-    {
+}
+
+fn write_new_profile_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create_new(path)?;
+    if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn load_saved_profile(project_root: &Path) -> std::io::Result<(ObsProfile, Option<String>)> {
+    let path = profile_file_path(project_root);
+    let raw = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((fresh_profile(), None));
+        }
+        Err(err) => return Err(err),
+    };
+    let json = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw);
+    if let Ok(mut prof) = serde_json::from_slice::<ObsProfile>(json) {
+        prof.normalize_video_settings();
         if prof.scenes.is_empty() {
             prof.scenes.push(ObsScene {
                 id: "scene_1".into(),
@@ -301,17 +341,36 @@ pub(in crate::app) fn load_saved_profile(project_root: &Path) -> (ObsProfile, bo
                 }
             }
         }
-        return (prof, true);
+        return Ok((prof, None));
     }
-    (ObsProfile::default(), false)
+
+    // Keep the exact input, including a BOM or invalid UTF-8. Never overwrite
+    // a previous recovery copy or permit autosave if the backup failed.
+    let backup = path.with_extension(format!(
+        "corrupt-{}-{}.json",
+        now_unix_ms(),
+        std::process::id()
+    ));
+    write_new_profile_file(&backup, &raw)?;
+    Ok((
+        fresh_profile(),
+        Some(format!(
+            "Profile could not be loaded. Original saved to {}",
+            backup.display()
+        )),
+    ))
 }
 
-pub(in crate::app) fn save_profile_to_disk(project_root: &Path, profile: &ObsProfile) {
-    let dir = userdata_dir(project_root);
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(txt) = serde_json::to_string_pretty(profile) {
-        let _ = std::fs::write(profile_file_path(project_root), txt);
+fn save_profile_to_disk(project_root: &Path, profile: &ObsProfile) -> std::io::Result<()> {
+    std::fs::create_dir_all(userdata_dir(project_root))?;
+    let path = profile_file_path(project_root);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), now_unix_ms()));
+    write_new_profile_file(&tmp, &serde_json::to_vec_pretty(profile)?)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err);
     }
+    Ok(())
 }
 
 pub(in crate::app) fn format_account_handle(nickname: &str, uid: &str) -> String {
@@ -343,6 +402,7 @@ pub(crate) fn run_headless_self_check(project_root: &Path) -> Result<(), String>
             "bridge/app/protocol/ipc_browser.js",
             "bridge/app/runtime/browser_source.js",
             "bridge/app/runtime/capture_guard.js",
+            "bridge/app/runtime/visual_sources.js",
             "scripts/extract_mediasdk_proto.js",
         ] {
             let p = project_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -555,6 +615,7 @@ pub(crate) fn run_headless_self_check(project_root: &Path) -> Result<(), String>
 
 pub struct StudioLiteApp {
     pub(in crate::app) project_root: PathBuf,
+    pub(in crate::app) egui_ctx: egui::Context,
     pub(in crate::app) tx: mpsc::Sender<WorkerMsg>,
     pub(in crate::app) rx: mpsc::Receiver<WorkerMsg>,
     pub(in crate::app) bridge: Option<Arc<BridgeClient>>,
@@ -585,6 +646,7 @@ pub struct StudioLiteApp {
 
     // Scenes, Sources, Audio Mixer, Output Profile
     pub(in crate::app) profile: ObsProfile,
+    profile_read_only: bool,
     pub(in crate::app) catalog: HardwareCatalog,
     pub(in crate::app) selected_layer_id: Option<String>,
     pub(in crate::app) active_drag: Option<ActiveCanvasDrag>,
@@ -596,11 +658,9 @@ pub struct StudioLiteApp {
     pub(in crate::app) program_scene_gen: u64,
     pub(in crate::app) preview_tex_slot: u8,
     pub(in crate::app) program_tex_slot: u8,
-    pub(in crate::app) preview_inflight: Arc<AtomicBool>,
-    pub(in crate::app) preview_worker_tx: mpsc::SyncSender<PreviewJob>,
+    pub(in crate::app) preview_worker: PreviewWorker,
     pub(in crate::app) last_preview_tick: Instant,
     pub(in crate::app) last_stage_phys_size: Option<(u32, u32)>,
-    pub(in crate::app) local_image_cache: Arc<std::sync::Mutex<PreviewImageCache>>,
     pub(in crate::app) preview_buffers_trimmed: bool,
     pub(in crate::app) preview_paused_by_eco: bool,
     pub(in crate::app) audio_peaks: HashMap<String, [f32; 2]>,
@@ -608,11 +668,18 @@ pub struct StudioLiteApp {
     pub(in crate::app) peaks_worker_tx: mpsc::SyncSender<Arc<BridgeClient>>,
     pub(in crate::app) last_peaks_tick: Instant,
     pub(in crate::app) sync_inflight: Arc<AtomicBool>,
+    pub(in crate::app) scene_sync_pending: bool,
     pub(in crate::app) scene_synced_once: bool,
+    pub(in crate::app) preview_surface: Option<PreviewSurface>,
+    pub(in crate::app) preview_windows: HashMap<String, (u64, u32)>,
+    pub(in crate::app) waiting_windows: Arc<[Value]>,
+    pub(in crate::app) last_window_check: Instant,
+    pub(in crate::app) window_probe_inflight: bool,
     pub(in crate::app) preview_frames_after_sync: u32,
     pub(in crate::app) scene_dirty: bool,
     pub(in crate::app) last_scene_sync: Instant,
     pub(in crate::app) browser_loading_layers: HashMap<String, Instant>,
+    pub(in crate::app) browser_bounds: HashMap<String, Rect>,
     pub(in crate::app) last_slideshow_tick: Instant,
     pub(in crate::app) auto_screenshot_path: Option<PathBuf>,
     pub(in crate::app) auto_screenshot_requested: bool,
@@ -642,7 +709,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) show_advanced_audio_modal: bool,
     pub(in crate::app) show_add_source_modal: bool,
     pub(in crate::app) add_source_kind: LayerKind,
-    pub(in crate::app) add_source_idx: usize,
+    pub(in crate::app) add_source_selection: Option<(String, u64)>,
     pub(in crate::app) add_source_capture_audio: bool,
     pub(in crate::app) camera_mode: (i32, i32, i32),
     pub(in crate::app) wish_session: WishSession,
@@ -705,6 +772,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) source_row_drag: Option<String>,
 
     // Live Broadcast Telemetry
+    pub(in crate::app) diagnostics: diagnostics::LiveDiagnostics,
     pub(in crate::app) is_live: bool,
     pub(in crate::app) live_stop_flag: Option<Arc<AtomicBool>>,
     pub(in crate::app) active_room_id: String,
@@ -723,7 +791,10 @@ pub struct StudioLiteApp {
 
     // Live Feed (Comments, Follows, Gifts, Shares, Likes, Joins, Subscribes)
     pub(in crate::app) live_feed: LiveFeedState,
+    pub(in crate::app) host_notices: host_notices::HostNotices,
     pub(in crate::app) live_feed_settings_open: bool,
+    pub(in crate::app) feed_style: crate::obs_model::LiveFeedStyle,
+    pub(in crate::app) feed_css_editor: Option<docks::FeedCssEditor>,
     pub(in crate::app) live_feed_popped_out: bool,
     pub(in crate::app) live_feed_always_on_top: bool,
     pub(in crate::app) live_feed_applied_transparency: Option<(bool, u8, bool)>,
@@ -800,9 +871,21 @@ impl StudioLiteApp {
             auto_open_modal.as_deref() == Some("extension_hub"),
         );
         hub.camera_active = studio_core::engine_updater::is_camera_installed(&project_root);
-        let (mut profile, loaded_from_disk) = load_saved_profile(&project_root);
-        if loaded_from_disk && migrate_audio_defaults(&mut profile) {
-            save_profile_to_disk(&project_root, &profile);
+        let (mut profile, mut profile_warning, profile_read_only) =
+            match load_saved_profile(&project_root) {
+                Ok((profile, warning)) => (profile, warning, false),
+                Err(err) => (
+                    fresh_profile(),
+                    Some(format!(
+                        "Profile recovery failed. Saving is disabled to protect the original: {err}"
+                    )),
+                    true,
+                ),
+            };
+        if migrate_audio_defaults(&mut profile)
+            && let Err(err) = save_profile_to_disk(&project_root, &profile)
+        {
+            profile_warning = Some(format!("Could not save audio settings: {err}"));
         }
 
         let cached_nick = profile.last_nickname.trim().to_string();
@@ -814,13 +897,12 @@ impl StudioLiteApp {
         };
 
         let initial_program_scene_idx = profile.active_scene_idx;
-        let preview_inflight = Arc::new(AtomicBool::new(false));
         let peaks_inflight = Arc::new(AtomicBool::new(false));
-        let local_image_cache = Arc::new(std::sync::Mutex::new(PreviewImageCache::default()));
-
-        let preview_worker_tx = spawn_preview_worker(
-            Arc::clone(&local_image_cache),
-            Arc::clone(&preview_inflight),
+        let preview_worker = spawn_preview_worker(
+            PreviewImageCache::default(),
+            Some(memory_guard::MemoryGuard::start(userdata_dir(
+                &project_root,
+            ))),
             tx.clone(),
             cc.egui_ctx.clone(),
         );
@@ -833,6 +915,7 @@ impl StudioLiteApp {
             Some(m) if m.eq_ignore_ascii_case("add_source") => Some(LayerKind::Game),
             Some("window_capture") => Some(LayerKind::Window),
             Some("camera") => Some(LayerKind::Camera),
+            Some("mobile_cast") => Some(LayerKind::MobileCast),
             Some("viewer_wishes" | "viewer_gifts") => Some(LayerKind::ViewerWishes),
             _ => None,
         };
@@ -856,6 +939,12 @@ impl StudioLiteApp {
             || auto_open_modal
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("live_feed_demo"));
+        let settings = &profile.live_feed_settings;
+        let feed_style =
+            crate::obs_model::LiveFeedStyle::compile(&settings.feed_css, settings.light_cards)
+                .unwrap_or_else(|_| {
+                    crate::obs_model::LiveFeedStyle::standard(settings.light_cards)
+                });
         let mut initial_live_feed = LiveFeedState::default();
         if auto_demo_live_feed {
             initial_live_feed.populate_demo_preview();
@@ -864,6 +953,7 @@ impl StudioLiteApp {
         let _ = disable_current_process_eco_qos();
         let (default_browser_w, default_browser_h) =
             default_browser_source_dimensions(profile.width, profile.height);
+        let default_browser_fps = profile.fps.clamp(5, 60) as u32;
 
         let edit_source_layer_id = auto_open_modal
             .as_deref()
@@ -872,13 +962,14 @@ impl StudioLiteApp {
             .map(|l| l.id.clone());
         let mut app = Self {
             project_root: project_root.clone(),
+            egui_ctx: cc.egui_ctx.clone(),
             tx: tx.clone(),
             rx,
             bridge: None,
             win32_window_icons,
             win32_icons_applied,
             busy_label: Some("Starting...".into()),
-            error_banner: None,
+            error_banner: profile_warning,
             ttnet_ready: false,
             metasec_ready: false,
             mediasdk_ready: false,
@@ -894,6 +985,7 @@ impl StudioLiteApp {
             qr_poll_inflight: Arc::new(AtomicBool::new(false)),
             last_qr_poll: Instant::now(),
             profile,
+            profile_read_only,
             catalog: HardwareCatalog::default(),
             selected_layer_id: None,
             active_drag: None,
@@ -903,11 +995,9 @@ impl StudioLiteApp {
             program_scene_gen: 0,
             preview_tex_slot: 0,
             program_tex_slot: 0,
-            preview_inflight,
-            preview_worker_tx,
+            preview_worker,
             last_preview_tick: Instant::now(),
             last_stage_phys_size: None,
-            local_image_cache,
             preview_buffers_trimmed: false,
             preview_paused_by_eco: false,
             audio_peaks: HashMap::new(),
@@ -915,11 +1005,18 @@ impl StudioLiteApp {
             peaks_worker_tx,
             last_peaks_tick: Instant::now(),
             sync_inflight: Arc::new(AtomicBool::new(false)),
+            scene_sync_pending: false,
             scene_synced_once: false,
+            preview_surface: None,
+            preview_windows: HashMap::new(),
+            waiting_windows: Arc::default(),
+            last_window_check: Instant::now(),
+            window_probe_inflight: false,
             preview_frames_after_sync: 0,
             scene_dirty: false,
             last_scene_sync: Instant::now(),
             browser_loading_layers: HashMap::new(),
+            browser_bounds: HashMap::new(),
             last_slideshow_tick: Instant::now(),
             auto_screenshot_path,
             auto_screenshot_requested: false,
@@ -943,7 +1040,7 @@ impl StudioLiteApp {
             show_advanced_audio_modal: false,
             show_add_source_modal: auto_source.is_some(),
             add_source_kind: auto_source.unwrap_or(LayerKind::Monitor),
-            add_source_idx: 0,
+            add_source_selection: None,
             add_source_capture_audio: false,
             camera_mode: (1280, 720, 30),
             wish_session: WishSession::default(),
@@ -1011,6 +1108,9 @@ impl StudioLiteApp {
             history_hold_until: Instant::now(),
             snap_guides: SnapGuides::default(),
             source_row_drag: None,
+            diagnostics: diagnostics::LiveDiagnostics::new(
+                auto_open_modal.as_deref() == Some("live_diagnostics"),
+            ),
             is_live: false,
             live_stop_flag: None,
             active_room_id: String::new(),
@@ -1027,7 +1127,10 @@ impl StudioLiteApp {
             health_prev_drops: None,
             health_drop_delta: 0,
             live_feed: initial_live_feed,
+            host_notices: host_notices::HostNotices::default(),
             live_feed_settings_open: auto_open_live_feed_gear,
+            feed_style,
+            feed_css_editor: None,
             live_feed_popped_out: false,
             live_feed_always_on_top: false,
             live_feed_applied_transparency: None,
@@ -1066,11 +1169,11 @@ impl StudioLiteApp {
             mobile_cast_progress: None,
             mobile_cast_status: String::new(),
             add_source_mobile_proto: 1, // iOS Wireless (AirPlay)
-            add_source_mobile_name: "TikTok LIVE Studio Lite".into(),
+            add_source_mobile_name: String::new(),
             add_source_browser_url: String::new(),
             add_source_browser_w: default_browser_w,
             add_source_browser_h: default_browser_h,
-            add_source_browser_fps: 20,
+            add_source_browser_fps: default_browser_fps,
             add_source_browser_muted: false,
             add_source_browser_css: String::new(),
             edit_browser_url_draft: None,
@@ -1096,7 +1199,7 @@ impl StudioLiteApp {
             });
         }
         suppress_mobile_cast_auto_uac(&project_root);
-        app.check_staged_runtime_version_guard(None);
+        // Boot selects or repairs the runtime before the version guard checks the running bridge.
         Self::spawn_bridge_boot(project_root, tx);
         app
     }
@@ -1116,6 +1219,66 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_profile_is_preserved_byte_for_byte_before_autosave() {
+        let base = std::env::temp_dir().join(format!(
+            "ttl_corrupt_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let dir = userdata_dir(&base);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = profile_file_path(&base);
+        let raw = b"\xef\xbb\xbf{\"scenes\":[\xff";
+        std::fs::write(&path, raw).unwrap();
+        let (recovered, warning) = load_saved_profile(&base).unwrap();
+        assert!(warning.is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        save_profile_to_disk(&base, &recovered).unwrap();
+        assert!(load_saved_profile(&base).unwrap().1.is_none());
+        let backup = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p != &path)
+            .unwrap();
+        assert_eq!(std::fs::read(backup).unwrap(), raw);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn invalid_scene_selection_and_video_settings_preserve_the_collection() {
+        let base = std::env::temp_dir().join(format!(
+            "ttl_selection_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        std::fs::create_dir_all(userdata_dir(&base)).unwrap();
+        let mut cfg = serde_json::to_value(ObsProfile::default()).unwrap();
+        cfg["scenes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"second","name":"Portrait","layers":[]}));
+        cfg["active_scene_idx"] = json!(-1);
+        for (w, h, fps, portrait, expected) in [
+            (0, 0, 0, false, (1920, 1080, 60)),
+            (-720, -1280, -30, true, (1080, 1920, 60)),
+            (720, 1280, 30, false, (720, 1280, 30)),
+        ] {
+            cfg["width"] = json!(w);
+            cfg["height"] = json!(h);
+            cfg["fps"] = json!(fps);
+            cfg["is_portrait"] = json!(portrait);
+            std::fs::write(profile_file_path(&base), cfg.to_string()).unwrap();
+            let (p, warning) = load_saved_profile(&base).unwrap();
+            assert!(warning.is_none());
+            assert_eq!(p.active_scene_idx, 0);
+            assert_eq!(p.scenes[1].name, "Portrait");
+            assert_eq!((p.width, p.height, p.fps), expected);
+            assert_eq!(p.is_portrait, expected.1 > expected.0);
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn load_saved_profile_handles_missing_file_bom_json_and_empty_scenes() {
         let base = std::env::temp_dir().join(format!(
             "ttl_state_profile_test_{}_{}",
@@ -1126,8 +1289,8 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
 
         // Missing file -> fresh default profile with migrated audio channels
-        let (fresh, existed) = load_saved_profile(&base);
-        assert!(!existed);
+        let (fresh, warning) = load_saved_profile(&base).unwrap();
+        assert!(warning.is_none());
         assert!(fresh.audio_default_migrated);
         assert!(!fresh.scenes.is_empty());
 
@@ -1135,16 +1298,16 @@ mod tests {
         let empty_scenes_prof = ObsProfile {
             width: 1080,
             height: 1920,
-            is_portrait: true,
+            is_portrait: false, // older/imported profile with a stale orientation flag
             scenes: Vec::new(),
             ..ObsProfile::default()
         };
-        save_profile_to_disk(&base, &empty_scenes_prof);
+        save_profile_to_disk(&base, &empty_scenes_prof).unwrap();
         let prof_path = profile_file_path(&base);
         let saved_raw = std::fs::read_to_string(&prof_path).unwrap();
         std::fs::write(&prof_path, format!("\u{feff}{saved_raw}")).unwrap();
-        let (loaded, existed2) = load_saved_profile(&base);
-        assert!(existed2);
+        let (loaded, warning) = load_saved_profile(&base).unwrap();
+        assert!(warning.is_none());
         assert_eq!(loaded.width, 1080);
         assert_eq!(loaded.height, 1920);
         assert!(loaded.is_portrait);
@@ -1165,9 +1328,9 @@ mod tests {
             }],
             ..ObsProfile::default()
         };
-        save_profile_to_disk(&base, &legacy_browser_prof);
-        let (loaded_legacy, existed3) = load_saved_profile(&base);
-        assert!(existed3);
+        save_profile_to_disk(&base, &legacy_browser_prof).unwrap();
+        let (loaded_legacy, warning) = load_saved_profile(&base).unwrap();
+        assert!(warning.is_none());
         assert!(loaded_legacy.scenes[0].layers[0].image_path.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);

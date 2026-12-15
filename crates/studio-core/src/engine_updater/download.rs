@@ -1,5 +1,6 @@
 use super::*;
 use std::io::Write;
+use std::time::{Duration, Instant};
 
 pub(super) fn load_manifest(
     url: &str,
@@ -29,9 +30,7 @@ pub(super) fn load_manifest(
 }
 
 pub(super) fn prepare_stage(dir: &Path) -> Result<StagingDirGuard, String> {
-    if dir.exists() {
-        std::fs::remove_dir_all(dir).map_err(|e| format!("Clearing {}: {e}", dir.display()))?;
-    }
+    // Only the worker that successfully creates this directory owns its contents.
     std::fs::create_dir(dir).map_err(|e| format!("Creating {}: {e}", dir.display()))?;
     Ok(StagingDirGuard::new(dir.to_owned()))
 }
@@ -89,20 +88,27 @@ pub(super) fn stage_files(
             files_total: manifest.files.len(),
         })
     };
+    // Publish the total before waiting for the first CDN response. A byte-only
+    // threshold can leave slow connections without updates for many seconds.
+    progress(0, 0);
+    let interval = Duration::from_millis(250);
+    let mut last_update = Instant::now();
     for batch in batches {
-        let mut reported = downloaded_bytes;
         let (_, chunk) = winhttp_client::https_get_bytes(
             url,
             Some((batch.abs_start, batch.abs_end_inclusive)),
             Some(cancel),
             |n| {
                 downloaded_bytes += n as u64;
-                if downloaded_bytes - reported >= 512 * 1024 {
+                if downloaded_bytes == n as u64 || last_update.elapsed() >= interval {
                     progress(downloaded_bytes, files_done);
-                    reported = downloaded_bytes;
+                    last_update = Instant::now();
                 }
             },
         )?;
+        // A large batch can take time to unpack, even after its last byte arrived.
+        progress(downloaded_bytes, files_done);
+        last_update = Instant::now();
         for idx in batch.file_indices {
             let f = &manifest.files[idx];
             let offset = (manifest.db_abs_base + f.db_offset - batch.abs_start) as usize;
@@ -130,6 +136,10 @@ pub(super) fn stage_files(
             .map_err(|e| format!("Extracting {rel}: {e}"))?;
             hashes.verify_digest(&f.rel_path, digest)?;
             files_done += 1;
+            if last_update.elapsed() >= interval {
+                progress(downloaded_bytes, files_done);
+                last_update = Instant::now();
+            }
         }
         progress(downloaded_bytes, files_done);
     }

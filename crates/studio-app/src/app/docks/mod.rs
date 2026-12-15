@@ -2,6 +2,7 @@ use super::*;
 
 mod audio_mixer;
 mod live_feed;
+pub(in crate::app) use live_feed::FeedCssEditor;
 mod panels;
 mod widgets;
 

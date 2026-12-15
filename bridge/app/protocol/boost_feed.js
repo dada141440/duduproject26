@@ -479,7 +479,29 @@ const WEBCAST_IM_PROTO_JSON = {
               fields: {
                 key: { type: 'string', id: 1 },
                 default_pattern: { type: 'string', id: 2 },
+                pieces: { rule: 'repeated', type: 'TextPiece', id: 4 },
               },
+            },
+            TextPiece: {
+              fields: {
+                type: { type: 'int32', id: 1 },
+                string_value: { type: 'string', id: 11 },
+                user_value: { type: 'TextPieceUser', id: 21 },
+                gift_value: { type: 'TextPieceGift', id: 22 },
+                pattern_ref_value: { type: 'PatternRef', id: 24 },
+              },
+            },
+            TextPieceUser: {
+              fields: {
+                user: { type: 'User', id: 1 },
+                with_colon: { type: 'bool', id: 2 },
+              },
+            },
+            TextPieceGift: {
+              fields: { name_ref: { type: 'PatternRef', id: 2 } },
+            },
+            PatternRef: {
+              fields: { default_pattern: { type: 'string', id: 2 } },
             },
             Common: {
               fields: {
@@ -617,11 +639,43 @@ const WEBCAST_IM_PROTO_JSON = {
                 is_welcome: { type: 'bool', id: 7 },
               },
             },
+            // Host notices: LIVE Studio 1.41.2, 97933.e38cb75f.js (IM) and
+            // 17507.154fdf0e.js (webcast.data.PerceptionDialogInfo / PunishEventInfo).
+            NoticeMessage: {
+              fields: {
+                common: { type: 'Common', id: 1 },
+                title: { type: 'Text', id: 5 },
+                notice_content: { type: 'Text', id: 11 },
+              },
+            },
+            PerceptionDialogInfo: {
+              fields: {
+                title: { type: 'Text', id: 2 },
+                sub_title: { type: 'Text', id: 3 },
+              },
+            },
+            PunishEventInfo: {
+              fields: {
+                punish_type: { type: 'string', id: 1 },
+                punish_reason: { type: 'string', id: 2 },
+                punish_id: { type: 'string', id: 3 },
+              },
+            },
+            PerceptionMessage: {
+              fields: {
+                common: { type: 'Common', id: 1 },
+                dialog: { type: 'PerceptionDialogInfo', id: 2 },
+                punish_info: { type: 'PunishEventInfo', id: 3 },
+                toast: { type: 'Text', id: 6 },
+              },
+            },
             ControlMessage: {
               fields: {
                 common: { type: 'Common', id: 1 },
                 action: { type: 'int64', id: 2 },
                 tips: { type: 'string', id: 3 },
+                perception_dialog: { type: 'PerceptionDialogInfo', id: 5 },
+                punish_info: { type: 'PunishEventInfo', id: 7 },
               },
             },
           },
@@ -808,6 +862,54 @@ function formatImUser(userObj) {
   };
 }
 
+// 1.41.2 module 592493: render textual pieces of TikTok's fallback pattern.
+// No inferred violation labels, translations or reasons.
+function hostText(text) {
+  const pattern = text?.default_pattern || '';
+  return pattern.replace(/\{(\d*):*[^{}]*\}/g, (_, index) => {
+    const piece = text.pieces?.[Number(index)];
+    switch (piece?.type) {
+      case 1: return piece.string_value || '';
+      case 11: {
+        const name = piece.user_value?.user?.nickname;
+        return name && piece.user_value.with_colon ? `${name}:` : name || '';
+      }
+      case 12: return piece.gift_value?.name_ref?.default_pattern || '';
+      case 14: return piece.pattern_ref_value?.default_pattern || '';
+      default: return '';
+    }
+  }).trim();
+}
+
+// The main window in 23565.46fad8ad.js handles NoticeMessage, IMMsg.Perception
+// and ControlMessage separately. Module 215106 retracts matching credit mutes.
+function hostNotice(method, msg, outerId) {
+  const info = msg.punish_info;
+  const perception = method === 'WebcastPerceptionMessage';
+  if (perception && !info) return null;
+  const event = {
+    kind: 'hostNotice',
+    msgId: String(msg.common?.msg_id || outerId),
+    roomId: String(msg.common?.room_id || ''),
+    punishId: info?.punish_id || '',
+  };
+  if (perception && info.punish_type === 'muting_cancel' && info.punish_reason === 'CREDIT_MUTE') {
+    return event.punishId ? { ...event, retract: true } : null;
+  }
+  if (method === 'WebcastNoticeMessage') {
+    event.title = hostText(msg.title);
+    event.body = hostText(msg.notice_content);
+  } else {
+    const dialog = perception ? msg.dialog : msg.perception_dialog;
+    if (dialog?.title?.key && dialog.sub_title?.key) {
+      event.title = hostText(dialog.title);
+      event.body = hostText(dialog.sub_title);
+    }
+    if (perception && msg.toast) event.toast = hostText(msg.toast);
+  }
+  return event.title || event.body || event.toast ? event : null;
+}
+
 function createWebcastImCodec() {
   const root = protobuf.Root.fromJSON(WEBCAST_IM_PROTO_JSON);
   const PushFrame = root.lookupType('webcast.im.PushFrame');
@@ -822,6 +924,8 @@ function createWebcastImCodec() {
   const EmoteChatMessage = root.lookupType('webcast.im.EmoteChatMessage');
   const RoomMessage = root.lookupType('webcast.im.RoomMessage');
   const ControlMessage = root.lookupType('webcast.im.ControlMessage');
+  const NoticeMessage = root.lookupType('webcast.im.NoticeMessage');
+  const PerceptionMessage = root.lookupType('webcast.im.PerceptionMessage');
 
   const toObjOpts = { longs: String, defaults: false, arrays: true, objects: true };
 
@@ -1053,8 +1157,14 @@ function createWebcastImCodec() {
             text: content,
             timestampMs: safeNonNegInt(o.common && (o.common.create_time || o.common.createTime)) || Date.now(),
           });
-        } else if (method === 'WebcastControlMessage') {
-          const o = ControlMessage.toObject(ControlMessage.decode(payloadBuf), toObjOpts);
+        } else if (method === 'WebcastNoticeMessage' || method === 'WebcastPerceptionMessage' ||
+                   method === 'WebcastControlMessage') {
+          const type = method === 'WebcastNoticeMessage' ? NoticeMessage :
+            method === 'WebcastPerceptionMessage' ? PerceptionMessage : ControlMessage;
+          const o = type.toObject(type.decode(payloadBuf), toObjOpts);
+          const notice = hostNotice(method, o, outerMsgId);
+          if (notice) events.push(notice);
+          if (type !== ControlMessage) continue;
           const tips = String(o.tips || '').trim();
           const action = safeNonNegInt(o.action);
           const msgId = String((o.common && (o.common.msg_id || o.common.msgId)) || outerMsgId);

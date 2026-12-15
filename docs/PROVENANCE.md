@@ -8,6 +8,8 @@ This inventory is compiled strictly from existing source comments and `recorded-
 
 | Path | Function / Symbol / Section | Source Referenced in Comments | Category |
 | --- | --- | --- | --- |
+| `bridge/app/runtime/browser_source.js` | `createBrowserVisualLayer` | TikTok LIVE Studio 1.41.2 `main-bundle.js` (`startCaptureBrowserWindow`), `8504.a255e9e0.js` (`BrowserVisual`) | MediaSDK |
+| `bridge/app/runtime/visual_sources.js` | `checkBonjour`, `createMobileCast` | TikTok LIVE Studio 1.41.2 `main-bundle.js` (`IsInstallBonjour`), `50362.1e1a3cba.js` (`BytelinkVisual`), `56434.c0ab02d1.js` (phone receiver names) | MediaSDK |
 | `bridge/app/bridge.js` | `WIN32_METASEC_LICENSE` | `resources/app/electron/main-bundle.js` (win32 license) | Konstanta |
 | `bridge/app/bridge.js` | `QR_ASSURANCE_DOMAINS` | `main.041f3e00.js` (`_loginAssuranceDomain M`) & `main-bundle.js` (pse cookie domains) | Konstanta |
 | `bridge/app/bridge.js` | Linear peak -> OBS dB meter conversion | `main-bundle.js` (`SI()`) | Port logika |
@@ -15,6 +17,7 @@ This inventory is compiled strictly from existing source comments and `recorded-
 | `bridge/app/bridge.js` | `syncSessionCookiesAcrossDomains` & `sessionid` synthesis from `sessionid_ss` | `main-bundle.js` (`CD` / `syncSessionInfo`) | Port logika |
 | `bridge/app/bridge.js` | `ttFetchWithMeta` / `ttFetchJson` request pipeline | `main-bundle.js` (`NX` + `Vvr` + `jvr` + `uEe`) | Port logika |
 | `bridge/app/bridge.js` | `liveIm` (Live Webcast IM Feed Manager) | `static/js/async/97291.67755e8f.js` | Port logika / Format protokol |
+| `bridge/app/protocol/boost_feed.js`, `runtime/live_im.js`, `app/host_notices.rs` | Host notices, perception dialogs, credit mute retractions and toast timing | `97933.e38cb75f.js`, `17507.154fdf0e.js`, `40693.87793bf9.js` (IM types); `8504.a255e9e0.js`, `23565.46fad8ad.js` (modules 400231, 215106), `previewNew.7db1b8d4.js` (592493), `vendor.creator-ui.79e7fad2.js` (489235) | Port logika / Format protokol |
 | `bridge/app/rpc/auth.js` | `auth.checkQrConnect` (3 regional Passport cluster polling) | `main.041f3e00.js` (`checkQRCodeStateAcrossDomains`) | Port logika |
 | `bridge/app/rpc/boost.js` | `webcast.getBoostCards` | `modal.00e4f184.js` & `28455.ec179f97.js` | Port logika / Format protokol |
 | `bridge/app/rpc/boost.js` | `webcast.consumeBoostCard` | `modal.00e4f184.js` | Port logika / Format protokol |
@@ -22,6 +25,7 @@ This inventory is compiled strictly from existing source comments and `recorded-
 | `bridge/app/rpc/boost.js` | `webcast.getBoostedUsers` | `28455.ec179f97.js` (module `852927`) | Port logika / Format protokol |
 | `bridge/app/rpc/feed.js` | `im.sendChat` (`/webcast/room/chat/`) | `static/js/36399.62a12b47.js` | Port logika / Format protokol |
 | `bridge/app/rpc/scene.js` | `CANVAS_FILTER_TRANSITION` attachment | `8504.a255e9e0.js` | Format protokol |
+| `bridge/app/protocol/scene_visual.js` | `layoutCanvasId` selects the vertical slot for portrait scenes, excluding the unused zero ID | `8504.a255e9e0.js` (`fo`, `fn`) | Port logika |
 | `bridge/app/rpc/scene.js` | Primary microphone Lyrax AEC/ANS selection | `uot` (`Lve`) & `Ove` (TikTok LIVE Studio 1.41.2) | Port logika |
 | `bridge/app/rpc/stream.js` | `webcast.getGameTags` (`/webcast/room/hashtag/list/`) | `static/js/async/30186.09d686bd.js` (module `763030` `nv()`) | Port logika / Format protokol |
 | `bridge/app/rpc/stream.js` | `webcast.createRoom` (`/webcast/room/create/`) | `30186.09d686bd.js` (`getCreateRoomParams` `H`) & `8504.a255e9e0.js` (`sr()`) | Port logika / Format protokol |

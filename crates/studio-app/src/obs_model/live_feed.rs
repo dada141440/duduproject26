@@ -64,6 +64,8 @@ pub struct LiveFeedSettings {
     pub filter: LiveFeedFilter,
     #[serde(default)]
     pub light_cards: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub feed_css: String,
     #[serde(default = "default_true")]
     pub auto_scroll: bool,
     #[serde(default = "default_true")]
@@ -119,6 +121,7 @@ impl Default for LiveFeedSettings {
         Self {
             filter: LiveFeedFilter::All,
             light_cards: false,
+            feed_css: String::new(),
             auto_scroll: true,
             show_chat: true,
             show_gifts: true,
@@ -933,22 +936,16 @@ impl CompiledFeedTheme {
     }
 }
 
-fn strip_css_comments(raw: &str) -> String {
+fn strip_css_comments(mut raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
+    while let Some((before, comment)) = raw.split_once("/*") {
+        out.push_str(before);
+        let Some((_, after)) = comment.split_once("*/") else {
+            return out;
+        };
+        raw = after;
     }
+    out.push_str(raw);
     out
 }
 
@@ -959,6 +956,9 @@ pub fn parse_css_color_rgba(raw: &str) -> Option<[u8; 4]> {
     }
     if let Some(hex) = s.strip_prefix('#') {
         let hex = hex.trim();
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -995,7 +995,7 @@ pub fn parse_css_color_rgba(raw: &str) -> Option<[u8; 4]> {
         .or_else(|| low.strip_prefix("rgb("))
         .and_then(|rest| rest.strip_suffix(')'))?;
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    if parts.len() < 3 {
+    if !(3..=4).contains(&parts.len()) {
         return None;
     }
     let parse_chan = |p: &str| -> Option<u8> {
@@ -1035,7 +1035,7 @@ fn parse_css_px(raw: &str) -> Option<f32> {
         .trim()
         .trim_end_matches("px")
         .trim();
-    s.parse::<f32>().ok()
+    s.parse::<f32>().ok().filter(|px| px.is_finite())
 }
 
 fn parse_css_bool(raw: &str) -> Option<bool> {
@@ -1186,30 +1186,181 @@ pub fn compile_feed_theme_css(raw_css: &str, light_cards: bool) -> CompiledFeedT
         return theme;
     }
 
-    let parse_decls = |theme: &mut CompiledFeedTheme, scope: &str, block: &str| {
-        for decl in block.split(';') {
-            if let Some((k, v)) = decl.split_once(':') {
-                apply_css_decl(theme, scope, k, v);
-            }
-        }
-    };
+    // Preserve the permissive Alert Box editor, including partially typed rules.
+    let _ = css_declarations(&cleaned, |scope, key, value| {
+        apply_css_decl(&mut theme, scope, key, value);
+        Ok(())
+    });
+    theme
+}
 
-    if cleaned.contains('{') {
-        let mut rest = cleaned.as_str();
-        while let Some(open_idx) = rest.find('{') {
-            let selector = &rest[..open_idx];
-            let after_open = &rest[open_idx + 1..];
-            if let Some(close_idx) = after_open.find('}') {
-                parse_decls(&mut theme, selector, &after_open[..close_idx]);
-                rest = &after_open[close_idx + 1..];
-            } else {
-                parse_decls(&mut theme, selector, after_open);
-                break;
+fn css_declarations(
+    css: &str,
+    mut apply: impl FnMut(&str, &str, &str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut rest = css.trim();
+    let blocks = rest.contains('{');
+    while !rest.is_empty() {
+        let (selector, block, tail) = if blocks {
+            let (selector, body) = rest.split_once('{').ok_or("Expected a CSS rule.")?;
+            let (block, tail) = body.split_once('}').unwrap_or((body, ""));
+            (selector.trim(), block, tail.trim())
+        } else {
+            (":root", rest, "")
+        };
+        for decl in block.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (key, value) = decl.split_once(':').unwrap_or((decl, ""));
+            for scope in selector.split(',') {
+                apply(scope.trim(), key.trim(), value.trim())?;
             }
         }
-    } else {
-        parse_decls(&mut theme, ":root", &cleaned);
+        rest = tail;
+    }
+    Ok(())
+}
+
+/// Editor-only styling. Alert Box keeps its own CSS and original themed defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveFeedStyle {
+    pub card: CompiledFeedTheme,
+    pub ribbon: bool,
+    pub username: Option<[u8; 4]>,
+    pub avatar_size: f32,
+}
+
+impl LiveFeedStyle {
+    pub const HUD_CSS: &'static str = ":root {
+  --ribbon: true;
+  --inner-border: #947c52;
+  --avatar-brackets: true;
+  --corner-bars: true;
+}
+.card {
+  background: #141821;
+  color: #eef2f8;
+  border-width: 3px;
+  font-size: 12px;
+}
+.avatar { width: 30px; }
+.username { color: #fff; }
+.join { border-color: #2e769a; }";
+
+    pub fn standard(light: bool) -> Self {
+        let mut card = CompiledFeedTheme::default_for(light);
+        card.card_bg = [0; 4];
+        card.inner_border = None;
+        card.border_width = 0.0;
+        card.avatar_brackets = false;
+        card.corner_bars = false;
+        card.font_size = 12.5;
+        Self {
+            card,
+            ribbon: false,
+            username: None,
+            avatar_size: 26.0,
+        }
     }
 
-    theme
+    pub fn compile(css: &str, light: bool) -> Result<Self, &'static str> {
+        let mut style = Self::standard(light);
+        if css.trim().is_empty() {
+            return Ok(style);
+        }
+        let cleaned = strip_css_comments(css);
+        if cleaned.matches('{').count() != cleaned.matches('}').count() {
+            return Err("Check opening and closing braces.");
+        }
+        css_declarations(&cleaned, |selector, key, value| {
+            let value = value.trim_end_matches("!important").trim();
+            let color =
+                || parse_css_color_rgba(value).ok_or("Use hex, rgb(), rgba() or transparent.");
+            let px = || parse_css_px(value).ok_or("Expected a size in px.");
+            let boolean = || parse_css_bool(value).ok_or("Expected true or false.");
+            match (selector, key) {
+                (".username", "color") => style.username = Some(color()?),
+                (".avatar", "width") => style.avatar_size = px()?.clamp(16.0, 56.0),
+                (".message", "color" | "font-size") | (":root" | ".card", _) => {
+                    match key {
+                        "--ribbon" => {
+                            style.ribbon = boolean()?;
+                            return Ok(());
+                        }
+                        "--corner-bars" | "--avatar-brackets" => {
+                            boolean()?;
+                        }
+                        "--card-radius" | "border-radius" | "--border-width" | "border-width"
+                        | "--font-size" | "font-size" => {
+                            px()?;
+                        }
+                        "--inner-border" if value == "none" => {}
+                        "--inner-border" | "--card-bg" | "background" | "background-color"
+                        | "--card-text" | "color" | "--join-color" | "--chat-color"
+                        | "--host-color" | "--gift-color" | "--follow-color" | "--sub-color"
+                        | "--share-color" | "--like-color" => {
+                            color()?;
+                        }
+                        _ => return Err("Unsupported property. See CSS help for supported rules."),
+                    }
+                    apply_css_decl(&mut style.card, selector, key, value);
+                }
+                (
+                    ".join" | ".follow" | ".chat" | ".gift" | ".like" | ".share" | ".host" | ".sub",
+                    "border-color" | "accent-color",
+                ) => {
+                    color()?;
+                    let key = format!("--{}-color", &selector[1..]);
+                    apply_css_decl(&mut style.card, ":root", &key, value);
+                }
+                _ => return Err("Unsupported rule. See CSS help for supported selectors."),
+            }
+            Ok(())
+        })?;
+        Ok(style)
+    }
+}
+
+#[cfg(test)]
+mod feed_style_tests {
+    use super::*;
+
+    #[test]
+    fn old_profile_is_plain_even_with_a_custom_alert_and_roundtrips_hud_separately() {
+        let mut settings: LiveFeedSettings = serde_json::from_value(json!({
+            "alert_custom_css": "--card-bg: #abc;", "light_cards": true
+        }))
+        .unwrap();
+        let plain = LiveFeedStyle::compile(&settings.feed_css, settings.light_cards).unwrap();
+        assert!(!plain.ribbon && !plain.card.avatar_brackets && !plain.card.corner_bars);
+        assert_eq!(plain.card.card_bg[3], 0);
+        assert_eq!(plain.card.border_width, 0.0);
+        assert_eq!(plain.card.inner_border, None);
+        settings.feed_css = LiveFeedStyle::HUD_CSS.to_owned();
+        let saved: LiveFeedSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        let hud = LiveFeedStyle::compile(&saved.feed_css, saved.light_cards).unwrap();
+        assert!(hud.ribbon && hud.card.avatar_brackets && hud.card.corner_bars);
+        assert_eq!(hud.card.join.frame_outer, [46, 118, 154]);
+        assert_eq!(hud.card.inner_border, Some([148, 124, 82, 255]));
+        assert_eq!(saved.alert_custom_css, "--card-bg: #abc;");
+    }
+
+    #[test]
+    fn native_feed_css_accepts_partial_styles_without_turning_on_decorations() {
+        let css = "/* warna */ .username {color:#abcdef} .message {font-size:15px} .join, .gift {border-color:#f80}";
+        let style = LiveFeedStyle::compile(css, false).unwrap();
+        assert!(!style.ribbon && !style.card.avatar_brackets);
+        assert_eq!(style.username, Some([171, 205, 239, 255]));
+        assert_eq!(style.card.font_size, 15.0);
+        assert_eq!(style.card.join.frame_outer, [255, 136, 0]);
+        assert_eq!(style.card.gift.frame_outer, style.card.join.frame_outer);
+        assert_ne!(style.card.chat.frame_outer, style.card.join.frame_outer);
+        for bad in [
+            ".card { color: #éa; }",
+            "font-size: NaN",
+            ".avatar { width: 32px",
+            ".card { color: red; }",
+        ] {
+            assert!(LiveFeedStyle::compile(bad, false).is_err(), "{bad}");
+        }
+    }
 }

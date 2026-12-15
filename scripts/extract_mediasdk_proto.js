@@ -13,6 +13,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const protobuf = require(require.resolve('protobufjs', { paths: [path.join(__dirname, '../bridge/app')] }));
 
 function parseSemverTuple(raw) {
   const m = /^v?(\d+)\.(\d+)\.(\d+)/i.exec(String(raw || '').trim());
@@ -137,7 +138,7 @@ function extractMediasdkProto(bundlePath = null, outPath = null) {
   }
 
   const text = fs.readFileSync(resolvedBundle, 'utf8');
-  const addRegex = /\.addJSON\(([A-Za-z0-9_$]+)\)/g;
+  const addRegex = /\.addJSON\(\s*([\w$]+)\s*\)/g;
   const jsObjects = [];
   let match;
 
@@ -146,7 +147,8 @@ function extractMediasdkProto(bundlePath = null, outPath = null) {
     const windowStart = Math.max(0, match.index - 200000);
     const windowSlice = text.slice(windowStart, match.index);
     const escapedVar = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const assignRegex = new RegExp(`\\b${escapedVar}\\s*=\\s*\\{`, 'g');
+    // '$' is a valid leading character in a minified identifier, but not a regex word character.
+    const assignRegex = new RegExp(`(?<![\\w$])${escapedVar}\\s*=\\s*\\{`, 'g');
     let lastAssign = null;
     let assignMatch;
     while ((assignMatch = assignRegex.exec(windowSlice)) !== null) {
@@ -174,6 +176,13 @@ function extractMediasdkProto(bundlePath = null, outPath = null) {
         Object.assign(merged.nested[k].nested, v.nested);
       }
     }
+  }
+
+  // Resolve cross-namespace references before publishing a schema or swapping the engine.
+  const root = protobuf.Root.fromJSON(merged);
+  root.resolveAll();
+  for (const name of ['ls_source.SourceInfo', 'ls_browser.CreateParam', 'ls_monitor.EnumMonitors.Request']) {
+    root.lookupType(name);
   }
 
   const rawJson = JSON.stringify(merged, null, 2);

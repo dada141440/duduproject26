@@ -430,6 +430,7 @@ function buildSceneLayerSignature(layer) {
     mediaLoop: !layer || layer.mediaLoop !== false,
     mediaHardDecode: !layer || layer.mediaHardDecode !== false,
     mediaRestartOnActive: Boolean(layer && layer.mediaRestartOnActive),
+    mediaAudio: normKind === 'media' ? [layer.mediaVolume ?? 1, Boolean(layer.mediaMuted)] : undefined,
     showCursor: !layer || layer.showCursor !== false,
     forceWinrt: !layer || layer.forceWinrt !== false,
     forbidGameInject: Boolean(layer && layer.forbidGameInject),
@@ -442,7 +443,7 @@ function buildSceneLayerSignature(layer) {
       : undefined,
     browserDims:
       normKind === 'browser'
-        ? `${Number(layer && layer.sourceWidth) || 800}x${Number(layer && layer.sourceHeight) || 600}@${Number(layer && layer.cameraFps) || 20}`
+        ? `${Number(layer && layer.sourceWidth) || 800}x${Number(layer && layer.sourceHeight) || 600}@${Number(layer && layer.cameraFps) || 'canvas'}`
         : '',
   });
 }

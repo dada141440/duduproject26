@@ -262,9 +262,14 @@ test('auth.logout stops liveIm, clears defaultSession cookies/storage/caches, an
   const calls = [];
   let browserPartitionTouched = false;
   const removed = [];
+  let cookies = [
+    { domain: '.tiktok.com', path: '/', name: 'sessionid' },
+    { domain: '.tiktokv.com', path: '/', name: 'sid_tt' },
+  ];
   const state = {
     recentPassportSetCookies: ['sessionid=abc'],
     userRegion: 'ID',
+    avatarCache: new Map([['previous-user', 'avatar']]),
   };
   const handlers = createAuthRpcHandlers({
     BrowserWindow: function MockWin() {},
@@ -286,10 +291,7 @@ test('auth.logout stops liveIm, clears defaultSession cookies/storage/caches, an
       },
       defaultSession: {
         cookies: {
-          get: async () => [
-            { domain: '.tiktok.com', path: '/', name: 'sessionid' },
-            { domain: '.tiktokv.com', path: '/', name: 'sid_tt' },
-          ],
+          get: async () => cookies,
           remove: async (url, name) => {
             removed.push({ url, name });
           },
@@ -299,6 +301,7 @@ test('auth.logout stops liveIm, clears defaultSession cookies/storage/caches, an
         },
         clearStorageData: async (opts) => {
           calls.push(`clearStorageData:${opts.storages.join(',')}`);
+          if (opts.storages.includes('cookies')) cookies = [];
         },
         clearAuthCache: async () => {
           calls.push('clearAuthCache');
@@ -328,4 +331,31 @@ test('auth.logout stops liveIm, clears defaultSession cookies/storage/caches, an
   assert.ok(calls.includes('flushStore'));
   assert.deepEqual(state.recentPassportSetCookies, []);
   assert.equal(state.userRegion, '');
+  assert.equal(state.avatarCache.size, 0);
+});
+
+test('auth.logout never acknowledges a retained session, failed cache wipe or unflushed store', async () => {
+  for (const failure of ['retained', 'cache', 'flush']) {
+    const handlers = require('../app/rpc/auth.js')({
+      state: {},
+      liveIm: { stop() {} },
+      session: {
+        defaultSession: {
+          cookies: {
+            get: async () => failure === 'retained' ? [{ name: 'sessionid_ss' }] : [],
+            remove: async () => {},
+            async flushStore() {
+              if (failure === 'flush') throw new Error('flush failed');
+            },
+          },
+          clearStorageData: async () => {},
+          clearAuthCache: async () => {},
+          async clearCache() {
+            if (failure === 'cache') throw new Error('cache failed');
+          },
+        },
+      },
+    });
+    await assert.rejects(handlers['auth.logout'](), /Account storage|flush failed/);
+  }
 });

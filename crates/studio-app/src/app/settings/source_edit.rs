@@ -195,7 +195,9 @@ impl StudioLiteApp {
                                     }
                                 }
                             });
-                        if ui
+                        if crate::obs_model::is_scrcpy_window(&layer.payload) {
+                            ui.small("Phone screen uses Windows Graphics Capture. Keep scrcpy open and not minimized.");
+                        } else if ui
                             .checkbox(&mut layer.force_winrt, "Window Capture Compatibility")
                             .changed()
                         {
@@ -322,7 +324,7 @@ impl StudioLiteApp {
                             }
                             ui.label("FPS");
                             if ui
-                                .add(egui::DragValue::new(&mut layer.camera_fps).range(5..=30))
+                                .add(egui::DragValue::new(&mut layer.camera_fps).range(5..=60))
                                 .changed()
                             {
                                 other_changed = true;
@@ -366,20 +368,13 @@ impl StudioLiteApp {
                         let trimmed_draft = draft_url.trim().to_string();
                         let url_changed = url_commit_requested && trimmed_draft != committed_url;
                         let dims_changed = cur_w != prev_w || cur_h != prev_h;
-                        if reset_border_clicked {
-                            cur_auto_fit = true;
+                        if reset_border_clicked || auto_fit_toggled {
+                            if reset_border_clicked {
+                                cur_auto_fit = false;
+                            }
                             reset_layer_crop_preserving_visual_position(layer);
-                            if let Some(obj) = layer.payload.as_object_mut() {
-                                obj.insert("autoFitBounds".into(), json!(true));
-                            }
-                            trigger_transform_only = Some(layer.clone());
-                        } else if auto_fit_toggled && !url_changed && !other_changed {
-                            if let Some(obj) = layer.payload.as_object_mut() {
-                                obj.insert("autoFitBounds".into(), json!(cur_auto_fit));
-                            }
-                            if cur_auto_fit {
-                                reset_layer_crop_preserving_visual_position(layer);
-                            }
+                            layer.payload["autoFitBounds"] = json!(cur_auto_fit);
+                            layer.payload["autoFitExplicit"] = json!(true);
                             trigger_transform_only = Some(layer.clone());
                         }
                         if url_changed || other_changed {
@@ -394,12 +389,10 @@ impl StudioLiteApp {
                             layer.source_key = effective_url.clone();
                             layer.source_width = cur_w as f32;
                             layer.source_height = cur_h as f32;
-                            layer.payload = json!({
-                                "url": effective_url,
-                                "muted": cur_muted,
-                                "customCss": cur_css,
-                                "autoFitBounds": cur_auto_fit,
-                            });
+                            layer.payload["url"] = json!(effective_url);
+                            layer.payload["muted"] = json!(cur_muted);
+                            layer.payload["customCss"] = json!(cur_css);
+                            layer.payload["autoFitBounds"] = json!(cur_auto_fit);
                             trigger_full_sync = true;
                         }
                     }
@@ -696,21 +689,34 @@ impl StudioLiteApp {
                                 .color(TEXT_SECONDARY)
                                 .size(12.0),
                         );
-                        let mut changed = mobile_connection_mode(ui, &mut cur_proto, 360.0);
+                        let old_proto = cur_proto;
+                        let mut changed = mobile_connection_mode(
+                            ui,
+                            &mut cur_proto,
+                            360.0,
+                            catalog_snapshot.bonjour_installed,
+                        );
+                        if changed && cur_name == receiver_name(old_proto) {
+                            cur_name = receiver_name(cur_proto).to_owned();
+                        }
                         ui.label(
                             RichText::new("Cast Receiver Name")
                                 .color(TEXT_SECONDARY)
                                 .size(12.0),
                         );
-                        if ui.text_edit_singleline(&mut cur_name).changed() {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut cur_name)
+                                    .hint_text(receiver_name(cur_proto)),
+                            )
+                            .changed()
+                        {
                             changed = true;
                         }
                         if changed {
                             layer.source_key = format!("mobile_cast:{cur_proto}:{cur_name}");
-                            layer.payload = json!({
-                                "protocol": cur_proto,
-                                "castName": cur_name,
-                            });
+                            layer.payload["protocol"] = json!(cur_proto);
+                            layer.payload["castName"] = json!(cur_name);
                             trigger_full_sync = true;
                         }
                     }
@@ -729,6 +735,10 @@ impl StudioLiteApp {
                         ui.label(RichText::new("Local File").color(TEXT_SECONDARY).size(12.0));
                         ui.horizontal(|ui| {
                             if ui.text_edit_singleline(&mut layer.media_path).changed() {
+                                if layer.media_path.contains('"') {
+                                    layer.media_path =
+                                        layer.media_path.trim().trim_matches('"').to_string();
+                                }
                                 layer.source_key = layer.media_path.clone();
                                 layer.payload = json!({ "path": layer.media_path });
                                 trigger_full_sync = true;

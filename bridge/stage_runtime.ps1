@@ -103,7 +103,7 @@ function Detect-InstalledVersion([string]$VerDir) {
     $leaf = Split-Path -Leaf $VerDir
     $t2 = Parse-SemverTuple $leaf
     if ($t2) { return "$($t2[0]).$($t2[1]).$($t2[2])" }
-    return "1.41.2"
+    throw "Unable to detect TikTok LIVE Studio version in $VerDir"
 }
 
 function Remove-JunctionSafe([string]$PathToRemove) {
@@ -136,6 +136,24 @@ function Copy-DirStandalone([string]$SrcDir, [string]$DstDir, [bool]$ForceCopy) 
 
 $SourceDir = Resolve-TikTokSourceDir $SourceDir
 $DetectedVersion = Detect-InstalledVersion $SourceDir
+# Verify both native Browser Source binaries before modifying an existing runtime.
+$BrowserFiles = @(
+    "capture_service_client.dll",
+    "resources\app\electron\sdk\lib\MediaSDK_V2\plugins\browser_visual_source.dll"
+)
+$BrowserHashes = @{}
+foreach ($rel in $BrowserFiles) {
+    $src = Join-Path $SourceDir $rel
+    $item = Get-Item -LiteralPath $src
+    if ($item.PSIsContainer -or $item.Length -eq 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Invalid Browser Source binary: $src"
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $src
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'TikTok Pte\. Ltd\.|ByteDance') {
+        throw "Untrusted Browser Source binary: $src"
+    }
+    $BrowserHashes[$rel] = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+}
 
 $RuntimeDir = Join-Path $ProjectRoot ".runtime"
 New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null
@@ -248,35 +266,29 @@ foreach ($snd in @("coins.wav", "ding.wav")) {
 }
 
 # Extract MediaSDK Protobuf schema dynamically from the detected version's main-bundle.js
-$ProtoDir = Join-Path $ProjectRoot "bridge\proto"
-New-Item -ItemType Directory -Force -Path $ProtoDir | Out-Null
-$ProtoSrc = Join-Path $ProtoDir "mediasdk_proto.json"
-if ($NeedsCleanRefresh -or -not (Test-Path $ProtoSrc)) {
-    $ExtractorJs = Join-Path $ProjectRoot "scripts\extract_mediasdk_proto.js"
-    $MainBundle = Join-Path $SourceDir "resources\app\electron\main-bundle.js"
-    $prevRunAsNode = $env:ELECTRON_RUN_AS_NODE
-    $prevCompat = $env:__COMPAT_LAYER
-    $prevPath = $env:PATH
-    try {
-        $env:ELECTRON_RUN_AS_NODE = "1"
-        $env:__COMPAT_LAYER = "RunAsInvoker"
-        $env:PATH = "$SourceDir;$env:PATH"
-        # TikTok LIVE Studio.exe is a GUI-subsystem binary, so Start-Process -Wait is required
-        # to wait synchronously until mediasdk_proto.json finishes writing.
-        $extProc = Start-Process -FilePath (Join-Path $RuntimeDir "TikTok LIVE Studio.exe") `
-            -ArgumentList @("`"$ExtractorJs`"", "`"$MainBundle`"", "`"$ProtoSrc`"") `
-            -NoNewWindow -Wait -PassThru
-        $extCode = $extProc.ExitCode
-    } finally {
-        if ($null -eq $prevRunAsNode) { Remove-Item Env:\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue } else { $env:ELECTRON_RUN_AS_NODE = $prevRunAsNode }
-        if ($null -eq $prevCompat) { Remove-Item Env:\__COMPAT_LAYER -ErrorAction SilentlyContinue } else { $env:__COMPAT_LAYER = $prevCompat }
-        $env:PATH = $prevPath
-    }
-    if ($extCode -ne 0 -or -not (Test-Path $ProtoSrc)) {
-        throw "Failed to extract MediaSDK Protobuf schema from $MainBundle (exit=$extCode)"
-    }
+$ProtoSrc = Join-Path $AppDst "proto\mediasdk_proto.json"
+$ExtractorJs = Join-Path $ProjectRoot "scripts\extract_mediasdk_proto.js"
+$MainBundle = Join-Path $SourceDir "resources\app\electron\main-bundle.js"
+$prevRunAsNode = $env:ELECTRON_RUN_AS_NODE
+$prevCompat = $env:__COMPAT_LAYER
+$prevPath = $env:PATH
+try {
+    $env:ELECTRON_RUN_AS_NODE = "1"
+    $env:__COMPAT_LAYER = "RunAsInvoker"
+    $env:PATH = "$SourceDir;$env:PATH"
+    # The GUI-subsystem executable must finish before we use the schema.
+    $extProc = Start-Process -FilePath (Join-Path $RuntimeDir "TikTok LIVE Studio.exe") `
+        -ArgumentList @("`"$ExtractorJs`"", "`"$MainBundle`"", "`"$ProtoSrc`"") `
+        -NoNewWindow -Wait -PassThru
+    $extCode = $extProc.ExitCode
+} finally {
+    if ($null -eq $prevRunAsNode) { Remove-Item Env:\ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue } else { $env:ELECTRON_RUN_AS_NODE = $prevRunAsNode }
+    if ($null -eq $prevCompat) { Remove-Item Env:\__COMPAT_LAYER -ErrorAction SilentlyContinue } else { $env:__COMPAT_LAYER = $prevCompat }
+    $env:PATH = $prevPath
 }
-Copy-Item -Path $ProtoSrc -Destination (Join-Path $AppDst "proto\mediasdk_proto.json") -Force
+if ($extCode -ne 0 -or -not (Test-Path $ProtoSrc)) {
+    throw "Failed to extract MediaSDK Protobuf schema from $MainBundle (exit=$extCode)"
+}
 
 $NodeModulesDst = Join-Path $AppDst "node_modules"
 $ProtobufPkgDst = Join-Path $NodeModulesDst "protobufjs\package.json"
@@ -322,7 +334,6 @@ Copy-DirStandalone (Join-Path $V2Src "libeffect") (Join-Path $V2Dst "libeffect")
 
 $ExcludedPlugins = @(
     "effect_universal_canvas_filter.dll",
-    "browser_visual_source.dll",
     "graffiti_visual_source.dll"
 )
 foreach ($f in (Get-ChildItem (Join-Path $V2Src "plugins") -File)) {
@@ -330,6 +341,15 @@ foreach ($f in (Get-ChildItem (Join-Path $V2Src "plugins") -File)) {
     $dst = Join-Path $PluginsDst $f.Name
     if ($NeedsCleanRefresh -or -not (Test-Path $dst)) {
         Copy-Item -Path $f.FullName -Destination $dst -Force
+    }
+}
+
+foreach ($rel in $BrowserFiles) {
+    $dst = Join-Path $RuntimeDir $rel
+    $item = Get-Item -LiteralPath $dst
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash -ne $BrowserHashes[$rel]) {
+        throw "Browser Source verification failed: $dst"
     }
 }
 

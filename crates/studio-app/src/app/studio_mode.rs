@@ -208,6 +208,53 @@ fn appended_feed_items(feed: &LiveFeedState, added: usize) -> std::ops::Range<us
     len.saturating_sub(added)..len
 }
 
+/// Delay before each reconnect attempt, in milliseconds. The first one is immediate.
+const RECONNECT_BACKOFF_MS: [u64; 3] = [0, 2_000, 5_000];
+
+// Cancellation belongs to the Stop handler, even if an earlier attempt failed.
+fn retry_reconnect<T, E>(
+    stop: &AtomicBool,
+    mut prepare_retry: impl FnMut(usize, u64),
+    mut start: impl FnMut() -> Result<T, E>,
+) -> Option<Result<T, E>> {
+    for (index, delay) in RECONNECT_BACKOFF_MS.into_iter().enumerate() {
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        if index > 0 {
+            prepare_retry(index + 1, delay);
+            if stop.load(Ordering::SeqCst) {
+                return None;
+            }
+        }
+        let result = start();
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        if result.is_ok() || index + 1 == RECONNECT_BACKOFF_MS.len() {
+            return Some(result);
+        }
+    }
+    None
+}
+
+fn sleep_unless_stopped(stop: &AtomicBool, total_ms: u64) {
+    let mut left = total_ms;
+    while left > 0 && !stop.load(Ordering::SeqCst) {
+        let step = left.min(250);
+        thread::sleep(Duration::from_millis(step));
+        left -= step;
+    }
+}
+
+// Preview and Program can upload the same Arc. Keep one reference so it
+// becomes unique once the renderer releases both texture updates.
+fn track_frame(frames: &mut Vec<Arc<ColorImage>>, image: &Arc<ColorImage>) {
+    if frames.len() < 4 && !frames.iter().any(|old| Arc::ptr_eq(old, image)) {
+        frames.push(image.clone());
+    }
+}
+
 /// Reuses the GPU storage of a same-sized texture. `TextureHandle::set` makes
 /// the driver allocate a whole new image for every preview frame.
 fn upload_frame(
@@ -217,6 +264,25 @@ fn upload_frame(
     image: Arc<ColorImage>,
     options: TextureOptions,
 ) {
+    // egui drops its reference after painting; collect those frames for reuse.
+    thread_local! {
+        static IN_FLIGHT: std::cell::RefCell<Vec<Arc<ColorImage>>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
+    IN_FLIGHT.with_borrow_mut(|frames| {
+        let mut i = 0;
+        while i < frames.len() {
+            if Arc::strong_count(&frames[i]) == 1 {
+                if let Some(done) = Arc::into_inner(frames.swap_remove(i)) {
+                    recycle_frame_buffer(done.pixels);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        track_frame(frames, &image);
+    });
     let image = egui::ImageData::Color(image);
     match slot {
         Some(texture) if texture.size() == image.size() => {
@@ -658,25 +724,49 @@ impl StudioLiteApp {
                             retry_payload["height"] = json!(cur_h);
                             retry_payload["fps"] = json!(cur_fps);
                             retry_payload["bitrateKbps"] = json!(cur_br);
-                            match client.call(
-                                "mediasdk.startStream",
-                                retry_payload,
-                                Duration::from_secs(20),
-                            ) {
-                                Ok(resp) => {
+                            let outcome = retry_reconnect(
+                                &stop_flag,
+                                |attempt, delay| {
+                                    let _ = tx.send(WorkerMsg::StreamSyncState(Some(format!(
+                                        "Reconnecting (attempt {} of {})...",
+                                        attempt,
+                                        RECONNECT_BACKOFF_MS.len()
+                                    ))));
+                                    let _ = client.call(
+                                        "mediasdk.stopStream",
+                                        json!({ "streamId": stream_id }),
+                                        Duration::from_secs(6),
+                                    );
+                                    sleep_unless_stopped(&stop_flag, delay);
+                                },
+                                || {
+                                    client.call(
+                                        "mediasdk.startStream",
+                                        retry_payload.clone(),
+                                        Duration::from_secs(20),
+                                    )
+                                },
+                            );
+                            match outcome {
+                                Some(Ok(resp)) => {
                                     optimize_bridge_response_pids(&resp);
                                     sync_monitor.record_resync_attempt(true);
                                     last_resync_at = Instant::now();
                                     let _ = tx.send(WorkerMsg::StreamSyncState(None));
                                     continue;
                                 }
-                                Err(err) => {
+                                None => {
+                                    let _ = tx.send(WorkerMsg::StreamSyncState(None));
+                                    break;
+                                }
+                                Some(Err(err)) => {
                                     sync_monitor.record_resync_attempt(false);
                                     let _ = tx.send(WorkerMsg::StreamSyncState(None));
                                     stop_flag.store(true, Ordering::SeqCst);
                                     let _ = stop_broadcast_output(&client, &stream_id, &room_id);
                                     let _ = tx.send(WorkerMsg::LiveDropped(format!(
-                                        "Auto-sync reconnect failed: {err}"
+                                        "Auto-sync reconnect failed after {} attempts: {err}",
+                                        RECONNECT_BACKOFF_MS.len()
                                     )));
                                     break;
                                 }
@@ -1721,7 +1811,8 @@ impl StudioLiteApp {
                         }
                         // Sociabuzz Browser Source tanpa AlertBox layer juga harus
                         // memicu suara notifikasi agar user tidak kecewa "alert tidak ada bunyi".
-                        if l.visible && l.kind == LayerKind::Browser
+                        if l.visible
+                            && l.kind == LayerKind::Browser
                             && crate::obs_model::profile::is_sociabuzz_url(
                                 l.payload
                                     .get("url")
@@ -3079,5 +3170,70 @@ mod tests {
             friendly_user_error("Add a visible source before recording."),
             "Add a visible source before recording."
         );
+    }
+}
+
+#[cfg(test)]
+mod reconnect_and_frame_tests {
+    use super::*;
+
+    #[test]
+    fn stop_during_backoff_discards_previous_failure() {
+        let stop = AtomicBool::new(false);
+        let mut calls = 0;
+        let result = retry_reconnect(
+            &stop,
+            |_, _| stop.store(true, Ordering::SeqCst),
+            || {
+                calls += 1;
+                Err::<(), _>("offline")
+            },
+        );
+        assert_eq!(result, None);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn stop_while_start_is_running_cancels_result() {
+        let stop = AtomicBool::new(false);
+        let result = retry_reconnect(
+            &stop,
+            |_, _| panic!(),
+            || {
+                stop.store(true, Ordering::SeqCst);
+                Ok::<_, ()>(())
+            },
+        );
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn reconnect_stops_at_success_or_third_failure() {
+        for success in 1..=4 {
+            let mut calls = 0;
+            let mut delays = Vec::new();
+            let result = retry_reconnect(
+                &AtomicBool::new(false),
+                |_, delay| delays.push(delay),
+                || {
+                    calls += 1;
+                    if calls == success { Ok(()) } else { Err(calls) }
+                },
+            );
+            assert_eq!(calls, success.min(3));
+            assert_eq!(delays, [2000, 5000][..calls - 1]);
+            assert_eq!(result, Some(if success <= 3 { Ok(()) } else { Err(3) }));
+        }
+    }
+
+    #[test]
+    fn shared_preview_is_reclaimable_after_both_uploads() {
+        let image = Arc::new(ColorImage::new([1, 1], egui::Color32::BLACK));
+        let mut frames = Vec::new();
+        track_frame(&mut frames, &image);
+        track_frame(&mut frames, &image);
+        drop(image);
+        assert_eq!(frames.len(), 1);
+        assert!(Arc::into_inner(frames.pop().unwrap()).is_some());
     }
 }

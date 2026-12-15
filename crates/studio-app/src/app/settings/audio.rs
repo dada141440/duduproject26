@@ -190,6 +190,7 @@ impl StudioLiteApp {
                     self.add_audio_name.trim().into()
                 },
                 kind: cand.kind,
+                mono: cand.kind == AudioChannelKind::Mic,
                 device_id: cand.id,
                 device_payload: cand.payload,
                 target,
@@ -415,18 +416,20 @@ impl StudioLiteApp {
                     });
 
                 ui.add_space(4.0);
-                f_mod |= ui.checkbox(&mut ch.mono, "Downmix to Mono").changed();
+                let mono_changed = ui.checkbox(&mut ch.mono, "Downmix to Mono")
+                    .on_hover_text("Send a single microphone input to both left and right. Disable for stereo inputs.")
+                    .changed();
 
-                if f_mod {
-                    fast_update = Some(ch.clone());
+                if f_mod || mono_changed {
+                    fast_update = Some((ch.clone(), f_mod));
                 }
             },
         );
 
-        if let Some(ch) = fast_update {
+        if let Some((ch, dsp_changed)) = fast_update {
             self.push_single_audio_channel(&ch);
-            // Re-sync audio pipeline when DSP filters change so pure WASAPI <-> Lyrax toggles cleanly
-            if ch.kind == AudioChannelKind::Mic {
+            // Only DSP changes can switch the mic between WASAPI and Lyrax.
+            if dsp_changed && ch.kind == AudioChannelKind::Mic {
                 self.mark_scene_dirty();
             }
             self.save_profile();

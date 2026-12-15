@@ -10,7 +10,19 @@ fn camera_privacy_hint(ui: &mut egui::Ui) {
     ui.add(egui::Label::new(RichText::new("Camera light on but showing a crossed-out camera? Check the lens shutter and camera privacy key. Close Lite before testing in Windows Camera.").size(11.5).color(TEXT_SECONDARY)).wrap());
 }
 
-fn mobile_connection_mode(ui: &mut egui::Ui, proto: &mut u8, width: f32) -> bool {
+fn receiver_name(proto: u8) -> &'static str {
+    match proto {
+        0 | 2 => "TTLiveStudioAndroid",
+        _ => "TTLiveStudioIOS",
+    }
+}
+
+fn mobile_connection_mode(
+    ui: &mut egui::Ui,
+    proto: &mut u8,
+    width: f32,
+    bonjour_installed: Option<bool>,
+) -> bool {
     let modes = [
         "Android Wireless",
         "iOS Wireless (AirPlay)",
@@ -36,10 +48,17 @@ fn mobile_connection_mode(ui: &mut egui::Ui, proto: &mut u8, width: f32) -> bool
             "Use the same Wi-Fi as this PC. In TikTok, tap + > LIVE Studio > Cast > Wireless cast, then select this receiver."
         }
         2 => {
-            "Use a USB data cable. In TikTok, tap + > LIVE Studio > Cast > Wired cast and approve the connection. For the USB driver, open Settings > Stream."
+            "Use a USB data cable. In TikTok, tap + > LIVE Studio > Cast > Wired cast and approve the connection. For the USB driver, open Tools > Extension Hub."
+        }
+        1 if bonjour_installed == Some(false) => {
+            ui.hyperlink_to(
+                "Download Bonjour from Apple",
+                "https://support.apple.com/kb/DL999",
+            );
+            "AirPlay discovery is unavailable. Install Bonjour and restart Studio Lite, or select iOS Wired."
         }
         1 => {
-            "Connect to the same Wi-Fi, then open Screen Mirroring in Control Center and select this receiver."
+            "Keep this source visible in the active scene. On the same local network, open Control Center > Screen Mirroring and select the receiver below. Avoid guest Wi-Fi."
         }
         _ => "Connect with a USB data cable, unlock the iPhone and trust this PC when prompted.",
     };
@@ -62,6 +81,7 @@ impl StudioLiteApp {
             self.hub.open = true;
         }
         self.ui_extension_hub(ctx);
+        self.diagnostics.show(ctx, self.is_live);
         self.ui_modal_account_and_qr(ctx);
         if !self.ui_wish_dialog(ctx) {
             self.ui_modal_add_source(ctx);
@@ -79,6 +99,7 @@ impl StudioLiteApp {
         self.ui_modal_obs_settings(ctx);
         self.ui_modal_engine_bootstrap(ctx);
         self.ui_modal_unsupported_runtime(ctx);
+        self.host_notices.show(ctx);
     }
 
     pub(in crate::app) fn ui_modal_engine_bootstrap(&mut self, ctx: &egui::Context) {

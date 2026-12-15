@@ -324,23 +324,23 @@ function resolveVideoEncoder(enumeratedVideoEncoders, requestedName, requestedBi
   const reqUpper = req.toUpperCase();
   let chosen = null;
 
-  if (!req || reqUpper === 'AUTO' || reqUpper === 'DEFAULT' || reqUpper === 'H264' || reqUpper === 'AVC') {
-    chosen = pickFromPriority(H264_ENCODER_PRIORITY);
-  } else if (reqUpper === 'HEVC' || reqUpper === 'H265') {
-    chosen = pickFromPriority(HEVC_ENCODER_PRIORITY) || pickFromPriority(H264_ENCODER_PRIORITY);
+  // Older profiles store the codec family. Only these automatic choices may
+  // cross encoder implementations when a preferred plugin isn't installed.
+  const autoH264 = !req || reqUpper === 'AUTO' || reqUpper === 'DEFAULT' || reqUpper === 'H264' || reqUpper === 'AVC';
+  const autoHevc = reqUpper === 'HEVC' || reqUpper === 'H265';
+  if (autoH264 || autoHevc) {
+    chosen =
+      (autoHevc && pickFromPriority(HEVC_ENCODER_PRIORITY)) ||
+      pickFromPriority(H264_ENCODER_PRIORITY) ||
+      list[0];
   } else if (reqUpper === 'SOFTWARE' || reqUpper === 'SOFT' || reqUpper === 'CPU' || reqUpper === 'X264') {
-    chosen = pickFromPriority(SOFTWARE_ENCODER_PRIORITY) || pickFromPriority(H264_ENCODER_PRIORITY);
+    chosen = pickFromPriority(SOFTWARE_ENCODER_PRIORITY);
   } else if (reqUpper === 'NVENC') {
-    chosen =
-      pickFromPriority(['H264_NVENC_EX', 'H264_NVENC', 'HEVC_NVENC_EX', 'HEVC_NVENC']) ||
-      pickFromPriority(H264_ENCODER_PRIORITY);
+    chosen = pickFromPriority(['H264_NVENC_EX', 'H264_NVENC', 'HEVC_NVENC_EX', 'HEVC_NVENC']);
   } else if (reqUpper === 'QSV' || reqUpper === 'INTEL') {
-    chosen =
-      pickFromPriority(['H264_QSV', 'HEVC_QSV']) || pickFromPriority(H264_ENCODER_PRIORITY);
+    chosen = pickFromPriority(['H264_QSV', 'HEVC_QSV', 'HEVC_QSV_EX']);
   } else if (reqUpper === 'AMF' || reqUpper === 'AMD') {
-    chosen =
-      pickFromPriority(['H264_AMF_EX', 'H264_AMF', 'HEVC_AMF_EX', 'HEVC_AMF']) ||
-      pickFromPriority(H264_ENCODER_PRIORITY);
+    chosen = pickFromPriority(['H264_AMF_EX', 'H264_AMF', 'HEVC_AMF_EX', 'HEVC_AMF']);
   } else {
     chosen = findByName(req);
     if (!chosen && !reqUpper.endsWith('_EX') && !DISABLED_VIDEO_ENCODERS.has(`${reqUpper}_EX`)) {
@@ -349,13 +349,10 @@ function resolveVideoEncoder(enumeratedVideoEncoders, requestedName, requestedBi
     if (!chosen && reqUpper.endsWith('_EX')) {
       chosen = findByName(req.slice(0, -3));
     }
-    if (!chosen) {
-      chosen = pickFromPriority(H264_ENCODER_PRIORITY);
-    }
   }
 
-  if (!chosen && list.length > 0) {
-    chosen = list[0];
+  if (!chosen && !autoH264 && !autoHevc) {
+    throw new Error(`Video encoder "${req}" is unavailable. Choose another encoder in Settings > Output.`);
   }
 
   const codecName = chosen ? chosen.name : 'ByteVC0';
@@ -385,8 +382,7 @@ function normalizeStartStreamConfig(params = {}, resolvedVideoCodec, resolvedAud
   const streamCfg = JSON.parse(JSON.stringify(rawInput));
   const width = Number(params.width) || 1920;
   const height = Number(params.height) || 1080;
-  const isPortrait =
-    typeof params.isPortrait === 'boolean' ? params.isPortrait : height > width;
+  const isPortrait = height > width;
   const topicType =
     params.isGameTopic !== undefined
       ? params.isGameTopic === false
@@ -1015,7 +1011,8 @@ function buildAudioSettingParam(ch = {}) {
     mute: Boolean(ch.muted),
     syncOffset: Math.max(0, Math.min(5000, Math.round(Number(ch.syncOffsetMs) || 0))),
     downMixMono: Boolean(ch.mono),
-    balanceing: clampFinite(ch.balance !== undefined ? ch.balance : 0, -1, 1, 0),
+    // The mixer saves -1..1. MediaSDK uses 0=left, 0.5=center, 1=right.
+    balanceing: (clampFinite(ch.balance, -1, 1, 0) + 1) / 2,
     monitorType: normalizeAudioMonitorType(ch.monitorType),
   };
   return param;
@@ -1039,10 +1036,10 @@ function buildRecordStreamConfig({
   if (!cleanPath) {
     throw new Error('Recording output path is required');
   }
-  const resolvedVideo = resolveVideoEncoder(preferredVideoCodec, availableVideoEncoders);
-  const resolvedAudio = resolveAudioEncoder(preferredAudioCodec, availableAudioEncoders);
   const vBitrate = Math.max(1500, Math.min(50000, Math.round(Number(bitrateKbps) || 8000)));
   const aBitrate = Math.max(64, Math.min(320, Math.round(Number(audioBitrateKbps) || 160)));
+  const resolvedVideo = resolveVideoEncoder(availableVideoEncoders, preferredVideoCodec, vBitrate);
+  const resolvedAudio = resolveAudioEncoder(availableAudioEncoders, preferredAudioCodec, aBitrate);
   const sid = String(streamId || `rec_${Date.now()}`);
   return {
     streamConfig: {
@@ -1052,7 +1049,7 @@ function buildRecordStreamConfig({
         type: 2, // STREAM_RECORD_FFMPEG
         url: cleanPath,
       },
-      codecId: resolvedVideo.codecId,
+      codecId: 'VIDEO_CODEC_ID_0',
       audioTrack: 1, // AUDIO_TRACK_0
       videoCodec: {
         codecName: resolvedVideo.codecName,

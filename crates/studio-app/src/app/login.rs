@@ -212,33 +212,58 @@ impl StudioLiteApp {
     }
 
     pub(super) fn logout_account(&mut self) {
-        self.logged_in = false;
-        self.uid.clear();
-        self.nickname.clear();
-        self.profile.last_nickname.clear();
-        self.profile.last_uid.clear();
-        self.boost_cards.clear();
-        self.boost_cards_fetched_session = false;
-        self.clear_active_boost();
-        self.save_profile();
-
         let Some(client) = self.bridge.clone() else {
+            self.error_banner = Some("Restart Studio Lite to complete sign out.".into());
             return;
         };
         self.busy_label = Some("Signing out...".into());
+        self.error_banner = None;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let _ = client.call("auth.logout", json!({}), Duration::from_secs(10));
-            let _ = tx.send(WorkerMsg::AuthUpdated(json!({
-                "loggedIn": false,
-                "uid": "",
-                "nickname": ""
-            })));
+            let msg = match client.call("auth.logout", json!({}), Duration::from_secs(15)) {
+                Ok(auth) if auth["loggedIn"] == false => WorkerMsg::AuthUpdated(auth),
+                Ok(_) => WorkerMsg::Error("Sign out was not confirmed. Please retry.".into()),
+                Err(err) => WorkerMsg::Error(format!("Sign out failed: {err}")),
+            };
+            let _ = tx.send(msg);
         });
+    }
+
+    fn clear_account_cache(&mut self) {
+        self.uid.clear();
+        self.nickname.clear();
+        self.host_avatar_url.clear();
+        self.qr_token = None;
+        self.qr_client_secret.clear();
+        self.qr_scan_status.clear();
+        self.qr_texture = None;
+        self.show_boost_cards_modal = false;
+        self.boost_cards.clear();
+        self.boost_cards_fetched_session = false;
+        self.clear_active_boost();
+        self.live_feed.reset_for_new_room();
+        self.host_notices.begin_room("");
+        self.live_chat_draft.clear();
+        self.live_chat_sending = false;
+        self.avatar_pending.clear();
+        self.avatar_failed.clear();
+        self.avatar_textures.clear();
+        self.avatar_raw_images.clear();
+        self.alert_queue.clear();
+        self.active_alert = None;
+        self.last_alert_sound_at = None;
+        self.alert_preview_texture = None;
+        self.alert_last_rendered_key.clear();
+        self.wish_session = WishSession::default();
+        self.invalidate_visible_wishes();
     }
 
     pub(super) fn apply_auth_json(&mut self, auth: &Value) {
         let parsed = parse_auth_status_fields(auth);
+        let account_changed = !parsed.uid.is_empty() && self.uid != parsed.uid;
+        if self.logged_in && (!parsed.logged_in || account_changed) {
+            self.clear_account_cache();
+        }
         self.logged_in = parsed.logged_in;
         if parsed.logged_in {
             if !parsed.uid.is_empty() {
@@ -255,25 +280,14 @@ impl StudioLiteApp {
                     }
                 }
             }
-            if self.profile.last_nickname != self.nickname || self.profile.last_uid != self.uid {
-                self.profile.last_nickname = self.nickname.clone();
-                self.profile.last_uid = self.uid.clone();
-                self.save_profile();
-            }
-        } else {
-            self.uid.clear();
-            self.nickname.clear();
-            self.host_avatar_url.clear();
-            self.boost_cards.clear();
-            self.boost_cards_fetched_session = false;
-            self.clear_active_boost();
-            if !self.profile.last_nickname.is_empty() || !self.profile.last_uid.is_empty() {
-                self.profile.last_nickname.clear();
-                self.profile.last_uid.clear();
-                self.save_profile();
-            }
+        }
+        if self.profile.last_nickname != self.nickname || self.profile.last_uid != self.uid {
+            self.profile.last_nickname.clone_from(&self.nickname);
+            self.profile.last_uid.clone_from(&self.uid);
+            self.save_profile();
         }
     }
+
     pub(super) fn ui_modal_account_and_qr(&mut self, ctx: &egui::Context) {
         if !self.show_account_modal {
             return;
@@ -321,7 +335,15 @@ impl StudioLiteApp {
                         });
                     ui.add_space(8.0);
                     if ui
-                        .add_enabled(!self.is_live, egui::Button::new("Sign Out"))
+                        .add_enabled(
+                            !self.is_live
+                                && self.busy_label.is_none()
+                                && !self.qr_poll_inflight.load(Ordering::SeqCst)
+                                && !self.game_tags_inflight.load(Ordering::SeqCst)
+                                && !self.boost_cards_inflight.load(Ordering::SeqCst)
+                                && !self.boost_consume_inflight.load(Ordering::SeqCst),
+                            egui::Button::new("Sign Out"),
+                        )
                         .clicked()
                     {
                         self.logout_account();
@@ -331,7 +353,10 @@ impl StudioLiteApp {
 
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add_enabled(can_act, egui::Button::new("Import Session"))
+                            .add_enabled(
+                                can_act && !self.is_recording,
+                                egui::Button::new("Import Session"),
+                            )
                             .clicked()
                         {
                             self.import_original_session();

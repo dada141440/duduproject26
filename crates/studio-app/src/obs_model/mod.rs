@@ -1647,7 +1647,7 @@ mod tests {
             ..ObsLayer::default()
         };
         // Tanpa autoFitExplicit — harus dipaksa true oleh normalisasi.
-        let mut no_explicit = base.clone();
+        let no_explicit = base.clone();
         // Dengan autoFitExplicit true — tetap dipaksa (idempoten).
         let mut explicit = base.clone();
         explicit.payload["autoFitExplicit"] = json!(true);
@@ -1662,14 +1662,15 @@ mod tests {
         let layers = &profile.scenes[0].layers;
 
         // Semua layer sociabuzz dipaksa auto-fit.
-        for i in 0..3 {
-            assert!(browser_auto_fit_enabled(&layers[i]), "layer {i} harus auto-fit");
+        for (i, layer) in layers.iter().enumerate().take(3) {
+            assert!(browser_auto_fit_enabled(layer), "layer {i} harus auto-fit");
             assert_eq!(
-                layers[i].payload["autoFitExplicit"], json!(true),
+                layer.payload["autoFitExplicit"],
+                json!(true),
                 "layer {i} autoFitExplicit harus true"
             );
             // Crop direset sambil mempertahankan posisi visual: x=100, w=400, crop_left=0.
-            assert_eq!((layers[i].x, layers[i].width, layers[i].crop_left), (100.0, 400.0, 0.0));
+            assert_eq!((layer.x, layer.width, layer.crop_left), (100.0, 400.0, 0.0));
         }
         // Layer non-sociabuzz tidak diubah.
         assert_eq!(layers[3], other);

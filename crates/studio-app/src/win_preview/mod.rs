@@ -5,6 +5,7 @@ use crate::obs_model::{
 use eframe::egui::{Color32, ColorImage};
 use image::RgbaImage;
 use image::imageops::FilterType;
+#[cfg(test)]
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,9 +13,10 @@ use studio_core::bridge_client::{DEFAULT_TIKTOK_BASE_DIRS, resolve_tiktok_instal
 
 mod composer;
 mod media;
+mod pool;
 mod win32;
+pub use pool::{clear_frame_buffers, recycle_frame_buffer, take_frame_buffer};
 
-pub const MAX_PREVIEW_DIM: f32 = 1920.0;
 const MAX_ICO_BYTES: u64 = 4 * 1024 * 1024;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
@@ -38,9 +40,35 @@ pub use win32::{
     OwnedWin32WindowIcons, POPOUT_COLORKEY_RGB, WinMultimediaTimerGuard,
     apply_window_transparency_titled, attach_parent_console_if_needed,
     augment_catalog_with_win32_windows, disable_current_process_eco_qos,
-    enable_per_monitor_dpi_awareness, optimize_media_child_processes,
-    set_current_thread_below_normal, trim_process_working_set,
+    enable_per_monitor_dpi_awareness, foreground_fullscreen_other_process,
+    optimize_media_child_processes, set_current_thread_below_normal, trim_process_working_set,
 };
+
+/// Fresh HWNDs for bridge resolution, never written back to the saved source.
+pub(crate) fn capture_windows() -> Vec<serde_json::Value> {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::enumerate_live_desktop_windows()
+            .into_iter()
+            .filter(|w| !is_self_studio_window(&w.title, &w.exe_name))
+            .map(|w| w.capture_payload())
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    Vec::new()
+}
+
+pub(crate) fn window_owner(hwnd: u64) -> u32 {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::window_owner(hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        0
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -209,6 +237,42 @@ mod tests {
         assert!(res.needs_mediasdk_fallback);
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn closed_game_leaves_moving_background_visible_without_sdk_readback() {
+        let mut cache = PreviewImageCache::default();
+        let layers = [
+            ObsLayer {
+                kind: LayerKind::Image,
+                image_path: "mem://base".into(),
+                ..Default::default()
+            },
+            ObsLayer {
+                kind: LayerKind::Game,
+                payload: json!({"hwnd": "18446744073709551615"}),
+                ..Default::default()
+            },
+        ];
+        for color in [[180, 30, 50, 255], [20, 190, 40, 255]] {
+            cache.put_original(
+                "mem://base".into(),
+                RgbaImage::from_pixel(64, 64, Rgba(color)),
+            );
+            let frame = compose_local_obs_preview(
+                160,
+                90,
+                &layers,
+                &mut cache,
+                Some((160, 90)),
+                true,
+                None,
+            )
+            .unwrap();
+            assert!(!frame.needs_mediasdk_fallback);
+            assert_eq!(frame.image.pixels[0].to_array(), color);
+        }
+    }
+
     #[test]
     fn hiding_a_capture_restores_the_underlying_image_and_clears_the_last_frame() {
         let mut cache = PreviewImageCache::default();
@@ -231,7 +295,12 @@ mod tests {
             compose_local_obs_preview(1920, 1080, layers, &mut cache, Some((160, 90)), true, None)
                 .unwrap()
         };
-        assert!(render(&layers).needs_mediasdk_fallback);
+        for kind in [LayerKind::Camera, LayerKind::Media, LayerKind::MobileCast] {
+            layers[1].kind = kind;
+            let fallback = render(&layers);
+            assert!(fallback.needs_mediasdk_fallback);
+            assert_eq!(fallback.image.pixels[0].to_array(), [10, 200, 120, 255]);
+        }
         layers[1].visible = false;
         let frame = render(&layers);
         assert!(!frame.needs_mediasdk_fallback);
@@ -289,6 +358,45 @@ mod tests {
             res.image.pixels[50 * 640 + 50],
             Color32::from_rgb(30, 180, 240)
         );
+    }
+
+    #[test]
+    fn browser_overlay_crops_and_blends_in_both_canvas_orientations() {
+        let mut cache = PreviewImageCache::default();
+        let userdata = Path::new("mem_userdata_root");
+        let path = browser_frame_latest_path(userdata, "donations");
+        let mut overlay = RgbaImage::from_pixel(120, 100, Rgba([0, 0, 0, 0]));
+        for y in 25..75 {
+            for x in 10..110 {
+                overlay.put_pixel(x, y, Rgba([220, 45, 87, 255]));
+            }
+        }
+        cache.put_original(path.to_string_lossy().into_owned(), overlay);
+        for (w, h) in [(320, 180), (180, 320)] {
+            let layer = ObsLayer {
+                id: "donations".into(),
+                kind: LayerKind::Browser,
+                x: 20.0,
+                y: h as f32 - 70.0,
+                width: 100.0,
+                height: 50.0,
+                source_width: 120.0,
+                source_height: 100.0,
+                crop_left: 10.0,
+                crop_right: 10.0,
+                crop_top: 25.0,
+                crop_bottom: 25.0,
+                ..Default::default()
+            };
+            let frame =
+                compose_local_obs_preview(w, h, &[layer], &mut cache, None, true, Some(userdata))
+                    .unwrap();
+            assert!(!frame.needs_mediasdk_fallback);
+            let at = |x, y| frame.image.pixels[(y * w + x) as usize].to_array();
+            assert_eq!(at(20, h - 70), [220, 45, 87, 255]);
+            assert_eq!(at(119, h - 21), [220, 45, 87, 255]);
+            assert_eq!(at(120, h - 21), [11, 13, 17, 255]);
+        }
     }
 
     #[test]

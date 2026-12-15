@@ -57,6 +57,7 @@ const {
   buildFavCreateParam,
   buildRecordStreamConfig,
   buildCanvasTransitionFilterPayload,
+  layoutCanvasId,
   shouldUseMediaSdkSceneTransition,
   analyzeBitmapPixels,
   IM_SOCIAL_ACTION,
@@ -92,6 +93,91 @@ const {
   orderVisualIdsTopToBottom,
 } = require('../app/protocol_core.js');
 const { ensureProtoJsonPathOrSkip } = require('../test_support/helpers.js');
+const { extractMediasdkProto } = require('../../scripts/extract_mediasdk_proto.js');
+const { createMobileCast } = require('../app/runtime/visual_sources.js');
+
+test('an unavailable Bonjour responder stops AirPlay before opening a receiver, not wired iOS', async () => {
+  const unavailable = async method => {
+    if (method === 'ls_bytelink.BonjourCheck') return { bonjourCheck: false };
+    throw new Error('Unexpected receiver creation');
+  };
+  await assert.rejects(createMobileCast(unavailable, {}, { protocol: 1 }), /requires Bonjour/);
+  const wired = await createMobileCast(async (method, request) => {
+    assert.equal(method, 'ls_bytelink.Create');
+    return request.createParam;
+  }, {}, { protocol: 3, castName: 'My phone' });
+  assert.equal(wired.name, 'My phone');
+  assert.equal(wired.castmateProtocolType, 3);
+});
+
+test('ByteLink sends screen casting modes and wired mic settings through the native schema', async t => {
+  const proto = ensureProtoJsonPathOrSkip(t);
+  if (!proto) return;
+  const { root } = createProtoCodec(proto);
+  const request = root.lookupType('ls_bytelink.Create.Request');
+  const sdk = async (method, data) => {
+    if (method === 'ls_bytelink.BonjourCheck') return { bonjourCheck: true };
+    assert.equal(method, 'ls_bytelink.Create');
+    return request.decode(request.encode(data).finish()).createParam;
+  };
+  for (const protocol of [0, 1, 2, 3]) {
+    const param = await createMobileCast(sdk, { type: 9 }, { protocol, volume: 0, muted: true, openMic: true, micScale: 40 });
+    assert.equal(param.castmateProtocolType, protocol);
+    assert.equal(param.name, protocol % 2 ? 'TTLiveStudioIOS' : 'TTLiveStudioAndroid');
+    assert.equal(param.format, root.lookupEnum('ls_basicenum.VIDEO_PIXEL_FORMAT').values.PIXEL_FORMAT_NV12);
+    assert.equal(param.bufferType, root.lookupEnum('ls_bytelink.AV_BUFFER_TYPE').values.AV_BUFFER_MEMORY);
+    assert.equal(param.latency, 100);
+    assert.equal(Object.hasOwn(param, 'fps'), false);
+    assert.equal(param.audioSetting.volume, 0);
+    assert.equal(param.audioSetting.mute, true);
+    const options = param.optionConfigs.map(o => [o.castmateOptionType, JSON.parse(o.optionConfig)]);
+    assert.deepEqual(options, protocol === 2 ? [[15, {}], [2, { set_audio_source: 3, mic_scale: 40 }]] : [[15, {}]]);
+  }
+  const muted = await createMobileCast(sdk, {}, { protocol: 2, micScale: 50 });
+  assert.equal(JSON.parse(muted.optionConfigs[1].optionConfig).mic_scale, 0);
+  await assert.rejects(createMobileCast(sdk, {}, { protocol: 4 }), /screen casting mode/);
+});
+
+test('mobile rotation uses the live frame size without moving a custom phone overlay', () => {
+  const layer = { sourceWidth: 720, sourceHeight: 1280, x: 91, y: 51, width: 300, height: 190 };
+  const rotated = resolveLayerWithLiveSourceSize(layer, { backend: 'ls_bytelink', sourceWidth: 1920, sourceHeight: 1080 });
+  assert.deepEqual(rotated, { ...layer, sourceWidth: 1920, sourceHeight: 1080 });
+  assert.deepEqual(resolveLayerWithLiveSourceSize(rotated, { backend: 'ls_bytelink', sourceWidth: 0, sourceHeight: 0 }), rotated);
+});
+
+test('device scan schema resolves minified $ identifiers and rejects missing browser types before writing', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-schema-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bundle = path.join(dir, 'main-bundle.js');
+  const out = path.join(dir, 'proto.json');
+  const common = `var a={
+    ls_base:{nested:{Request:{fields:{}},Event:{fields:{}}}},
+    ls_monitor:{nested:{EnumMonitors:{nested:{Request:{fields:{}}}}}},
+    ls_source:{nested:{SourceInfo:{fields:{browserInfo:{type:'ls_browser.CreateParam',id:9}}}}}
+  };root.addJSON(a);`;
+  fs.writeFileSync(bundle, common + `var $b={ls_browser:{nested:{CreateParam:{fields:{deviceId:{type:'sint32',id:3}}}}}};
+    root.addJSON( $b );`);
+  extractMediasdkProto(bundle, out);
+  const codec = createProtoCodec(out);
+  const source = codec.root.lookupType('ls_source.SourceInfo');
+  const wire = source.encode({ browserInfo: { deviceId: 7 } }).finish();
+  assert.equal(source.decode(wire).browserInfo.deviceId, 7);
+  const good = fs.readFileSync(out);
+  fs.writeFileSync(bundle, common);
+  assert.throws(() => extractMediasdkProto(bundle, out), /ls_browser.CreateParam/);
+  assert.deepEqual(fs.readFileSync(out), good);
+});
+
+test('device enumeration requests encode with the installed MediaSDK schema', t => {
+  const proto = ensureProtoJsonPathOrSkip(t);
+  if (!proto) return;
+  const codec = createProtoCodec(proto);
+  for (const method of ['ls_monitor.EnumMonitors', 'ls_game.EnumGames', 'ls_window.EnumWindows',
+    'ls_camera.EnumInputs', 'ls_audio.EnumCaptureAudio', 'ls_audio.EnumRenderAudio', 'ls_audio.EnumAppAudio']) {
+    const { requestHeader } = codec.encodeRpcCall(method, '1', {});
+    assert.equal(codec.root.lookupType('ls_base.Request').decode(requestHeader).name, method);
+  }
+});
 
 test('device scan and scene sync share one native initialization and can recover from a failed start', async () => {
   let attempts = 0;
@@ -128,6 +214,16 @@ test('camera selects a supported mode without inventing a frame rate', () => {
   const layer = { sourceWidth: 1920, sourceHeight: 1080, cameraFps: 60 };
   assert.deepEqual(buildCameraCreateParam(layer, [slow, hd]).videoCapFormat, hd);
   assert.throws(() => buildCameraCreateParam(layer, []), /No usable video format/);
+});
+
+test('camera honors high frame rates but keeps full resolution when both modes meet the request', () => {
+  const full = { size: { x: 1920, y: 1080 }, rate: 30, format: 6 };
+  const fast = { size: { x: 1280, y: 720 }, rate: 59.94, format: 13 };
+  const layer = { sourceWidth: 1920, sourceHeight: 1080, cameraFps: 60 };
+  const selected = buildCameraCreateParam(layer, [full, fast]);
+  assert.deepEqual(selected.videoCapFormat, fast);
+  assert.equal(selected.limitFps, 59.94);
+  assert.deepEqual(buildCameraCreateParam({ ...layer, cameraFps: 30 }, [fast, full]).videoCapFormat, full);
 });
 
 test('ls_camera.Create preserves the selected DirectShow device and negotiated video format on the wire', (t) => {
@@ -192,6 +288,129 @@ test('shouldCaptureGameViaWindowWgc routes Electron, WebView2, browsers, and for
     }),
     false
   );
+});
+
+test('native video size fits mismatched canvases, but preserves user framing and media audio edits', () => {
+  for (const [w, h] of [[720, 1280], [1280, 720]]) {
+    const layer = { kind: 'media', mediaPath: 'clip.mp4', imagePath: 'old.png',
+      sourceWidth: w, sourceHeight: h, width: w, height: h, x: 0, y: 0 };
+    const entry = { backend: 'ls_fav', sourceWidth: h, sourceHeight: w };
+    const fitted = resolveLayerWithLiveSourceSize(layer, entry);
+    assert.equal(fitted.sourceWidth, h);
+    assert.equal(fitted.sourceHeight, w);
+    assert.equal(fitted.width / fitted.height, h / w);
+    assert.equal(fitted.x * 2 + fitted.width, w);
+    assert.equal(fitted.y * 2 + fitted.height, h);
+    const pip = resolveLayerWithLiveSourceSize({ ...layer, x: 10, y: 15, width: 300, height: 200 }, entry);
+    assert.deepEqual([pip.x, pip.y, pip.width, pip.height], [10, 15, 300, 200]);
+    assert.equal(buildFavCreateParam(layer).materialParam.path, 'clip.mp4');
+    assert.notEqual(buildSceneLayerSignature(layer), buildSceneLayerSignature({ ...layer, mediaMuted: true }));
+  }
+});
+
+test('Minecraft Java reconnects across SDL/GLFW and Java restarts without picking the launcher or another JVM', () => {
+  const saved = { hwnd: '21', pid: '111', executeName: 'javaw.exe', className: 'SDL_app', titleName: 'Minecraft 26.4' };
+  const unrelated = [
+    { ...saved, pid: '222', titleName: 'Minecraft Launcher' },
+    { ...saved, hwnd: '31', pid: '223', titleName: 'Other Java app' },
+    { ...saved, hwnd: '32', pid: '224', executeName: 'notes.exe' },
+  ];
+  assert.equal(resolveLiveWindowParam(saved, unrelated).matchedLive, false);
+  const game = { hwnd: '33', pid: '334', executeName: 'C:\\Java\\bin\\java.exe', className: 'GLFW30', titleName: 'Minecraft 1.21 - Multiplayer' };
+  const resolved = resolveLiveWindowParam(saved, [...unrelated, game]);
+  assert.equal(resolved.windowParam.hwnd, '33');
+  assert.equal(resolved.windowParam.pid, '334');
+  assert.equal(resolved.reResolved, true);
+  assert.equal(resolveLiveWindowParam(saved, [game, { ...game, hwnd: '34', pid: '335' }]).matchedLive, false);
+  assert.equal(resolveLiveWindowParam(saved, [{ ...saved, titleName: 'Loading', minimized: true }]).matchedLive, true);
+});
+
+test('scrcpy uses the phone renderer, never the folder, console, or a different phone', () => {
+  const saved = { hwnd: '20', pid: '40', executeName: 'C:\\tools\\SCRCPY.exe',
+    titleName: 'Device A', className: 'SDL_app' };
+  const others = [
+    { hwnd: '20', pid: 50, executeName: 'explorer.exe', titleName: 'scrcpy', className: 'CabinetWClass' },
+    { ...saved, hwnd: '21', pid: 51, className: 'ConsoleWindowClass' },
+    { ...saved, hwnd: '22', pid: 52, titleName: 'Device B' },
+  ];
+  assert.equal(resolveLiveWindowParam(saved, others).matchedLive, false);
+  const renderer = { ...saved, hwnd: '23', pid: 53, className: 'SDL3_app', executeName: 'scrcpy.exe' };
+  const resolved = resolveLiveWindowParam(saved, [...others, renderer]);
+  assert.equal(resolved.windowParam.hwnd, '23');
+  assert.equal(shouldCaptureGameViaWindowWgc({ payload: resolved.windowParam }), true);
+  const params = buildClientAreaWindowCreateParams(resolved.windowParam, { forceWinrt: false });
+  assert.equal(params.windowFallbackParam.forceWinrt, true);
+  assert.equal(params.windowFallbackParam.windowParam.compatiable, false);
+  assert.equal(params.gameClientWindowParam.forbidGameInject, true);
+  assert.equal(resolveLiveWindowParam(saved, [renderer, { ...renderer, hwnd: '24', pid: 54 }]).matchedLive, false);
+  assert.equal(buildClientAreaWindowCreateParams(others[0], { forceWinrt: false }).forceWinrt, false);
+});
+
+test('Valorant reconnects from the SDK label to the live shipping process, not a launcher or another Unreal game', () => {
+  const saved = {
+    hwnd: '11', pid: '100', executeName: 'VALORANT.exe', className: 'UnrealWindow',
+    titleName: '[VALORANT.exe] VALORANT', showCursor: false,
+  };
+  const unrelated = [
+    { ...saved, pid: '101', titleName: 'VALORANT Launcher' },
+    { ...saved, hwnd: '12', executeName: 'RiotClientUx.exe', titleName: 'VALORANT' },
+    { ...saved, hwnd: '13', executeName: 'Other-Win64-Shipping.exe', titleName: 'VALORANT' },
+  ];
+  assert.equal(resolveLiveWindowParam(saved, unrelated).matchedLive, false);
+  const game = {
+    hwnd: 22, pid: '0', processId: 202, exeName: 'C:\\Games\\VALORANT-Win64-Shipping.exe',
+    className: 'UnrealWindow', windowTitle: 'VALORANT  ', showCursor: true, minimized: true,
+  };
+  const result = resolveLiveWindowParam(saved, [...unrelated, game]);
+  assert.equal(result.reResolved, true);
+  assert.equal(result.windowParam.hwnd, '22');
+  assert.equal(result.windowParam.pid, '202');
+  assert.equal(result.windowParam.executeName, game.exeName);
+  assert.equal(result.windowParam.titleName, game.windowTitle);
+  assert.equal(result.windowParam.showCursor, false);
+  assert.equal(result.windowParam.minimized, true);
+  assert.equal(resolveLiveWindowParam(result.windowParam, [saved]).matchedLive, true);
+});
+
+test('a recycled game handle does not disambiguate two live games, but duplicate SDK and native rows are one target', () => {
+  const saved = { hwnd: '11', pid: '100', executeName: 'Arena-Win64-Shipping.exe', titleName: 'Arena', className: 'UnrealWindow' };
+  const first = { ...saved, pid: '200' };
+  const second = { ...first, hwnd: '22', pid: '300' };
+  assert.equal(resolveLiveWindowParam(saved, [first, second]).matchedLive, false);
+  const result = resolveLiveWindowParam(saved, [{ ...first, pid: 0 }, first]);
+  assert.equal(result.windowParam.pid, '200');
+  assert.equal(result.reResolved, true);
+  const noOwner = resolveLiveWindowParam(saved, [{ ...second, pid: undefined }]);
+  assert.equal(noOwner.windowParam.pid, 0);
+});
+
+test('Minecraft Java can recover from a missing executable without treating every JVM or game class as Minecraft', () => {
+  const saved = { hwnd: '23', pid: '10', titleName: '[javaw.exe]: Minecraft 1.21', className: 'GLFW30', executeName: 'javaw.exe' };
+  const native = { hwnd: '24', processId: 20, titleName: 'Minecraft 26.4 - Singleplayer', className: 'SDL_app', executeName: '' };
+  assert.equal(resolveLiveWindowParam(saved, [native]).windowParam.hwnd, '24');
+  assert.equal(resolveLiveWindowParam(native, [saved]).windowParam.hwnd, '23');
+  assert.equal(resolveLiveWindowParam(saved, [
+    { ...native, className: 'Chrome_WidgetWin_1' },
+    { ...native, titleName: 'Minecraft Launcher' },
+    { ...native, executeName: 'Other.exe' },
+  ]).matchedLive, false);
+});
+
+test('Minecraft Bedrock follows its UWP frame only with a matching title and retains the live WGC route', () => {
+  const saved = { hwnd: '91', pid: '15', executeName: 'Minecraft.Windows.exe', titleName: 'Minecraft', className: 'Windows.UI.Core.CoreWindow' };
+  const frame = { hwnd: '92', pid: '16', executeName: 'ApplicationFrameHost.exe', titleName: 'Minecraft', className: 'ApplicationFrameWindow' };
+  const result = resolveLiveWindowParam(saved, [frame]);
+  assert.equal(result.windowParam.hwnd, '92');
+  assert.equal(shouldCaptureGameViaWindowWgc({ payload: result.windowParam }), true);
+  assert.equal(resolveLiveWindowParam(frame, [saved]).windowParam.hwnd, '91');
+  assert.equal(resolveLiveWindowParam(frame, [{ ...frame, hwnd: '93', titleName: 'Settings' }]).matchedLive, false);
+  assert.equal(resolveLiveWindowParam(saved, [{ ...frame, className: 'UnrealWindow' }]).matchedLive, false);
+});
+
+test('a closed game HWND reused by a different program is not its replacement', () => {
+  const result = resolveLiveWindowParam({ hwnd: '21', executeName: 'game.exe' },
+    [{ hwnd: '21', executeName: 'notes.exe' }]);
+  assert.equal(result.matchedLive, false);
 });
 
 test('resolveLiveWindowParam preserves exact live HWND and re-resolves stale HWNDs across app restarts', () => {
@@ -498,6 +717,39 @@ test('client-area window capture routes Minecraft Java/Bedrock to game hook, com
   );
 });
 
+test('scrcpy WGC first frame keeps the full phone image despite stale title-bar insets', () => {
+  const dwmCrop = computeWindowClientCrop(
+    { left: 119, top: 54, right: 481, bottom: 726 },
+    { left: 120, top: 85, right: 480, bottom: 725 },
+    false
+  );
+  // scrcpy 5.1 D3D11: the SDK reports a 360x640 texture AND a 31px title bar.
+  for (const size of [{ x: 360, y: 640 }, { x: 362, y: 672 }]) {
+    const first = {
+      backend: 'ls_game_client_wgc', hwnd: '42', isVisualReady: true,
+      visualAttr: { size, transform: { clip: { x: 1, y: 31, z: 1, w: 1 } } },
+    };
+    const probe = resolveVisualClientCropState(first);
+    assert.equal(probe.needsWin32Query, true);
+    const win32Crop = selectWindowClientCropForCapturedSize(
+      dwmCrop, null, probe.capturedWidth, probe.capturedHeight
+    );
+    const result = resolveVisualClientCropState({ ...first, win32Queried: true, win32Crop });
+    assert.deepEqual([result.sourceWidth, result.sourceHeight], [360, 640]);
+    assert.equal(result.clientCrop.insetTop, size.y === 640 ? 0 : 31);
+    const next = resolveVisualClientCropState({
+      ...first, customUniAttrApplied: true,
+      previousClientCrop: result.clientCrop, previousFrameKey: result.frameKey,
+    });
+    assert.equal(next.needsWin32Query, false);
+    assert.equal(next.sourceHeight, 640);
+    if (size.y === 672) {
+      const unavailable = resolveVisualClientCropState({ ...first, win32Queried: true });
+      assert.equal(unavailable.clientCrop.insetTop, 31);
+    }
+  }
+});
+
 test('resolveVisualClientCropState stays idempotent across repeated syncs with Fill/user crop on window and game-hook layers', () => {
   const dwmWin32Crop = computeWindowClientCrop(
     { left: 107, top: 80, right: 1093, bottom: 773 },
@@ -766,6 +1018,9 @@ test('buildVisualFilterPayload encodes Chroma Key, Color Correction, Sharpen, Co
   assert.equal(decodedCk.filterType, 5);
   assert.equal(decodedCk.visualFilter.chromaKeyFilter.color, 0x00ff00);
   assert.equal(decodedCk.visualFilter.chromaKeyFilter.similarity, 42);
+  const black = buildVisualFilterPayload({ kind: 'chroma_key', color: 0 });
+  const decodedBlack = Req.decode(codec.encodeRpcCall('ls_visualfilter.Create', 'black', black).serializedData);
+  assert.equal(decodedBlack.visualFilter.chromaKeyFilter.color, 0);
 
   const cc = buildVisualFilterPayload({
     kind: 'color_correction',
@@ -914,6 +1169,15 @@ test('dynamic game resize 854x480 -> 1920x1009 supersedes stale OnVisualReadyEve
   assert.ok(Math.abs(uniAttr.transform.scale.x - 1280 / 1920) < 1e-4);
   assert.ok(Math.abs(uniAttr.transform.scale.y - 720 / 1009) < 1e-4);
   assert.deepEqual(uniAttr.transform.clip, { x: 0, y: 0, z: 0, w: 0 });
+});
+
+test('layout canvas preserves 64-bit IDs and never routes portrait to the empty landscape slot', () => {
+  const id = '72057596977692872';
+  assert.equal(layoutCanvasId({ canvasIds: ['0', id] }, 1), id);
+  assert.equal(layoutCanvasId({ canvasIds: [id, '0'] }, 0), id);
+  assert.equal(layoutCanvasId({ canvasIds: [id, '0'] }, 1), null);
+  assert.equal(layoutCanvasId({ canvasIds: ['0', id] }, 0), null);
+  assert.equal(layoutCanvasId({ canvasIds: [id] }, 1), null);
 });
 
 test('shouldUseMediaSdkSceneTransition activates dual-scene SwitchScene transitions only on real cross-scene non-cut switches', (t) => {

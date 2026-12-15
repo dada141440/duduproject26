@@ -41,7 +41,17 @@ fn deserialize_scene_index<'de, D: serde::Deserializer<'de>>(de: D) -> Result<us
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SceneLayout {
+    pub width: i32,
+    pub height: i32,
+    pub scenes: Vec<ObsScene>,
+    pub active_scene_idx: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObsProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_layout: Option<SceneLayout>,
     pub scenes: Vec<ObsScene>,
     #[serde(default, deserialize_with = "deserialize_scene_index")]
     pub active_scene_idx: usize,
@@ -93,6 +103,9 @@ pub struct ObsProfile {
     pub download_gift_images: bool,
     #[serde(default)]
     pub show_canvas_grid: bool,
+    /// Protects against orientation changes outside the explicit Scenes tabs.
+    #[serde(default = "default_true")]
+    pub lock_orientation: bool,
     #[serde(default)]
     pub live_feed_settings: LiveFeedSettings,
     #[serde(default)]
@@ -131,6 +144,63 @@ impl ObsProfile {
         }
     }
 
+    /// A size change inside the same orientation is always fine; flipping between
+    /// landscape and portrait needs the orientation lock to be off.
+    pub(crate) fn allows_canvas_size(&self, width: i32, height: i32) -> bool {
+        !self.lock_orientation || (height > width) == (self.height > self.width)
+    }
+
+    pub(crate) fn alternate_size(&self) -> (i32, i32) {
+        if let Some(other) = &self.other_layout
+            && other.width > 0
+            && other.height > 0
+            && (other.height > other.width) != self.is_portrait
+        {
+            return (other.width, other.height);
+        }
+        if self.width == self.height {
+            (1080, 1920)
+        } else {
+            (self.height, self.width)
+        }
+    }
+
+    pub(crate) fn switch_layout(
+        &mut self,
+        width: i32,
+        height: i32,
+        duplicate: fn(&ObsScene) -> ObsScene,
+    ) {
+        let mut incoming = self
+            .other_layout
+            .take()
+            .filter(|layout| !layout.scenes.is_empty() && layout.width > 0 && layout.height > 0)
+            .unwrap_or_else(|| SceneLayout {
+                width: self.width,
+                height: self.height,
+                active_scene_idx: self.active_scene_idx,
+                scenes: self
+                    .scenes
+                    .iter()
+                    .map(|scene| {
+                        let mut copy = duplicate(scene);
+                        copy.name.clone_from(&scene.name);
+                        copy
+                    })
+                    .collect(),
+            });
+        std::mem::swap(&mut self.scenes, &mut incoming.scenes);
+        std::mem::swap(&mut self.active_scene_idx, &mut incoming.active_scene_idx);
+        std::mem::swap(&mut self.width, &mut incoming.width);
+        std::mem::swap(&mut self.height, &mut incoming.height);
+        self.other_layout = Some(incoming);
+        self.active_scene_idx = self
+            .active_scene_idx
+            .min(self.scenes.len().saturating_sub(1));
+        self.is_portrait = self.height > self.width;
+        self.resize_canvas(width, height);
+    }
+
     pub(crate) fn resize_canvas(&mut self, width: i32, height: i32) -> bool {
         let old_size = (self.width, self.height);
         if old_size == (width, height) || width <= 0 || height <= 0 {
@@ -166,6 +236,7 @@ pub(crate) fn is_sociabuzz_url(url: &str) -> bool {
 impl Default for ObsProfile {
     fn default() -> Self {
         Self {
+            other_layout: None,
             scenes: vec![ObsScene {
                 id: "scene_1".into(),
                 name: "Scene 1".into(),
@@ -203,6 +274,7 @@ impl Default for ObsProfile {
             dock_layout: DockLayout::default(),
             download_gift_images: true,
             show_canvas_grid: false,
+            lock_orientation: true,
             live_feed_settings: LiveFeedSettings::default(),
             hotkeys: HotkeyMap::default(),
         }
@@ -1416,4 +1488,15 @@ mod encoder_tests {
             assert!(selected.label.contains(name));
         }
     }
+}
+
+#[test]
+fn orientation_lock_blocks_only_landscape_portrait_flips() {
+    let mut profile = ObsProfile::default();
+    profile.resize_canvas(1920, 1080);
+    assert!(profile.lock_orientation);
+    assert!(profile.allows_canvas_size(1280, 720));
+    assert!(!profile.allows_canvas_size(1080, 1920));
+    profile.lock_orientation = false;
+    assert!(profile.allows_canvas_size(1080, 1920));
 }

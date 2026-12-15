@@ -2,6 +2,18 @@
 
 Thank you for contributing! Please review the ground rules below before opening a pull request.
 
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `crates/` | Rust desktop app, shared core and Windows installer |
+| `bridge/` | Node.js bridge, runtime staging script and integration tests |
+| `reference-js/` | Reference algorithms and Rust ports. Sample inputs live in `test/fixtures/` inside this directory. |
+| `scripts/` | Installer build and protocol extraction scripts |
+| `assets/` | Project artwork and screenshots |
+| `docs/` | [Provenance](docs/PROVENANCE.md) and [profile migration proposal](docs/USERDATA_MIGRATION_PROPOSAL.md) |
+| `target/` | Generated files. Use `target/release/` for release binaries and `target/logs/` for disposable local logs. |
+
 ## Prerequisites
 
 - **OS**: Windows 10/11 x64

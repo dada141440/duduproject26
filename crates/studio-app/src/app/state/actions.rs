@@ -1,5 +1,86 @@
 use super::*;
 
+fn duplicate_scene(source: &ObsScene) -> ObsScene {
+    let mut copy = source.clone();
+    copy.id = next_unique_id("scene");
+    copy.name.push_str(" Copy");
+    let mut groups = HashMap::new();
+    for layer in &mut copy.layers {
+        let old_id = std::mem::replace(&mut layer.id, next_unique_id("layer"));
+        if layer.kind == LayerKind::Group {
+            groups.insert(old_id, layer.id.clone());
+        }
+    }
+    for layer in &mut copy.layers {
+        if let Some(group) = &mut layer.group_id
+            && let Some(id) = groups.get(group)
+        {
+            group.clone_from(id);
+        }
+    }
+    copy
+}
+
+fn moved_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+fn removed_scene_indices(
+    preview: usize,
+    program: usize,
+    removed: usize,
+    remaining: usize,
+) -> (usize, usize) {
+    let preview = (preview - usize::from(preview > removed)).min(remaining - 1);
+    let program = if program == removed {
+        preview
+    } else {
+        program - usize::from(program > removed)
+    };
+    (preview, program)
+}
+
+fn restored_scene_indices(
+    profile: &ObsProfile,
+    program: usize,
+    snapshot: &SceneSnapshot,
+    studio_mode: bool,
+) -> (usize, usize) {
+    let active = snapshot.active_scene_idx.min(snapshot.scenes.len() - 1);
+    if !studio_mode {
+        return (active, active);
+    }
+    // Undoing an edit is not a transition. Keep each bus on its current scene
+    // whenever that scene still exists, even if its row changed.
+    let restored = |idx| {
+        let old: &ObsScene = profile.scenes.get(idx)?;
+        snapshot.scenes.iter().position(|scene| scene.id == old.id)
+    };
+    let preview = restored(profile.active_scene_idx).unwrap_or(active);
+    (preview, restored(program).unwrap_or(preview))
+}
+
+fn resize_snapshots(
+    history: &mut UndoHistory<SceneSnapshot>,
+    baseline: &mut SceneSnapshot,
+    old_size: (i32, i32),
+    size: (i32, i32),
+) {
+    for snap in history.snapshots_mut().chain([baseline]) {
+        for scene in &mut snap.scenes {
+            scene.resize_canvas(old_size, size);
+        }
+    }
+}
+
 impl StudioLiteApp {
     /// Reads `.runtime/resources/app/package.json` (and optional `bridge.ready` version) and
     /// verifies it against `SUPPORTED_RUNTIME_VERSIONS`. Opens a clear dialog and blocks
@@ -104,6 +185,7 @@ impl StudioLiteApp {
             || self.mobile_cast_inflight
             || self.hub.camera_busy
             || self.is_live
+            || self.is_recording
         {
             return;
         }
@@ -171,7 +253,13 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn save_profile(&self) {
-        save_profile_to_disk(&self.project_root, &self.profile);
+        if !self.profile_read_only
+            && let Err(err) = save_profile_to_disk(&self.project_root, &self.profile)
+        {
+            let _ = self
+                .tx
+                .send(WorkerMsg::Error(format!("Could not save profile: {err}")));
+        }
     }
 
     pub(in crate::app) fn active_scene(&self) -> &ObsScene {
@@ -442,7 +530,10 @@ impl StudioLiteApp {
             return;
         }
         self.open_add_source_modal_for(kind);
-        if kind == LayerKind::Camera {
+        if matches!(
+            kind,
+            LayerKind::Camera | LayerKind::Window | LayerKind::Game
+        ) {
             self.refresh_sources_silent();
         }
     }
@@ -456,6 +547,57 @@ impl StudioLiteApp {
 
     pub(in crate::app) fn history_rebase(&mut self) {
         self.history_baseline = self.snapshot();
+    }
+
+    pub(in crate::app) fn switch_scene_mode(&mut self, width: i32, height: i32) {
+        if !self.can_resize_canvas()
+            || width <= 0
+            || height <= 0
+            || (height > width) == self.profile.is_portrait
+        {
+            return;
+        }
+        self.profile.switch_layout(width, height, duplicate_scene);
+        self.program_scene_idx = self.profile.active_scene_idx;
+        self.scene_rename_idx = None;
+        self.edit_source_layer_id = None;
+        self.selected_layer_id = self
+            .active_scene()
+            .layers
+            .last()
+            .map(|layer| layer.id.clone());
+        self.history.clear();
+        self.history_rebase();
+        self.invalidate_scene_frames();
+        self.last_stage_phys_size = None;
+        self.canvas_pan = Vec2::ZERO;
+        self.canvas_zoom = CanvasZoomMode::ScaleToWindow;
+        self.mark_scene_dirty();
+        self.trigger_scene_sync();
+    }
+
+    pub(in crate::app) fn resize_scene_history(&mut self, old_size: (i32, i32)) {
+        let size = (self.profile.width, self.profile.height);
+        // Canvas size isn't undoable. Transform both stacks and the baseline
+        // exactly like the current scene, without dropping unrelated edits.
+        resize_snapshots(
+            &mut self.history,
+            &mut self.history_baseline,
+            old_size,
+            size,
+        );
+        self.invalidate_scene_frames();
+    }
+
+    fn invalidate_scene_frames(&mut self) {
+        self.active_drag = None;
+        self.snap_guides = SnapGuides::default();
+        self.active_transition = None;
+        self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+        self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
+        self.preview_texture = None;
+        self.program_preview_texture = None;
+        self.last_preview_tick = Instant::now() - Duration::from_secs(1);
     }
 
     /// Turns a finished edit into one undo step. Runs once per frame but waits while the
@@ -500,9 +642,13 @@ impl StudioLiteApp {
         if snap.scenes.is_empty() {
             return;
         }
-        self.active_drag = None;
-        self.snap_guides = SnapGuides::default();
-        self.profile.active_scene_idx = snap.active_scene_idx.min(snap.scenes.len() - 1);
+        self.invalidate_scene_frames();
+        (self.profile.active_scene_idx, self.program_scene_idx) = restored_scene_indices(
+            &self.profile,
+            self.program_scene_idx,
+            &snap,
+            self.studio_mode,
+        );
         self.profile.scenes = snap.scenes;
         self.history_rebase();
         let keep = self
@@ -545,7 +691,6 @@ impl StudioLiteApp {
 
     pub(in crate::app) fn regenerate_generated_layer_asset(&mut self, layer_id: &str) -> bool {
         let gen_dir = self.generated_assets_dir();
-        let image_cache = Arc::clone(&self.local_image_cache);
         let Some(layer) = self
             .active_scene_mut()
             .layers
@@ -562,14 +707,12 @@ impl StudioLiteApp {
                     render_color_source_png(&gen_dir, &layer.id, layer.color_rgba, w, h)
                 {
                     let p_str = path.to_string_lossy().into_owned();
-                    if let Ok(mut cache) = image_cache.lock() {
-                        cache.invalidate_path(&p_str);
-                    }
                     layer.image_path = p_str.clone();
                     layer.source_key = p_str.clone();
                     layer.payload = json!({ "path": p_str });
                     layer.source_width = rw as f32;
                     layer.source_height = rh as f32;
+                    self.preview_worker.invalidate_image(&p_str);
                     return true;
                 }
             }
@@ -587,9 +730,6 @@ impl StudioLiteApp {
                 };
                 if let Ok((path, rw, rh)) = render_text_gdi_png(&gen_dir, &layer.id, &spec) {
                     let p_str = path.to_string_lossy().into_owned();
-                    if let Ok(mut cache) = image_cache.lock() {
-                        cache.invalidate_path(&p_str);
-                    }
                     layer.image_path = p_str.clone();
                     layer.source_key = p_str.clone();
                     layer.payload = json!({ "path": p_str });
@@ -599,6 +739,7 @@ impl StudioLiteApp {
                         layer.width = rw as f32;
                         layer.height = rh as f32;
                     }
+                    self.preview_worker.invalidate_image(&p_str);
                     return true;
                 }
             }
@@ -879,9 +1020,7 @@ impl StudioLiteApp {
                 continue;
             }
             let p_str = out_path.to_string_lossy().into_owned();
-            if let Ok(mut cache) = self.local_image_cache.lock() {
-                cache.invalidate_path(&p_str);
-            }
+            self.preview_worker.invalidate_image(&p_str);
             updates.push((layer_id.clone(), p_str));
         }
 
@@ -1039,7 +1178,24 @@ impl StudioLiteApp {
             self.trigger_scene_sync();
         } else {
             self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+            self.preview_texture = None;
             self.last_preview_tick = Instant::now() - Duration::from_secs(1);
+            self.save_profile();
+        }
+    }
+
+    pub(in crate::app) fn duplicate_scene(&mut self, idx: usize) {
+        if let Some(source) = self.profile.scenes.get(idx) {
+            self.profile.scenes.push(duplicate_scene(source));
+            self.switch_scene(self.profile.scenes.len() - 1);
+        }
+    }
+
+    pub(in crate::app) fn move_scene(&mut self, from: usize, to: usize) {
+        if move_item(&mut self.profile.scenes, from, to) {
+            self.profile.active_scene_idx = moved_index(self.profile.active_scene_idx, from, to);
+            self.program_scene_idx = moved_index(self.program_scene_idx, from, to);
+            self.scene_rename_idx = self.scene_rename_idx.map(|i| moved_index(i, from, to));
             self.save_profile();
         }
     }
@@ -1056,14 +1212,18 @@ impl StudioLiteApp {
         if self.profile.scenes.len() <= 1 || idx >= self.profile.scenes.len() {
             return;
         }
+        let preview = self.profile.active_scene_idx;
+        let program = self.program_scene_idx_safe();
         self.profile.scenes.remove(idx);
-        if self.profile.active_scene_idx >= self.profile.scenes.len() {
-            self.profile.active_scene_idx = self.profile.scenes.len() - 1;
-        } else if self.profile.active_scene_idx > idx {
-            self.profile.active_scene_idx -= 1;
-        }
+        (self.profile.active_scene_idx, self.program_scene_idx) =
+            removed_scene_indices(preview, program, idx, self.profile.scenes.len());
         self.scene_rename_idx = None;
-        self.selected_layer_id = self.active_scene().layers.last().map(|l| l.id.clone());
+        if preview == idx {
+            self.selected_layer_id = self.active_scene().layers.last().map(|l| l.id.clone());
+            self.edit_source_layer_id = None;
+            self.edit_source_filters_layer_id = None;
+        }
+        self.invalidate_scene_frames();
         self.mark_scene_dirty();
         self.trigger_scene_sync();
     }
@@ -1222,7 +1382,10 @@ impl StudioLiteApp {
 
     pub(in crate::app) fn any_modal_open(&self) -> bool {
         self.pending_confirm.is_some()
+            || self.host_notices.is_open()
+            || self.feed_css_editor.is_some()
             || self.hub.open
+            || self.diagnostics.open
             || self.show_obs_import_modal
             || self.engine_bootstrap_open
             || self.show_unsupported_runtime_modal
@@ -1240,6 +1403,9 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn close_top_modal(&mut self) -> bool {
+        if self.host_notices.dismiss() {
+            return true;
+        }
         if self.pending_confirm.take().is_some() {
             return true;
         }
@@ -1247,6 +1413,9 @@ impl StudioLiteApp {
             return true;
         }
         if self.edit_audio_filters_channel_id.take().is_some() {
+            return true;
+        }
+        if self.feed_css_editor.take().is_some() {
             return true;
         }
         if self.edit_source_layer_id.take().is_some() {
@@ -1257,6 +1426,7 @@ impl StudioLiteApp {
         }
         for flag in [
             &mut self.hub.open,
+            &mut self.diagnostics.open,
             &mut self.show_obs_import_modal,
             &mut self.show_add_source_modal,
             &mut self.show_add_audio_modal,
@@ -1276,7 +1446,7 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn open_add_source_modal(&mut self) {
-        self.add_source_idx = 0;
+        self.add_source_selection = None;
         self.add_source_capture_audio = false;
         self.add_source_name = format!(
             "{} {}",
@@ -1291,7 +1461,134 @@ impl StudioLiteApp {
             self.add_source_browser_muted = false;
             self.add_source_browser_w = bw;
             self.add_source_browser_h = bh;
+            self.add_source_browser_fps = self.profile.fps.clamp(5, 60) as u32;
         }
         self.show_add_source_modal = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(id: &str) -> ObsScene {
+        ObsScene {
+            id: id.into(),
+            name: id.into(),
+            layers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn scene_modes_preserve_separate_lists_sizes_and_selection_after_reload() {
+        let mut profile = ObsProfile::default();
+        profile.resize_canvas(1920, 1080);
+        profile.scenes.push(scene("second"));
+        profile.active_scene_idx = 1;
+        let original = profile.scenes.clone();
+        assert_eq!(profile.alternate_size(), (1080, 1920));
+        profile.switch_layout(1080, 1920, duplicate_scene);
+        assert!(profile.is_portrait && profile.lock_orientation);
+        assert_ne!(profile.scenes[0].id, original[0].id);
+        profile.scenes.truncate(1);
+        profile.active_scene_idx = 0;
+        profile.scenes[0].name = "Phone".into();
+        profile.resize_canvas(720, 1280);
+        let mut profile: ObsProfile =
+            serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        assert_eq!(profile.alternate_size(), (1920, 1080));
+        profile.switch_layout(1920, 1080, duplicate_scene);
+        assert!(!profile.is_portrait);
+        assert_eq!(profile.scenes, original);
+        assert_eq!(profile.active_scene_idx, 1);
+        assert_eq!(profile.alternate_size(), (720, 1280));
+        profile.switch_layout(720, 1280, duplicate_scene);
+        assert_eq!(profile.scenes.len(), 1);
+        assert_eq!(profile.scenes[0].name, "Phone");
+        assert_eq!(profile.active_scene_idx, 0);
+    }
+
+    #[test]
+    fn scene_duplicate_keeps_children_in_their_own_hidden_group() {
+        let mut source = scene("original");
+        source.layers = vec![
+            ObsLayer {
+                id: "child".into(),
+                group_id: Some("group".into()),
+                ..ObsLayer::default()
+            },
+            ObsLayer {
+                id: "group".into(),
+                kind: LayerKind::Group,
+                visible: false,
+                ..ObsLayer::default()
+            },
+        ];
+        let copy = duplicate_scene(&source);
+        assert_ne!(source.id, copy.id);
+        assert_ne!(source.layers[1].id, copy.layers[1].id);
+        assert!(!flatten_scene_layers(&[copy], 0)[0].visible);
+    }
+
+    #[test]
+    fn scene_order_and_undo_keep_program_independent_from_preview() {
+        let mut profile = ObsProfile {
+            scenes: vec![scene("a"), scene("b"), scene("c")],
+            active_scene_idx: 1,
+            ..ObsProfile::default()
+        };
+        let snapshot = SceneSnapshot {
+            scenes: profile.scenes.clone(),
+            active_scene_idx: 1,
+        };
+        move_item(&mut profile.scenes, 0, 2);
+        let program = moved_index(0, 0, 2);
+        profile.active_scene_idx = moved_index(profile.active_scene_idx, 0, 2);
+        assert_eq!(profile.scenes[program].id, "a");
+        assert_eq!(profile.scenes[profile.active_scene_idx].id, "b");
+        // A subsequent Preview switch isn't part of the move being undone.
+        profile.active_scene_idx = 1;
+        assert_eq!(
+            restored_scene_indices(&profile, program, &snapshot, true),
+            (2, 0)
+        );
+        profile.scenes.push(scene("copy"));
+        profile.active_scene_idx = 3;
+        assert_eq!(
+            restored_scene_indices(&profile, program, &snapshot, true),
+            (1, 0)
+        );
+        assert_eq!(removed_scene_indices(3, 2, 1, 3), (2, 1));
+        assert_eq!(removed_scene_indices(0, 2, 2, 3), (0, 0));
+        assert_eq!(removed_scene_indices(3, 2, 3, 3), (2, 2));
+    }
+
+    #[test]
+    fn scene_history_keeps_undo_and_redo_in_the_new_canvas_space() {
+        let snapshot = |x| {
+            let mut s = scene("a");
+            s.layers.push(ObsLayer {
+                x,
+                width: 300.0,
+                height: 200.0,
+                locked: true,
+                ..ObsLayer::default()
+            });
+            SceneSnapshot {
+                scenes: vec![s],
+                active_scene_idx: 0,
+            }
+        };
+        let mut history = UndoHistory::new(3);
+        history.record(snapshot(1400.0));
+        history.record(snapshot(10.0));
+        let mut baseline = history.undo(snapshot(600.0)).unwrap();
+        resize_snapshots(&mut history, &mut baseline, (1920, 1080), (720, 1280));
+        assert_eq!(baseline.scenes[0].layers[0].x, 10.0);
+        let before = history.undo(baseline).unwrap();
+        assert!(before.scenes[0].layers[0].x < 720.0);
+        let current = history.redo(before).unwrap();
+        let after = history.redo(current).unwrap();
+        assert_eq!(after.scenes[0].layers[0].x, 420.0);
     }
 }

@@ -14,6 +14,10 @@ pub(super) mod winhttp_client {
     const WINHTTP_ADDREQ_FLAG_REPLACE: Dword = 0x8000_0000;
     const WINHTTP_QUERY_STATUS_CODE: Dword = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: Dword = 0x2000_0000;
+    const WINHTTP_QUERY_LOCATION: Dword = 33;
+    const WINHTTP_OPTION_DISABLE_FEATURE: Dword = 3;
+    const WINHTTP_DISABLE_REDIRECTS: Dword = 128;
+    const MAX_REDIRECT_HOPS: usize = 5;
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
@@ -30,6 +34,12 @@ pub(super) mod winhttp_client {
             n_connect_timeout: i32,
             n_send_timeout: i32,
             n_receive_timeout: i32,
+        ) -> Bool;
+        fn WinHttpSetOption(
+            h_internet: HInternet,
+            dw_option: Dword,
+            lp_buffer: *const c_void,
+            dw_buffer_length: Dword,
         ) -> Bool;
         fn WinHttpConnect(
             h_session: HInternet,
@@ -120,13 +130,93 @@ pub(super) mod winhttp_client {
         Ok((host, port, path.to_string()))
     }
 
+    /// Mirrors `ALLOWED_DOWNLOAD_HOST_SUFFIXES` in `engine_updater`: every redirect hop
+    /// of a pinned download URL must stay inside the TikTok download domains.
+    fn is_allowed_download_redirect_host(host: &str) -> bool {
+        let host = host.trim().to_ascii_lowercase();
+        crate::engine_updater::ALLOWED_DOWNLOAD_HOST_SUFFIXES
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    }
+
+    /// Resolves a 3xx `Location` header into the next absolute HTTPS URL. Only absolute HTTPS
+    /// targets and path-relative targets on the same host are accepted, and the resolved host
+    /// must be inside the allowed download domains.
+    fn follow_redirect_target(
+        base_url: &str,
+        h_request: HInternet,
+        host: &str,
+    ) -> Result<String, String> {
+        let mut loc_len: Dword = 0;
+        // SAFETY: `WinHttpQueryHeaders` with a null buffer writes the required buffer size in
+        // bytes (including the NUL terminator) into `loc_len`.
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                h_request,
+                WINHTTP_QUERY_LOCATION,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                &mut loc_len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || loc_len == 0 {
+            return Err(format!(
+                "Redirect response from {base_url} has no Location header"
+            ));
+        }
+        let mut buf = vec![0u16; (loc_len as usize / 2) + 1];
+        let mut buf_len = (buf.len() as Dword) * 2;
+        // SAFETY: `buf` is sized from the required length returned above and `buf_len` is its
+        // byte size; `WinHttpQueryHeaders` writes at most that many bytes.
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                h_request,
+                WINHTTP_QUERY_LOCATION,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut buf_len,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "Failed reading Location header for redirect from {base_url}"
+            ));
+        }
+        let loc = String::from_utf16_lossy(&buf[..(buf_len as usize / 2)])
+            .trim_matches('\0')
+            .trim()
+            .to_string();
+        if loc.is_empty() {
+            return Err(format!(
+                "Redirect response from {base_url} has an empty Location header"
+            ));
+        }
+        let next_url = if loc.to_ascii_lowercase().starts_with("https://") {
+            loc
+        } else if loc.starts_with('/') {
+            format!("https://{host}{loc}")
+        } else {
+            return Err(format!(
+                "Download redirect target must be an HTTPS URL or a path-relative Location: {loc}"
+            ));
+        };
+        let (next_host, _, _) = parse_https_url(&next_url)?;
+        if !is_allowed_download_redirect_host(&next_host) {
+            return Err(format!(
+                "Download redirect to a host outside the allowed TikTok domains rejected: {next_host}"
+            ));
+        }
+        Ok(next_url)
+    }
+
     pub fn https_get_bytes(
         url: &str,
         range: Option<(u64, u64)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-        mut on_chunk: impl FnMut(usize),
+        on_chunk: impl FnMut(usize),
     ) -> Result<(u32, Vec<u8>), String> {
-        let (host, port, path) = parse_https_url(url)?;
         let ua = wide_null_str("TikTok LIVE Studio/1.41.2");
         // SAFETY: `ua` is a valid NUL-terminated UTF-16 string; null proxy strings are permitted
         // by `WinHttpOpen` for `AUTOMATIC_PROXY`/`DEFAULT_PROXY`; returned handle is checked for
@@ -154,6 +244,23 @@ pub(super) mod winhttp_client {
             let _ = WinHttpSetTimeouts(h, 15_000, 15_000, 20_000, 60_000);
             OwnedHandle(h)
         };
+
+        request_once(&session, url, range, cancel, on_chunk, MAX_REDIRECT_HOPS)
+    }
+
+    /// Issues one HTTPS GET (with an optional Range header) through WinHTTP. Automatic 3xx
+    /// redirect following is disabled on the request handle and every `Location` hop is
+    /// validated by `follow_redirect_target` before it is re-requested, so a pinned `https://`
+    /// URL can never silently land on a host outside the allowed TikTok download domains.
+    fn request_once(
+        session: &OwnedHandle,
+        url: &str,
+        range: Option<(u64, u64)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        mut on_chunk: impl FnMut(usize),
+        hops_left: usize,
+    ) -> Result<(u32, Vec<u8>), String> {
+        let (host, port, path) = parse_https_url(url)?;
 
         let host_w = wide_null_str(&host);
         // SAFETY: `session.0` is a live WinHTTP session handle and `host_w` is NUL-terminated
@@ -184,6 +291,15 @@ pub(super) mod winhttp_client {
             if h.is_null() {
                 return Err(format!("WinHttpOpenRequest failed for {path}"));
             }
+            // Disable WinHTTP's automatic redirect following so every 3xx hop goes through the
+            // validated `follow_redirect_target` path below instead of silently changing hosts.
+            let disable_redirects: Dword = WINHTTP_DISABLE_REDIRECTS;
+            let _ = WinHttpSetOption(
+                h,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&disable_redirects as *const Dword).cast::<c_void>(),
+                std::mem::size_of::<Dword>() as Dword,
+            );
             OwnedHandle(h)
         };
 
@@ -225,6 +341,16 @@ pub(super) mod winhttp_client {
                 &mut status_len,
                 std::ptr::null_mut(),
             );
+        }
+
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hops_left == 0 {
+                return Err(format!(
+                    "Too many download redirects (limit {MAX_REDIRECT_HOPS})"
+                ));
+            }
+            let next_url = follow_redirect_target(url, req.0, &host)?;
+            return request_once(session, &next_url, range, cancel, on_chunk, hops_left - 1);
         }
 
         // Do not buffer a whole installer when a server ignores the Range header.

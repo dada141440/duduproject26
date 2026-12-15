@@ -41,8 +41,8 @@ use crate::win_preview::{
     compose_local_obs_preview, decode_avatar_bytes_to_color_image,
     decode_image_bytes_to_color_image, disable_current_process_eco_qos,
     load_image_file_to_color_image, load_official_tiktok_icon, optimize_media_child_processes,
-    play_live_alert_sound, preview_frame_fingerprint, set_current_thread_below_normal,
-    trim_process_working_set,
+    play_live_alert_sound, preview_frame_fingerprint, recycle_frame_buffer,
+    set_current_thread_below_normal, trim_process_working_set,
 };
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Id, Layout, Margin, Pos2, Rect,
@@ -77,9 +77,12 @@ use studio_core::session_import::{
     copy_original_session_storage, default_original_tiktok_appdata, resolve_userdata_dir,
 };
 
+mod diagnostics;
 mod docks;
+mod host_notices;
 mod hotkeys;
 mod login;
+mod memory_guard;
 mod menu;
 use menu::menu_command;
 mod downloads;
@@ -173,7 +176,12 @@ impl eframe::App for StudioLiteApp {
             let vp = i.viewport();
             (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
         });
-        let has_visible_layers = self.active_scene().layers.iter().any(|l| l.visible);
+        let has_visible_layers = self.active_scene().layers.iter().any(|l| l.visible)
+            || (self.studio_mode
+                && self.profile.scenes[self.program_scene_idx_safe()]
+                    .layers
+                    .iter()
+                    .any(|l| l.visible));
         let cadence = compute_runtime_cadence(RuntimePowerInput {
             minimized,
             focused,
@@ -183,6 +191,9 @@ impl eframe::App for StudioLiteApp {
             is_live: self.is_live,
             is_recording: self.is_recording,
             eco_mode: self.profile.eco_mode,
+            fullscreen_game_foreground: !focused
+                && !minimized
+                && crate::win_preview::foreground_fullscreen_other_process(),
             busy_or_polling: self.qr_token.is_some()
                 || self.busy_label.is_some()
                 || self.live_chat_sending
@@ -201,21 +212,24 @@ impl eframe::App for StudioLiteApp {
                 // Dropped textures must be uploaded again even if the scene is static.
                 self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
                 self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
-                if let Ok(mut guard) = self.local_image_cache.lock() {
-                    guard.trim_memory();
-                }
-                trim_process_working_set();
+                self.preview_worker.release_idle_cache();
                 self.preview_buffers_trimmed = true;
             }
         } else {
             self.preview_buffers_trimmed = false;
         }
 
-        self.tick_live_preview_and_audio_meters(cadence);
+        self.tick_live_preview_and_audio_meters(ctx, cadence);
         self.handle_shortcuts(ctx);
 
         if let Some(ms) = cadence.repaint_interval_ms {
             ctx.request_repaint_after(Duration::from_millis(ms));
+        }
+        if minimized {
+            // Do not recalculate a tiny physical stage or animate the hidden UI.
+            // Windows sends a viewport event on restore, even without focus.
+            self.history_tick(ctx);
+            return;
         }
 
         self.ui_menu_bar(ctx);
@@ -259,12 +273,7 @@ impl eframe::App for StudioLiteApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_profile();
-        if let Some(flag) = self.live_stop_flag.take() {
-            flag.store(true, Ordering::SeqCst);
-        }
-        if let Some(client) = self.bridge.take() {
-            client.shutdown();
-        }
+        self.shutdown_outputs_and_bridge();
         if self.hub.restart
             && let Err(err) =
                 std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())

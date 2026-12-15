@@ -4,7 +4,7 @@ mod brand;
 mod bundle;
 
 use brand::{make_header_logo_image, make_window_icon};
-use bundle::{extract_bundle, validate_install_dir};
+use bundle::{SetupStage, extract_bundle, is_installation, remove_bundle, validate_install_dir};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Vec2,
@@ -15,12 +15,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 use studio_core::bridge_client::{
     cleanup_stale_staged_runtime_processes, is_standalone_runtime_ready,
-    is_supported_runtime_version, read_staged_package_json_version, staged_runtime_version,
     sync_bridge_js_into_runtime,
 };
-use studio_core::engine_updater::{check_latest_tiktok_engine, install_or_update_engine_from_cdn};
+use studio_core::engine_updater::{
+    EngineDownloadProgress, INSTALL_MARKER, check_engine_release, installed_start_menu_preference,
+    is_studio_runtime, prepare_browser_repair, prepare_engine_from_cdn,
+};
 use studio_core::hide_console_window;
 
 const APP_NAME: &str = "TikTok LIVE Studio Lite";
@@ -49,6 +52,7 @@ const ACCENT_RED: Color32 = Color32::from_rgb(244, 72, 92);
 
 enum WorkerEvent {
     Progress { frac: f32, text: String },
+    Engine(EngineDownloadProgress, Instant),
     FolderPicked(String),
     InstallDone(Result<PathBuf, String>),
     UninstallDone(Result<(), String>),
@@ -59,6 +63,56 @@ enum WizardStage {
     Configure,
     Working,
     Finished,
+}
+
+struct Transfer {
+    started: Instant,
+    last_byte: Instant,
+    progress: EngineDownloadProgress,
+}
+
+fn clock(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+impl Transfer {
+    fn update(&mut self, progress: EngineDownloadProgress, at: Instant) {
+        if progress.downloaded_bytes > self.progress.downloaded_bytes {
+            self.last_byte = at;
+        }
+        self.progress = progress;
+    }
+
+    fn fraction(&self) -> f32 {
+        self.progress.downloaded_bytes as f32 / self.progress.total_bytes as f32
+    }
+
+    fn timing(&self, now: Instant) -> String {
+        let p = &self.progress;
+        if p.downloaded_bytes >= p.total_bytes {
+            return "Download complete".into();
+        }
+        let idle = now.saturating_duration_since(self.last_byte);
+        if p.downloaded_bytes == 0 || idle >= Duration::from_secs(6) {
+            return format!("Waiting for data · {}", clock(idle));
+        }
+        let elapsed = now.saturating_duration_since(self.started).as_secs_f64();
+        if elapsed < 1.0 {
+            return "Measuring speed...".into();
+        }
+        let rate = p.downloaded_bytes as f64 / elapsed;
+        let remaining = ((p.total_bytes - p.downloaded_bytes) as f64 / rate).ceil() as u64;
+        let speed = if rate >= 1_000_000.0 {
+            format!("{:.2} MB/s", rate / 1_000_000.0)
+        } else {
+            format!("{:.1} KB/s", rate / 1000.0)
+        };
+        format!(
+            "Avg {speed}  ·  ~{} left",
+            clock(Duration::from_secs(remaining))
+        )
+    }
 }
 
 struct SetupApp {
@@ -72,9 +126,12 @@ struct SetupApp {
     stage: WizardStage,
     progress_frac: f32,
     status_text: String,
+    install_started: Instant,
+    transfer: Option<Transfer>,
     error_text: Option<String>,
     installed_exe: Option<PathBuf>,
     cancel_flag: Arc<AtomicBool>,
+    committing: Arc<AtomicBool>,
     logo_tex: Option<TextureHandle>,
     rx: mpsc::Receiver<WorkerEvent>,
     tx: mpsc::Sender<WorkerEvent>,
@@ -102,92 +159,75 @@ fn ps_escape(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-fn create_windows_shortcuts(install_dir: &Path, start_menu: bool, desktop: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        if !start_menu && !desktop {
-            return;
-        }
-        let target_exe = install_dir.join("tiktok-studio-lite.exe");
-        let icon_ico = install_dir
-            .join(".runtime")
-            .join("resources")
-            .join("app")
-            .join("assets")
-            .join("icon.ico");
-        let icon_loc = if icon_ico.is_file() {
-            format!("{},0", icon_ico.display())
-        } else {
-            format!("{},0", target_exe.display())
-        };
-
-        let mut destinations = Vec::new();
-        if start_menu && let Some(appdata) = std::env::var_os("APPDATA") {
-            destinations.push(
-                PathBuf::from(appdata)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs")
-                    .join(format!("{APP_NAME}.lnk")),
-            );
-        }
-        if desktop && let Some(profile) = std::env::var_os("USERPROFILE") {
-            destinations.push(
-                PathBuf::from(profile)
-                    .join("Desktop")
-                    .join(format!("{APP_NAME}.lnk")),
-            );
-        }
-        if destinations.is_empty() {
-            return;
-        }
-
-        let mut ps = format!(
-            "$Wsh = New-Object -ComObject WScript.Shell; \
-             $make = {{ param($p) \
-               $d = Split-Path -Parent $p; \
-               if ($d -and -not (Test-Path $d)) {{ New-Item -ItemType Directory -Force -Path $d | Out-Null }}; \
-               $L = $Wsh.CreateShortcut($p); \
-               $L.TargetPath = '{}'; \
-               $L.WorkingDirectory = '{}'; \
-               $L.Description = '{APP_NAME}'; \
-               $L.IconLocation = '{}'; \
-               $L.Save() \
-             }}",
-            ps_escape(&target_exe.to_string_lossy()),
-            ps_escape(&install_dir.to_string_lossy()),
-            ps_escape(&icon_loc),
-        );
-        for dst in &destinations {
-            ps.push_str(&format!(
-                "; & $make '{}'",
-                ps_escape(&dst.to_string_lossy())
-            ));
-        }
-
-        let mut cmd = Command::new("powershell");
-        hide_console_window(&mut cmd);
-        let _ = cmd
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+#[cfg(windows)]
+fn run_windows_command(cmd: &mut Command, action: &str) -> Result<(), String> {
+    let output = hide_console_window(cmd)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{action}: {e}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{action} ({}): {}", output.status, detail.trim()));
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (install_dir, start_menu, desktop);
+    Ok(())
 }
 
-fn register_windows_uninstaller(install_dir: &Path) {
+fn sync_windows_shortcuts(
+    install_dir: &Path,
+    start_menu: bool,
+    desktop: bool,
+    uninstall: bool,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let script = r#"
+            $ErrorActionPreference = 'Stop'
+            $wsh = New-Object -ComObject WScript.Shell
+            $dir = $env:TTL_SETUP_DIR
+            $target = Join-Path $dir 'tiktok-studio-lite.exe'
+            $icon = Join-Path $dir '.runtime\resources\app\assets\icon.ico'
+            if (-not [IO.File]::Exists($icon)) { $icon = $target }
+            function Sync-Link($path, $enabled) {
+                if ($enabled -ne 'true') {
+                    if ([IO.File]::Exists($path) -and $wsh.CreateShortcut($path).TargetPath -eq $target) {
+                        [IO.File]::Delete($path)
+                    }
+                    return
+                }
+                [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path)) | Out-Null
+                $link = $wsh.CreateShortcut($path)
+                $link.TargetPath = $target
+                $link.WorkingDirectory = $dir
+                $link.Description = 'TikTok LIVE Studio Lite'
+                $link.IconLocation = "$icon,0"
+                $link.Save()
+            }
+            Sync-Link (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\TikTok LIVE Studio Lite.lnk') $env:TTL_SETUP_MENU
+            Sync-Link (Join-Path $env:USERPROFILE 'Desktop\TikTok LIVE Studio Lite.lnk') $env:TTL_SETUP_DESKTOP
+            if ($env:TTL_SETUP_UNINSTALL -eq 'true') {
+                Sync-Link (Join-Path $dir 'TikTok LIVE Studio Lite.lnk') 'false'
+                Sync-Link (Join-Path $dir 'TikTok Studio Lite.lnk') 'false'
+            }
+        "#;
+        run_windows_command(
+            Command::new("powershell")
+                .env("TTL_SETUP_DIR", install_dir)
+                .env("TTL_SETUP_MENU", start_menu.to_string())
+                .env("TTL_SETUP_DESKTOP", desktop.to_string())
+                .env("TTL_SETUP_UNINSTALL", uninstall.to_string())
+                .args(["-NoProfile", "-NonInteractive", "-Command", script]),
+            "Updating Windows shortcuts",
+        )?;
+    }
+    #[cfg(not(windows))]
+    let _ = (install_dir, start_menu, desktop, uninstall);
+    Ok(())
+}
+
+fn register_windows_uninstaller(install_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let uninstall_exe = install_dir.join("Uninstall.exe");
-        if let Ok(self_exe) = std::env::current_exe()
-            && self_exe != uninstall_exe
-        {
-            let _ = std::fs::copy(&self_exe, &uninstall_exe);
-        }
         let icon_ico = install_dir
             .join(".runtime")
             .join("resources")
@@ -218,10 +258,8 @@ fn register_windows_uninstaller(install_dir: &Path) {
             ("NoRepair", "REG_DWORD", "1".to_string()),
         ];
         for (name, ty, val) in reg_entries {
-            let mut cmd = Command::new("reg");
-            hide_console_window(&mut cmd);
-            let _ = cmd
-                .args([
+            run_windows_command(
+                Command::new("reg").args([
                     "add",
                     UNINSTALL_REG_KEY,
                     "/v",
@@ -231,46 +269,65 @@ fn register_windows_uninstaller(install_dir: &Path) {
                     "/d",
                     &val,
                     "/f",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                ]),
+                &format!("Registering Windows uninstall entry {name}"),
+            )?;
         }
     }
     #[cfg(not(target_os = "windows"))]
     let _ = install_dir;
+    Ok(())
 }
 
-fn remove_windows_shortcuts_and_reg() {
+fn remove_if_present(
+    path: &Path,
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    match remove(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Cannot remove {}: {e}. Close Studio Lite and retry.",
+            path.display()
+        )),
+    }
+}
+
+fn remove_installed_files(dir: &Path, remove_userdata: bool) -> Result<(), String> {
+    remove_bundle(EMBEDDED_PAYLOAD, dir)?;
+    let runtime = dir.join(".runtime");
+    if is_studio_runtime(&runtime) {
+        remove_if_present(&runtime, |p| std::fs::remove_dir_all(p))?;
+    }
+    if remove_userdata {
+        remove_if_present(&dir.join(".userdata"), |p| std::fs::remove_dir_all(p))?;
+        remove_if_present(&dir.join("obs_profile.json"), |p| std::fs::remove_file(p))?;
+    }
+    Ok(())
+}
+
+fn remove_windows_shortcuts_and_reg(dir: &Path) -> Result<(), String> {
+    sync_windows_shortcuts(dir, false, false, true)?;
     #[cfg(target_os = "windows")]
     {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            let _ = std::fs::remove_file(
-                PathBuf::from(appdata)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs")
-                    .join(format!("{APP_NAME}.lnk")),
-            );
-        }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let _ = std::fs::remove_file(
-                PathBuf::from(profile)
-                    .join("Desktop")
-                    .join(format!("{APP_NAME}.lnk")),
-            );
-        }
-        let mut cmd = Command::new("reg");
-        hide_console_window(&mut cmd);
-        let _ = cmd
-            .args(["delete", UNINSTALL_REG_KEY, "/f"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; $key = 'Registry::{}'; \
+             if ((Test-Path -LiteralPath $key) -and \
+                 (Get-ItemProperty -LiteralPath $key).InstallLocation -eq $env:TTL_SETUP_DIR) \
+             {{ Remove-Item -LiteralPath $key }}",
+            UNINSTALL_REG_KEY.replacen("HKCU", "HKEY_CURRENT_USER", 1)
+        );
+        run_windows_command(
+            Command::new("powershell").env("TTL_SETUP_DIR", dir).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &script,
+            ]),
+            "Removing Windows registration",
+        )?;
     }
+    Ok(())
 }
 
 fn pick_folder_windows(initial: &str) -> Option<String> {
@@ -305,31 +362,34 @@ fn pick_folder_windows(initial: &str) -> Option<String> {
     }
 }
 
-fn schedule_self_cleanup_dir(dir: &Path, remove_all: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        let script = if remove_all {
-            format!(
-                "ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"{}\"",
-                dir.display()
-            )
-        } else {
-            format!(
-                "ping 127.0.0.1 -n 2 >nul & del /f /q \"{}\"",
-                dir.join("Uninstall.exe").display()
-            )
-        };
-        let mut cmd = Command::new("cmd");
-        hide_console_window(&mut cmd);
-        let _ = cmd
-            .args(["/C", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = (dir, remove_all);
+#[cfg(target_os = "windows")]
+fn schedule_self_cleanup(dir: &Path) -> Result<(), String> {
+    // The user may leave the Finish page open indefinitely. Wait for this
+    // process to release Uninstall.exe, then remove only an empty directory.
+    let script = r#"
+        $ErrorActionPreference = 'Stop'
+        $parent = Get-Process -Id $env:TTL_UNINSTALL_PID -ErrorAction SilentlyContinue
+        if ($parent) { $parent.WaitForExit() }
+        $dir = $env:TTL_UNINSTALL_DIR
+        [IO.File]::Delete([IO.Path]::Combine($dir, 'Uninstall.exe'))
+        [IO.File]::Delete([IO.Path]::Combine($dir, $env:TTL_INSTALL_MARKER))
+        if ([IO.Directory]::GetFileSystemEntries($dir).Length -eq 0) {
+            [IO.Directory]::Delete($dir)
+        }
+    "#;
+    let mut cmd = Command::new("powershell");
+    hide_console_window(&mut cmd)
+        .current_dir(std::env::temp_dir())
+        .env("TTL_UNINSTALL_PID", std::process::id().to_string())
+        .env("TTL_UNINSTALL_DIR", dir)
+        .env("TTL_INSTALL_MARKER", INSTALL_MARKER)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Starting final cleanup: {e}"))?;
+    Ok(())
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -400,7 +460,7 @@ fn paint_tiktok_progress(ui: &mut egui::Ui, frac: f32, status: &str) {
         ui.label(RichText::new(status).color(TEXT_MUTED).size(11.5));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                RichText::new(format!("{:.0}%", clamped * 100.0))
+                RichText::new(format!("{}%", (clamped * 100.0).floor() as u32))
                     .color(TIKTOK_CYAN)
                     .size(11.5)
                     .strong(),
@@ -478,8 +538,9 @@ impl SetupApp {
         };
         Self {
             uninstall_mode,
+            create_start_menu: installed_start_menu_preference(Path::new(&install_dir))
+                .unwrap_or(true),
             install_dir,
-            create_start_menu: true,
             create_desktop: true,
             download_engine: true,
             launch_after: true,
@@ -487,9 +548,12 @@ impl SetupApp {
             stage: WizardStage::Configure,
             progress_frac: 0.0,
             status_text: String::new(),
+            install_started: Instant::now(),
+            transfer: None,
             error_text: None,
             installed_exe: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            committing: Arc::new(AtomicBool::new(false)),
             logo_tex: None,
             rx,
             tx,
@@ -506,9 +570,13 @@ impl SetupApp {
         };
         self.error_text = None;
         self.stage = WizardStage::Working;
+        self.install_started = Instant::now();
+        self.transfer = None;
         self.progress_frac = 0.02;
         self.status_text = "Preparing installation folder...".into();
         self.cancel_flag.store(false, Ordering::SeqCst);
+        self.committing.store(false, Ordering::SeqCst);
+        let committing = Arc::clone(&self.committing);
 
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
@@ -524,52 +592,83 @@ impl SetupApp {
             };
 
             let run = || -> Result<PathBuf, String> {
-                emit(0.05, "Stopping running instances...".into());
-                cleanup_stale_staged_runtime_processes(&target_dir);
+                let stage = SetupStage::new(&target_dir)?;
 
                 let extract_weight = if download_engine { 0.15 } else { 0.85 };
                 emit(0.08, "Extracting TikTok LIVE Studio Lite...".into());
-                extract_bundle(EMBEDDED_PAYLOAD, &target_dir, |done, total| {
-                    let p = if total > 0 {
-                        done as f32 / total as f32
-                    } else {
-                        1.0
-                    };
+                let mut files = extract_bundle(EMBEDDED_PAYLOAD, &stage.0, |done, total| {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("Installation cancelled.".into());
+                    }
+                    let p = done as f32 / total as f32;
                     emit(
                         0.08 + p * extract_weight,
                         format!("Extracting files ({done}/{total})..."),
                     );
+                    Ok(())
                 })?;
+                let installer =
+                    std::env::current_exe().map_err(|e| format!("Locating setup: {e}"))?;
+                std::fs::copy(installer, stage.0.join("Uninstall.exe"))
+                    .map_err(|e| format!("Copying Uninstall.exe: {e}"))?;
+                std::fs::write(
+                    stage.0.join(INSTALL_MARKER),
+                    if create_start_menu {
+                        "start-menu=1"
+                    } else {
+                        "start-menu=0"
+                    },
+                )
+                .map_err(|e| format!("Saving shortcut preference: {e}"))?;
+                files.insert(0, INSTALL_MARKER.into());
+                files.push("Uninstall.exe".into());
 
-                if cancel.load(Ordering::SeqCst) {
-                    return Err("Installation cancelled.".into());
-                }
-
-                if download_engine && reusable_engine(&target_dir) {
-                    emit(0.94, "Using installed TikTok LIVE engine...".into());
-                    sync_bridge_js_into_runtime(&target_dir);
-                } else if download_engine {
+                let reuse = is_standalone_runtime_ready(&target_dir);
+                let progress = |prog| {
+                    let _ = tx.send(WorkerEvent::Engine(prog, Instant::now()));
+                    egui_ctx.request_repaint();
+                };
+                let browser_repair = if reuse && download_engine {
+                    prepare_browser_repair(&target_dir, &cancel, progress)?
+                } else {
+                    None
+                };
+                let prepared = if download_engine && !reuse {
                     emit(0.24, "Checking TikTok CDN for latest core engine...".into());
-                    let check = check_latest_tiktok_engine(&target_dir)?;
-                    install_or_update_engine_from_cdn(
+                    let check = check_engine_release(&target_dir, &cancel)?.for_install();
+                    Some(prepare_engine_from_cdn(
                         &target_dir,
+                        &stage.0,
                         &check.latest,
                         &cancel,
-                        |prog| {
-                            let dl_frac = if prog.total_bytes > 0 {
-                                (prog.downloaded_bytes as f32 / prog.total_bytes as f32)
-                                    .clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            emit(0.25 + dl_frac * 0.68, prog.stage);
-                        },
-                    )?;
+                        progress,
+                    )?)
+                } else {
+                    None
+                };
+
+                // Cancellation and activation race for the same gate. Once activation wins,
+                // the UI cannot set the download flag halfway through publishing the files.
+                if committing.swap(true, Ordering::SeqCst) {
+                    return Err("Installation cancelled.".into());
+                }
+                emit(0.94, "Activating Studio Lite...".into());
+                if reuse {
+                    cleanup_stale_staged_runtime_processes(&target_dir);
+                }
+                if let Some(repair) = browser_repair {
+                    repair.activate(&cancel)?;
+                }
+                stage.publish(&target_dir, &files)?;
+                if let Some(engine) = prepared {
+                    engine.activate(&cancel)?;
+                } else if reuse {
+                    sync_bridge_js_into_runtime(&target_dir)?;
                 }
 
                 emit(0.95, "Creating shortcuts & Windows registration...".into());
-                register_windows_uninstaller(&target_dir);
-                create_windows_shortcuts(&target_dir, create_start_menu, create_desktop);
+                register_windows_uninstaller(&target_dir)?;
+                sync_windows_shortcuts(&target_dir, create_start_menu, create_desktop, false)?;
                 emit(1.0, "Installation complete.".into());
                 Ok(target_dir.join("tiktok-studio-lite.exe"))
             };
@@ -580,7 +679,14 @@ impl SetupApp {
     }
 
     fn start_uninstall(&mut self, ctx: &egui::Context) {
-        let target_dir = PathBuf::from(&self.install_dir);
+        let target_dir = match validate_install_dir(&self.install_dir) {
+            Ok(dir) if is_installation(&dir) => dir,
+            _ => {
+                self.error_text =
+                    Some("Run Uninstall.exe from the Studio Lite installation folder.".into());
+                return;
+            }
+        };
         self.error_text = None;
         self.stage = WizardStage::Working;
         self.progress_frac = 0.15;
@@ -592,31 +698,19 @@ impl SetupApp {
 
         thread::spawn(move || {
             let run = || -> Result<(), String> {
-                cleanup_stale_staged_runtime_processes(&target_dir);
-                remove_windows_shortcuts_and_reg();
-                for entry in [
-                    "tiktok-studio-lite.exe",
-                    "README.md",
-                    "LICENSE",
-                    "NOTICE",
-                    "TikTok LIVE Studio Lite.lnk",
-                ] {
-                    let _ = std::fs::remove_file(target_dir.join(entry));
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                if exe != target_dir.join("Uninstall.exe") {
+                    return Err(
+                        "Run Uninstall.exe from the Studio Lite installation folder.".into(),
+                    );
                 }
-                for dir in [
-                    ".runtime",
-                    ".runtime_staging",
-                    ".runtime_old",
-                    "bridge",
-                    "scripts",
-                ] {
-                    let _ = std::fs::remove_dir_all(target_dir.join(dir));
+                if is_studio_runtime(&target_dir.join(".runtime")) {
+                    cleanup_stale_staged_runtime_processes(&target_dir);
                 }
-                if remove_userdata {
-                    let _ = std::fs::remove_dir_all(target_dir.join(".userdata"));
-                    let _ = std::fs::remove_file(target_dir.join("obs_profile.json"));
-                }
-                schedule_self_cleanup_dir(&target_dir, remove_userdata);
+                remove_installed_files(&target_dir, remove_userdata)?;
+                remove_windows_shortcuts_and_reg(&target_dir)?;
+                #[cfg(target_os = "windows")]
+                schedule_self_cleanup(&target_dir)?;
                 Ok(())
             };
             let _ = tx.send(WorkerEvent::UninstallDone(run()));
@@ -632,11 +726,38 @@ impl eframe::App for SetupApp {
             self.logo_tex = Some(ctx.load_texture("tiktok_logo", img, TextureOptions::LINEAR));
         }
 
+        if self.stage == WizardStage::Working && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.uninstall_mode && !self.committing.swap(true, Ordering::SeqCst) {
+                self.cancel_flag.store(true, Ordering::SeqCst);
+            }
+        }
+
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 WorkerEvent::Progress { frac, text } => {
                     self.progress_frac = frac.clamp(0.0, 1.0);
                     self.status_text = text;
+                }
+                WorkerEvent::Engine(prog, at) => {
+                    if prog.total_bytes == 0 {
+                        self.status_text = prog.stage;
+                        self.progress_frac = 0.25;
+                    } else {
+                        let transfer = match &mut self.transfer {
+                            Some(t) => {
+                                t.update(prog, at);
+                                t
+                            }
+                            None => self.transfer.insert(Transfer {
+                                started: at,
+                                last_byte: at,
+                                progress: prog,
+                            }),
+                        };
+                        self.progress_frac = 0.25 + transfer.fraction() * 0.68;
+                        self.status_text.clone_from(&transfer.progress.stage);
+                    }
                 }
                 WorkerEvent::FolderPicked(dir) => {
                     let p = PathBuf::from(&dir);
@@ -670,7 +791,7 @@ impl eframe::App for SetupApp {
                 }
                 WorkerEvent::UninstallDone(Ok(())) => {
                     self.progress_frac = 1.0;
-                    self.status_text = "TikTok LIVE Studio Lite has been removed.".into();
+                    self.status_text = "Click Finish to close and remove the uninstaller.".into();
                     self.stage = WizardStage::Finished;
                 }
                 WorkerEvent::UninstallDone(Err(e)) => {
@@ -808,6 +929,7 @@ impl eframe::App for SetupApp {
                                 }
                                 WizardStage::Working => {
                                     if !self.uninstall_mode
+                                        && !self.committing.load(Ordering::SeqCst)
                                         && ui
                                             .add_sized(
                                                 Vec2::new(100.0, 34.0),
@@ -821,9 +943,9 @@ impl eframe::App for SetupApp {
                                                 .corner_radius(CornerRadius::same(7)),
                                             )
                                             .clicked()
+                                        && !self.committing.swap(true, Ordering::SeqCst)
                                     {
                                         self.cancel_flag.store(true, Ordering::SeqCst);
-                                        self.status_text = "Cancelling...".into();
                                     }
                                 }
                                 WizardStage::Finished => {
@@ -877,6 +999,10 @@ impl eframe::App for SetupApp {
 
 impl SetupApp {
     fn ui_install_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.stage == WizardStage::Working {
+            self.ui_install_progress(ui);
+            return;
+        }
         let enabled = self.stage == WizardStage::Configure;
         ui.label(
             RichText::new("INSTALL LOCATION")
@@ -959,6 +1085,83 @@ impl SetupApp {
         }
     }
 
+    fn ui_install_progress(&self, ui: &mut egui::Ui) {
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        let now = Instant::now();
+        let cancelling = self.cancel_flag.load(Ordering::SeqCst);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("INSTALLATION")
+                    .color(TIKTOK_CYAN)
+                    .size(11.0)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Elapsed  {}",
+                        clock(now.duration_since(self.install_started))
+                    ))
+                    .color(TEXT_MUTED),
+                );
+            });
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(16.0).color(TIKTOK_CYAN));
+            let status = if cancelling {
+                "Cancelling..."
+            } else {
+                &self.status_text
+            };
+            ui.label(
+                RichText::new(status)
+                    .color(TEXT_PRIMARY)
+                    .size(15.0)
+                    .strong(),
+            );
+        });
+        ui.add_space(10.0);
+        paint_tiktok_progress(ui, self.progress_frac, "Overall installation");
+        if let Some(transfer) = &self.transfer {
+            let p = &transfer.progress;
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let bytes = format!(
+                    "{:.2} / {:.2} MB",
+                    p.downloaded_bytes as f64 / 1_000_000.0,
+                    p.total_bytes as f64 / 1_000_000.0
+                );
+                ui.label(RichText::new(bytes).color(TEXT_PRIMARY).size(16.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !cancelling {
+                        ui.label(RichText::new(transfer.timing(now)).color(TEXT_MUTED));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            paint_tiktok_progress(
+                ui,
+                transfer.fraction(),
+                &format!(
+                    "Engine download  ·  {} / {} files unpacked",
+                    p.files_done, p.files_total
+                ),
+            );
+            ui.add_space(8.0);
+            let hint = if cancelling {
+                "Waiting for the current operation to stop."
+            } else if p.downloaded_bytes < p.total_bytes {
+                "Download time is estimated. Setup will verify the files next."
+            } else {
+                "Keep this window open until installation finishes."
+            };
+            ui.label(RichText::new(hint).size(11.5).color(TEXT_MUTED));
+        }
+    }
+
     fn ui_uninstall_body(&mut self, ui: &mut egui::Ui) {
         let enabled = self.stage == WizardStage::Configure;
         ui.label(
@@ -978,27 +1181,13 @@ impl SetupApp {
             ui,
             enabled,
             &mut self.remove_userdata,
-            "Also remove saved TikTok login & OBS profile (.userdata)",
+            "Also remove Studio Lite login, profiles and cache (.userdata)",
         );
         if self.stage != WizardStage::Configure {
             ui.add_space(16.0);
             paint_tiktok_progress(ui, self.progress_frac, &self.status_text);
         }
     }
-}
-
-fn reusable_engine(root: &std::path::Path) -> bool {
-    is_standalone_runtime_ready(root)
-        && staged_runtime_version(root).is_some_and(|v| {
-            is_supported_runtime_version(&v)
-                && read_staged_package_json_version(root).as_deref() == Some(v.as_str())
-                && [
-                    "main.dll",
-                    "resources/app/electron/sdk/lib/MediaSDK_Client.node",
-                ]
-                .iter()
-                .all(|p| root.join(".runtime").join(p).is_file())
-        })
 }
 
 fn main() -> eframe::Result<()> {
@@ -1047,6 +1236,36 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_waits_for_data_and_hides_stale_estimates_until_bytes_resume() {
+        let start = Instant::now();
+        let progress = |downloaded_bytes, files_done| EngineDownloadProgress {
+            downloaded_bytes,
+            total_bytes: 10_000_000,
+            files_done,
+            files_total: 8,
+            stage: String::new(),
+        };
+        let mut t = Transfer {
+            started: start,
+            last_byte: start,
+            progress: progress(0, 0),
+        };
+        let at = |s| start + Duration::from_secs(s);
+        assert!(t.timing(at(3)).contains("Waiting for data"));
+        t.update(progress(2_000_000, 1), at(4));
+        assert_eq!(t.fraction(), 0.2);
+        assert!(t.timing(at(4)).contains("500.0 KB/s"));
+        assert!(t.timing(at(4)).contains("0:16"));
+        t.update(progress(2_000_000, 2), at(9));
+        assert!(t.timing(at(11)).contains("Waiting for data"));
+        t.update(progress(6_000_000, 5), at(12));
+        assert!(t.timing(at(12)).contains("0:08"));
+        t.update(progress(10_000_000, 8), at(13));
+        assert!(t.timing(at(14)).contains("complete"));
+    }
+
     #[test]
     fn reuse_requires_complete_compatible_runtime_but_no_optional_extensions() {
         let root = std::env::temp_dir().join(format!("ttl_setup_reuse_{}", std::process::id()));
@@ -1072,17 +1291,40 @@ mod tests {
         ] {
             std::fs::write(rt.join(path), b"fixture").unwrap();
         }
+        let plugins = sdk.join("MediaSDK_V2/plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let required_sdk = [
+            sdk.join("castmate.dll"),
+            plugins.join("fav_visual_source.dll"),
+            plugins.join("image_visual_source.dll"),
+        ];
+        for path in &required_sdk {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        let schema = rt.join("resources/app/proto/mediasdk_proto.json");
         let pkg = rt.join("resources/app/package.json");
         let marker = rt.join(".staged_source.json");
         let version = studio_core::bridge_client::SUPPORTED_RUNTIME_VERSIONS[0];
         let json = format!(r#"{{"version":"{version}","standalone":true}}"#);
         std::fs::write(&marker, &json).unwrap();
         std::fs::write(&pkg, r#"{"version":"0.0.0"}"#).unwrap();
-        assert!(!reusable_engine(&root));
+        assert!(!is_standalone_runtime_ready(&root));
         std::fs::write(&pkg, json).unwrap();
-        assert!(reusable_engine(&root));
+        assert!(!is_standalone_runtime_ready(&root));
+        std::fs::write(schema, r#"{"nested":{
+            "ls_source":{"nested":{"SourceInfo":{"fields":{"browserInfo":{"type":"ls_browser.CreateParam"}}}}},
+            "ls_browser":{"nested":{"CreateParam":{"fields":{"deviceId":{"type":"sint32","id":3}}}}}
+        }}"#).unwrap();
+        assert!(is_standalone_runtime_ready(&root));
+        for path in required_sdk {
+            std::fs::remove_file(&path).unwrap();
+            assert!(!is_standalone_runtime_ready(&root));
+            std::fs::write(&path, b"").unwrap();
+            assert!(!is_standalone_runtime_ready(&root));
+            std::fs::write(&path, b"fixture").unwrap();
+        }
         std::fs::remove_file(rt.join("main.dll")).unwrap();
-        assert!(!reusable_engine(&root));
+        assert!(!is_standalone_runtime_ready(&root));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

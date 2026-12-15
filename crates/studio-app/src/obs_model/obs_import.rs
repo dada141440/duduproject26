@@ -513,7 +513,37 @@ fn match_monitor_candidate<'a>(
         .or_else(|| catalog.monitors.first())
 }
 
-fn match_window_or_game_candidate<'a>(
+// Only bind a unique, exact game on import. Keep the OBS identity intact for the
+// live resolver when a title, executable or class changed (or the game is closed).
+fn match_game_candidate<'a>(
+    title: &str,
+    class_name: &str,
+    exe: &str,
+    catalog: &'a HardwareCatalog,
+) -> Option<&'a SourceCandidate> {
+    if title.is_empty() || exe.is_empty() {
+        return None;
+    }
+    let exe = normalize_exe_name(exe);
+    let mut matches = catalog.games.iter().chain(&catalog.windows).filter(|c| {
+        let p = &c.payload;
+        let live_title = p["titleName"]
+            .as_str()
+            .or_else(|| p["windowTitle"].as_str());
+        let live_exe = p["executeName"].as_str().or_else(|| p["exeName"].as_str());
+        let live_class = p["className"].as_str().unwrap_or("");
+        live_title.is_some_and(|t| t.trim().eq_ignore_ascii_case(title))
+            && (class_name.is_empty()
+                || live_class.is_empty()
+                || live_class.eq_ignore_ascii_case(class_name))
+            && live_exe.is_some_and(|e| normalize_exe_name(e).eq_ignore_ascii_case(&exe))
+    });
+    let first = matches.next()?;
+    let hwnd = parse_json_u64(&first.payload["hwnd"]);
+    (hwnd != 0 && matches.all(|c| parse_json_u64(&c.payload["hwnd"]) == hwnd)).then_some(first)
+}
+
+fn match_window_candidate<'a>(
     title: &str,
     exe: &str,
     candidates: &'a [SourceCandidate],
@@ -641,9 +671,7 @@ fn convert_obs_source_to_layer(
                 .get("anti_cheat_hook")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if let Some(cand) = match_window_or_game_candidate(&title, &exe, &catalog.games)
-                .or_else(|| match_window_or_game_candidate(&title, &exe, &catalog.windows))
-            {
+            if let Some(cand) = match_game_candidate(&title, &class_name, &exe, catalog) {
                 ObsLayer {
                     id: id_gen("layer"),
                     name,
@@ -694,8 +722,8 @@ fn convert_obs_source_to_layer(
                 .get("cursor")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if let Some(cand) = match_window_or_game_candidate(&title, &exe, &catalog.windows)
-                .or_else(|| match_window_or_game_candidate(&title, &exe, &catalog.games))
+            if let Some(cand) = match_window_candidate(&title, &exe, &catalog.windows)
+                .or_else(|| match_window_candidate(&title, &exe, &catalog.games))
             {
                 ObsLayer {
                     id: id_gen("layer"),
@@ -773,7 +801,7 @@ fn convert_obs_source_to_layer(
             }
             let bw = json_u32(&settings["width"], 800).clamp(160, 1920) as f32;
             let bh = json_u32(&settings["height"], 600).clamp(90, 1920) as f32;
-            let bfps = json_u32(&settings["fps"], 20).clamp(5, 30) as i32;
+            let bfps = json_u32(&settings["fps"], 30).clamp(5, 60) as i32;
             let css = settings["css"].as_str().unwrap_or("").trim().to_string();
             let muted = settings
                 .get("muted")
@@ -789,7 +817,7 @@ fn convert_obs_source_to_layer(
                     "url": url,
                     "muted": muted,
                     "customCss": css,
-                    "autoFitBounds": true,
+                    "autoFitBounds": false,
                 }),
                 width: bw,
                 height: bh,
@@ -2113,6 +2141,30 @@ mod tests {
             }],
             ..HardwareCatalog::default()
         }
+    }
+
+    #[test]
+    fn game_import_does_not_pin_a_launcher_or_unrelated_window_before_reconnect() {
+        let mut catalog = test_catalog();
+        let candidate = &mut catalog.games[0];
+        candidate.payload = json!({
+            "hwnd": 123, "executeName": "javaw.exe", "titleName": "Minecraft Launcher"
+        });
+        assert!(match_game_candidate("Minecraft", "GLFW30", "javaw.exe", &catalog).is_none());
+        assert!(
+            match_game_candidate("VALORANT", "UnrealWindow", "valorant.exe", &catalog).is_none()
+        );
+
+        let mut game = catalog.games[0].clone();
+        game.payload = json!({
+            "hwnd": "124", "executeName": "C:\\bin\\javaw.exe", "titleName": "Minecraft", "className": "GLFW30"
+        });
+        catalog.games.push(game.clone());
+        catalog.windows.push(game);
+        let resolved = match_game_candidate("Minecraft", "GLFW30", "javaw.exe", &catalog).unwrap();
+        assert_eq!(resolved.payload["hwnd"], "124");
+        catalog.windows[0].payload["hwnd"] = json!(125);
+        assert!(match_game_candidate("Minecraft", "GLFW30", "javaw.exe", &catalog).is_none());
     }
 
     #[test]

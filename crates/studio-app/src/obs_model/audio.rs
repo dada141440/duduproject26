@@ -220,6 +220,7 @@ pub fn default_initial_audio_channels() -> Vec<ObsAudioChannel> {
             id: "aud_mic_default".into(),
             name: "Mic/Aux".into(),
             kind: AudioChannelKind::Mic,
+            mono: true,
             device_id: DEFAULT_AUDIO_DEVICE_ID.into(),
             device_payload: default_audio_device_payload("Default"),
             ans_option: 0,
@@ -338,19 +339,29 @@ pub fn app_target_from_audio_payload(payload: &Value, id: &str, label: &str) -> 
     }
 }
 
-/// One-time migration: moves the auto-created Desktop Audio channel (`aud_spk_*`)
-/// onto the system default output device while leaving user-added channels untouched.
+/// Only migrate auto-created channels. Keep custom stereo inputs and subsequent edits.
 pub fn migrate_audio_defaults(profile: &mut ObsProfile) -> bool {
-    if profile.audio_default_migrated {
+    if profile.audio_default_migrated && profile.mic_mono_migrated {
         return false;
     }
-    profile.audio_default_migrated = true;
     for ch in &mut profile.audio_channels {
-        if ch.kind == AudioChannelKind::Speaker && ch.id.starts_with("aud_spk_") {
+        if !profile.audio_default_migrated
+            && ch.kind == AudioChannelKind::Speaker
+            && ch.id.starts_with("aud_spk_")
+        {
             ch.device_id = DEFAULT_AUDIO_DEVICE_ID.to_string();
             ch.device_payload = default_audio_device_payload("Default");
         }
+        if !profile.mic_mono_migrated
+            && ch.kind == AudioChannelKind::Mic
+            && ch.id.starts_with("aud_mic_")
+            && ch.balance == 0.0
+        {
+            ch.mono = true;
+        }
     }
+    profile.audio_default_migrated = true;
+    profile.mic_mono_migrated = true;
     true
 }
 

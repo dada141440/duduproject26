@@ -1,13 +1,9 @@
 'use strict';
 
+const capture = require('../runtime/audio_capture.js');
+
 module.exports = function createAudioRpcHandlers(ctx) {
-  const {
-    buildAudioSettingParam,
-    callMediaSdk,
-    normalizeAecOption,
-    normalizeAudioOptions,
-    state,
-  } = ctx;
+  const { callMediaSdk, state } = ctx;
 
   return {
   'mediasdk.setVisualAudio': async (params = {}) => {
@@ -66,17 +62,10 @@ module.exports = function createAudioRpcHandlers(ctx) {
     if (!entry || !state.mediaSdkReady) {
       return { updated: false };
     }
-    const settingParam = buildAudioSettingParam(params);
-    const { ansOption, agcOption } = normalizeAudioOptions(params.ansOption, params.agcOption);
-    const aecOption = normalizeAecOption(params.aecOption);
-    const audioUniAttr = entry.isLyrax
-      ? { settingParam, ansOption, agcOption, aecOption }
-      : { settingParam };
-
-    await callMediaSdk('ls_audio.SetAudioUniAttr', {
-      audioId: entry.audioId,
-      audioUniAttr,
-    });
+    // The fast mixer RPC omits device selection. Keep the user's latest settings
+    // even if this device just disappeared and the SDK rejects the update.
+    Object.assign(entry.lastChannel ??= {}, params);
+    await capture.applyControls(callMediaSdk, entry);
     return { updated: true, audioId: entry.audioId };
   },
 

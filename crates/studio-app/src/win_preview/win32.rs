@@ -16,6 +16,20 @@ pub fn trim_process_working_set() {
     win32_gdi::trim_process_working_set();
 }
 
+/// True when another process owns a foreground window that exactly covers an entire monitor
+/// (a fullscreen-exclusive or borderless game). The editor preview then hands the GPU back
+/// to that game instead of snapshotting capture sources at full rate.
+pub fn foreground_fullscreen_other_process() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::foreground_fullscreen_other_process()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
 /// Keeps Windows multimedia scheduler at 1ms resolution for low-jitter audio & frame pacing.
 /// Automatically restores the default timer period on Drop.
 pub struct WinMultimediaTimerGuard {
@@ -142,24 +156,24 @@ pub fn augment_catalog_with_win32_windows(cat: &mut HardwareCatalog) {
             } else {
                 format!("[{}] {}", w.exe_name, w.title)
             };
-            let payload = json!({
-                "hwnd": hwnd_str,
-                "titleName": w.title,
-                "executeName": w.exe_name,
-                "className": w.class_name,
-                "pid": w.pid,
-                "processId": w.pid,
-                "windowSize": { "x": w.width, "y": w.height },
-            });
-            if seen_win_hwnds.insert(hwnd_str.clone()) {
-                cat.windows.push(SourceCandidate {
+            let payload = w.capture_payload();
+            let new_window = seen_win_hwnds.insert(hwnd_str.clone());
+            // An SDK row can lack the executable or name the console instead
+            // of the SDL surface. Keep the native owner for this same HWND.
+            if new_window || crate::obs_model::is_scrcpy_window(&payload) {
+                let candidate = SourceCandidate {
                     kind: LayerKind::Window,
                     key: format!("win_{hwnd_str}"),
-                    label: label.clone(),
+                    label: crate::obs_model::window_capture_label(&payload, &w.exe_name, &w.title),
                     source_width: (w.width as f32).max(64.0),
                     source_height: (w.height as f32).max(64.0),
                     payload: payload.clone(),
-                });
+                };
+                if new_window {
+                    cat.windows.push(candidate);
+                } else if let Some(old) = cat.windows.iter_mut().find(|c| c.key == candidate.key) {
+                    *old = candidate;
+                }
             }
             if seen_game_hwnds.insert(hwnd_str.clone()) {
                 cat.games.push(SourceCandidate {
@@ -506,6 +520,8 @@ pub(super) mod win32_gdi {
         fn SetWindowLongW(hwnd: Hwnd, n_index: i32, dw_new_long: i32) -> i32;
         fn SetLayeredWindowAttributes(hwnd: Hwnd, cr_key: u32, b_alpha: u8, dw_flags: u32) -> Bool;
         fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut WinRect) -> Bool;
+        fn GetForegroundWindow() -> Hwnd;
+        fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> isize;
     }
 
     #[link(name = "gdi32")]
@@ -806,6 +822,48 @@ pub(super) mod win32_gdi {
         }
     }
 
+    /// True when the foreground window belongs to another process and its window rectangle
+    /// exactly covers the full monitor rectangle — a fullscreen-exclusive or borderless game.
+    /// A minimized window reports a placeholder rect far off-screen and never matches.
+    pub fn foreground_fullscreen_other_process() -> bool {
+        const MONITOR_DEFAULTTONULL: u32 = 0;
+        // SAFETY: all Win32 calls take plain handles/pointers into locally owned records;
+        // `MonitorInfo`/`WinRect` are zeroable Win32 output records initialized before use.
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == 0 {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == 0 || pid == std::process::id() {
+                return false;
+            }
+            let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+            if monitor == 0 {
+                return false;
+            }
+            let mut info: MonitorInfo = std::mem::zeroed();
+            info.size = std::mem::size_of::<MonitorInfo>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return false;
+            }
+            let mut rect = WinRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(fg, &mut rect) == 0 {
+                return false;
+            }
+            rect.left == info.monitor.left
+                && rect.top == info.monitor.top
+                && rect.right == info.monitor.right
+                && rect.bottom == info.monitor.bottom
+        }
+    }
+
     pub fn begin_1ms_timer_period() -> bool {
         // SAFETY: `timeBeginPeriod(1)` takes a plain integer millisecond resolution with no pointers;
         // matched with `end_1ms_timer_period` via `WinMultimediaTimerGuard`.
@@ -916,6 +974,27 @@ pub(super) mod win32_gdi {
         pub class_name: String,
         pub width: i32,
         pub height: i32,
+    }
+
+    impl Win32DesktopWindow {
+        pub fn capture_payload(&self) -> serde_json::Value {
+            serde_json::json!({
+                "hwnd": self.hwnd.to_string(),
+                "titleName": self.title,
+                "executeName": self.exe_name,
+                "className": self.class_name,
+                "pid": self.pid,
+                "processId": self.pid,
+                "windowSize": { "x": self.width, "y": self.height },
+            })
+        }
+    }
+
+    pub fn window_owner(hwnd: u64) -> u32 {
+        let mut pid = 0;
+        // SAFETY: stale HWNDs fail without dereferencing them; pid is writable.
+        unsafe { GetWindowThreadProcessId(hwnd as Hwnd, &mut pid) };
+        pid
     }
 
     fn query_process_exe_basename(pid: u32) -> String {
@@ -1373,6 +1452,11 @@ pub(super) mod win32_gdi {
             }
             true
         }
+    }
+
+    pub fn window_exists(hwnd: u64) -> bool {
+        // SAFETY: IsWindow accepts stale handles and does not dereference them in our process.
+        unsafe { IsWindow(hwnd as Hwnd) != 0 }
     }
 
     #[allow(clippy::too_many_arguments)]

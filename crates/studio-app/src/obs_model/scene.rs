@@ -35,13 +35,12 @@ pub fn browser_frame_latest_path(userdata_dir: &Path, layer_id: &str) -> PathBuf
         .join(format!("browser_{safe_id}_latest.png"))
 }
 
-/// Default dimensions for a new Browser Source: full-canvas 1080x1920 on portrait profiles,
-/// 800x600 on landscape or square profiles.
+/// Match the stage orientation without upscaling a 4:3 browser viewport for HD video.
 pub fn default_browser_source_dimensions(canvas_w: i32, canvas_h: i32) -> (u32, u32) {
-    if canvas_h > canvas_w {
-        (1080, 1920)
-    } else {
-        (800, 600)
+    match canvas_w.cmp(&canvas_h) {
+        std::cmp::Ordering::Less => (1080, 1920),
+        std::cmp::Ordering::Equal => (1080, 1080),
+        std::cmp::Ordering::Greater => (1920, 1080),
     }
 }
 
@@ -62,7 +61,7 @@ pub fn browser_auto_fit_enabled(layer: &ObsLayer) -> bool {
         .payload
         .get("autoFitBounds")
         .and_then(Value::as_bool)
-        .unwrap_or(true)
+        .unwrap_or(false)
 }
 
 /// Fits a Browser Source's crop and canvas box tightly around its visible non-transparent content
@@ -70,7 +69,11 @@ pub fn browser_auto_fit_enabled(layer: &ObsLayer) -> bool {
 /// On first visible content it trims empty transparent margins; on later frames it only expands
 /// (monotonic union) so animations or taller/wider alerts are never clipped.
 pub fn apply_browser_auto_fit_bounds(layer: &mut ObsLayer, bounds: &BrowserContentBounds) -> bool {
-    if layer.kind != LayerKind::Browser || !browser_auto_fit_enabled(layer) {
+    if layer.kind != LayerKind::Browser
+        || layer.locked
+        || layer.ratio_locked
+        || !browser_auto_fit_enabled(layer)
+    {
         return false;
     }
     if bounds.img_w < 32
@@ -654,6 +657,7 @@ impl ObsLayer {
             "cropBottom": self.crop_bottom,
             "visible": self.visible,
             "locked": self.locked,
+            "ratioLocked": self.ratio_locked,
             "flipH": self.flip_h,
             "flipV": self.flip_v,
             "showCursor": self.show_cursor,
@@ -696,6 +700,85 @@ impl ObsLayer {
             }
             if dh != 0.0 {
                 self.height = (h + dh).clamp(32.0, max_size);
+            }
+        }
+    }
+
+    fn has_crop(&self) -> bool {
+        self.crop_left > 0.0
+            || self.crop_top > 0.0
+            || self.crop_right > 0.0
+            || self.crop_bottom > 0.0
+    }
+
+    // Recognize Fit in either orientation, including the letterboxed result of a prior rotation.
+    fn fits_canvas(&self, w: f32, h: f32) -> bool {
+        self.width <= w + 1.0
+            && self.height <= h + 1.0
+            && ((w - self.width) * 0.5 - self.x).abs() <= 1.0
+            && ((h - self.height) * 0.5 - self.y).abs() <= 1.0
+            && ((self.width - w).abs() <= 1.0 || (self.height - h).abs() <= 1.0)
+    }
+
+    fn can_refit_media(&self, w: f32, h: f32) -> bool {
+        self.kind == LayerKind::Media
+            && !self.locked
+            && !self.ratio_locked
+            && !self.has_crop()
+            && self.fits_canvas(w, h)
+    }
+
+    fn reframe_canvas(&mut self, old_w: f32, old_h: f32, w: f32, h: f32) {
+        // Group members have canvas coordinates of their own. Leave deliberately
+        // off-stage sources and non-rendered group/nested scene headers alone.
+        if !self.kind.is_visual_renderable()
+            || self.x >= old_w
+            || self.y >= old_h
+            || self.x + self.width <= 0.0
+            || self.y + self.height <= 0.0
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
+            return;
+        }
+
+        let fitted = self.fits_canvas(old_w, old_h);
+        if fitted && !self.has_crop() && !self.ratio_locked {
+            if self.kind == LayerKind::Color {
+                (self.x, self.y, self.width, self.height) = (0.0, 0.0, w, h);
+                return;
+            }
+            if !self.locked && self.source_width > 0.0 && self.source_height > 0.0 {
+                self.fit_to_canvas(w, h);
+                return;
+            }
+        }
+
+        // Locks prevent user transforms, not a change of coordinate space. Keep
+        // the displayed aspect and crop, and never enlarge custom placements.
+        let moved_off = self.x >= w || self.y >= h;
+        if fitted || (w < old_w && self.width > w) || (h < old_h && self.height > h) {
+            let scale = (w / self.width).min(h / self.height);
+            self.width *= scale;
+            self.height *= scale;
+            // Scale any intentional overhang with its source. Keeping the old
+            // negative offset could push the smaller box entirely off-stage.
+            if self.x < 0.0 {
+                self.x *= scale;
+            }
+            if self.y < 0.0 {
+                self.y *= scale;
+            }
+        }
+        if fitted || moved_off {
+            self.x = ((w - self.width) * 0.5).round();
+            self.y = ((h - self.height) * 0.5).round();
+        } else {
+            if w < old_w {
+                self.x = self.x.min((w - self.width).max(0.0));
+            }
+            if h < old_h {
+                self.y = self.y.min((h - self.height).max(0.0));
             }
         }
     }
@@ -851,9 +934,23 @@ pub struct ObsScene {
     pub layers: Vec<ObsLayer>,
 }
 
+impl ObsScene {
+    pub(crate) fn resize_canvas(&mut self, old_size: (i32, i32), size: (i32, i32)) {
+        for layer in &mut self.layers {
+            layer.reframe_canvas(
+                old_size.0 as f32,
+                old_size.1 as f32,
+                size.0 as f32,
+                size.1 as f32,
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyncedLayerInfo {
     pub id: String,
+    pub preview_hwnd: Option<u64>,
     pub source_width: f32,
     pub source_height: f32,
     pub method: String,
@@ -1099,24 +1196,22 @@ pub fn compute_stage_rect(viewport: Rect, canvas_w: f32, canvas_h: f32) -> Rect 
     Rect::from_center_size(center, Vec2::new(stage_w, stage_h))
 }
 
-pub fn snap_rect_to_physical_pixels(rect: Rect, pixels_per_point: f32) -> (Rect, (u32, u32)) {
-    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+fn valid_pixel_scale(pixels_per_point: f32) -> f32 {
+    if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
         pixels_per_point
     } else {
         1.0
-    };
-    let min_px_x = (rect.min.x * ppp).round();
-    let min_px_y = (rect.min.y * ppp).round();
-    let max_px_x = (rect.max.x * ppp).round().max(min_px_x + 1.0);
-    let max_px_y = (rect.max.y * ppp).round().max(min_px_y + 1.0);
+    }
+}
 
-    let snapped = Rect::from_min_max(
-        Pos2::new(min_px_x / ppp, min_px_y / ppp),
-        Pos2::new(max_px_x / ppp, max_px_y / ppp),
-    );
-    let phys_w = (max_px_x - min_px_x).round().max(1.0) as u32;
-    let phys_h = (max_px_y - min_px_y).round().max(1.0) as u32;
-    (snapped, (phys_w, phys_h))
+pub fn snap_rect_to_physical_pixels(rect: Rect, pixels_per_point: f32) -> (Rect, (u32, u32)) {
+    let ppp = valid_pixel_scale(pixels_per_point);
+    // Rounding both edges independently adds a pixel when a panned stage
+    // straddles zero and the edges land on opposite half pixels.
+    let origin = (rect.min * ppp).round();
+    let size = (rect.size() * ppp).round().max(Vec2::splat(1.0));
+    let snapped = Rect::from_min_max(origin / ppp, (origin + size) / ppp);
+    (snapped, (size.x as u32, size.y as u32))
 }
 
 #[cfg(test)]
@@ -1140,10 +1235,13 @@ pub fn compute_zoomed_stage_rect(
 ) -> (Rect, (u32, u32), f32) {
     let cw = canvas_w.max(1.0);
     let ch = canvas_h.max(1.0);
+    // Zoom is a ratio of physical pixels, not egui points. At 125% Windows
+    // scaling, 100% must still map each canvas pixel to one display pixel.
+    let ppp = valid_pixel_scale(pixels_per_point);
     let (raw, scale) = match zoom {
         CanvasZoomMode::ScaleToWindow => {
             let r = compute_stage_rect(viewport, cw, ch);
-            let s = (r.width() / cw).clamp(0.05, 4.0);
+            let s = (r.width() * ppp / cw).clamp(0.05, 4.0);
             (r, s)
         }
         CanvasZoomMode::Manual(z) => {
@@ -1152,8 +1250,8 @@ pub fn compute_zoomed_stage_rect(
             } else {
                 1.0
             };
-            let stage_w = cw * s;
-            let stage_h = ch * s;
+            let stage_w = cw * s / ppp;
+            let stage_h = ch * s / ppp;
             let center = viewport.center() + pan;
             (
                 Rect::from_center_size(center, Vec2::new(stage_w, stage_h)),
@@ -1496,6 +1594,10 @@ pub fn parse_synced_layers(raw: &Value) -> Vec<SyncedLayerInfo> {
         let method = item["method"].as_str().unwrap_or("").trim().to_string();
         out.push(SyncedLayerInfo {
             id: id.to_string(),
+            preview_hwnd: item["previewHwnd"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .filter(|&h| h != 0),
             source_width: w,
             source_height: h,
             method,
@@ -1532,7 +1634,9 @@ pub fn apply_synced_layer_sizes(
         layer.source_height = info.source_height;
 
         let was_just_added = just_added.remove(&layer.id);
-        if was_just_added && matches!(layer.kind, LayerKind::Game | LayerKind::Window) {
+        if size_changed && layer.can_refit_media(canvas_w, canvas_h) {
+            layer.fit_to_canvas(canvas_w, canvas_h);
+        } else if was_just_added && matches!(layer.kind, LayerKind::Game | LayerKind::Window) {
             layer.apply_default_framing(canvas_w, canvas_h);
         }
 
@@ -1617,9 +1721,12 @@ pub fn apply_runtime_layer_resize(
     layer.source_width = new_source_w;
     layer.source_height = new_source_h;
 
-    if was_fill {
+    // A native media size can arrive after sync. Never infer Fill from a
+    // placeholder size or turn a browser viewport into a cropped source.
+    let capture = !matches!(layer.kind, LayerKind::Media | LayerKind::Browser);
+    if capture && was_fill {
         layer.fill_to_canvas(cw, ch);
-    } else if was_fit {
+    } else if (capture && was_fit) || layer.can_refit_media(cw, ch) {
         layer.fit_to_canvas(cw, ch);
     } else {
         let max_h_crop = (new_source_w - 16.0).max(0.0);

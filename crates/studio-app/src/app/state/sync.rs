@@ -1,5 +1,63 @@
 use super::*;
 
+// Arm the worker one frame early rather than waiting for the first UI repaint
+// after the deadline. Don't hold an Eco Mode job (and its scene) for hundreds of ms.
+fn preview_tick(last: Instant, now: Instant, interval: Duration) -> Option<Instant> {
+    let due = last + interval;
+    if now < last || (now < due && interval > Duration::from_millis(16)) {
+        return None;
+    }
+    Some(if now.saturating_duration_since(due) < interval / 2 {
+        due
+    } else {
+        now
+    })
+}
+
+#[test]
+fn early_repaints_and_late_frames_do_not_shift_every_following_preview() {
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+    let at = |n| start + ms(n);
+    let armed = preview_tick(start, at(6), ms(16)).unwrap();
+    assert_eq!(armed, at(16));
+    assert_eq!(preview_tick(armed, at(10), ms(16)), None);
+    let tick = preview_tick(start, at(19), ms(16)).unwrap();
+    assert_eq!(preview_tick(tick, at(32), ms(16)), Some(at(32)));
+    let resumed = preview_tick(tick, at(300), ms(16)).unwrap();
+    assert_eq!(preview_tick(resumed, at(301), ms(16)), Some(at(316)));
+    assert_eq!(preview_tick(start, at(6), ms(200)), None);
+}
+
+fn media_picker_path(bytes: &[u8]) -> Result<Option<&str>, String> {
+    let path = std::str::from_utf8(bytes)
+        .map_err(|_| "The media picker returned an invalid UTF-8 path.".to_string())?
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\r', '\n']);
+    if path.trim().is_empty() {
+        return Ok(None);
+    }
+    if path.contains(['\r', '\n', '\0']) {
+        return Err("The media picker did not return a single file path.".into());
+    }
+    Ok(Some(path))
+}
+
+#[test]
+fn media_picker_preserves_unicode_and_distinguishes_cancel_from_invalid_output() {
+    for path in [
+        r"C:\動画 & 音楽\L'été [1].mp4",
+        r"\\server\共享\clip #2.mov",
+    ] {
+        let output = format!("\u{feff}{path}\r\n");
+        assert_eq!(media_picker_path(output.as_bytes()).unwrap(), Some(path));
+    }
+    assert_eq!(media_picker_path(b"").unwrap(), None);
+    assert_eq!(media_picker_path(b" \r\n").unwrap(), None);
+    assert!(media_picker_path(b"a.mp4\r\nb.mp4").is_err());
+    assert!(media_picker_path(b"C:\\bad\xff.mp4").is_err());
+}
+
 impl StudioLiteApp {
     pub(in crate::app) fn populate_defaults_if_first_run(&mut self) {
         let mut changed = false;
@@ -39,9 +97,17 @@ impl StudioLiteApp {
             return;
         };
         if self.sync_inflight.swap(true, Ordering::SeqCst) {
+            // Studio Mode does not auto-sync ordinary edits. Remember an explicit
+            // transition separately and send the newest scene after completion.
+            self.scene_sync_pending = true;
             return;
         }
+        self.scene_sync_pending = false;
         self.scene_dirty = false;
+        self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
+        if !self.studio_mode || self.program_scene_idx_safe() == self.profile.active_scene_idx {
+            self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+        }
         self.last_scene_sync = Instant::now();
 
         let width = self.profile.width;
@@ -65,13 +131,15 @@ impl StudioLiteApp {
             .map(ObsAudioChannel::to_bridge_json)
             .collect();
 
-        let inflight = Arc::clone(&self.sync_inflight);
         let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
         thread::spawn(move || {
+            let native_windows = native_capture_candidates(&layers_json);
             let res = client.call(
                 "mediasdk.syncObsScene",
                 json!({
                     "sceneId": prog_scene_id,
+                    "nativeWindows": native_windows,
                     "transition": transition_json,
                     "width": width,
                     "height": height,
@@ -82,17 +150,26 @@ impl StudioLiteApp {
                 }),
                 Duration::from_secs(30),
             );
-            inflight.store(false, Ordering::SeqCst);
-            match res {
-                Ok(raw) => {
+            let result = res
+                .map(|mut raw| {
                     optimize_bridge_response_pids(&raw);
-                    let synced = parse_synced_layers(&raw);
-                    let _ = tx.send(WorkerMsg::SceneSynced(synced));
-                }
-                Err(err) => {
-                    let _ = tx.send(WorkerMsg::Error(format!("Scene sync failed: {err}")));
-                }
-            }
+                    let waiting = raw
+                        .get_mut("waitingWindows")
+                        .and_then(Value::as_array_mut)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    SyncedScene {
+                        layers: parse_synced_layers(&raw),
+                        waiting,
+                        surface: raw
+                            .get_mut("previewSurface")
+                            .and_then(|value| serde_json::from_value(value.take()).ok()),
+                    }
+                })
+                .map_err(|err| format!("Scene sync failed: {err}"));
+            // Only the UI releases sync_inflight, after receiving this result.
+            let _ = tx.send(WorkerMsg::SceneSynced(result));
+            ctx.request_repaint();
         });
     }
 
@@ -136,7 +213,64 @@ impl StudioLiteApp {
         });
     }
 
-    pub(in crate::app) fn tick_live_preview_and_audio_meters(&mut self, cadence: RuntimeCadence) {
+    fn check_capture_windows(&mut self, ctx: &egui::Context) {
+        if !self.mediasdk_ready
+            || self.window_probe_inflight
+            || self.sync_inflight.load(Ordering::SeqCst)
+            || self.active_drag.is_some()
+            || (self.studio_mode && self.scene_dirty)
+            || (self.waiting_windows.is_empty() && self.preview_windows.is_empty())
+        {
+            return;
+        }
+        let interval = Duration::from_secs(2);
+        let remaining = interval.saturating_sub(self.last_window_check.elapsed());
+        if !remaining.is_zero() {
+            ctx.request_repaint_after(remaining);
+            return;
+        }
+        self.last_window_check = Instant::now();
+        ctx.request_repaint_after(interval);
+        if self
+            .preview_windows
+            .values()
+            .any(|&(hwnd, pid)| pid == 0 || crate::win_preview::window_owner(hwnd) != pid)
+        {
+            self.trigger_scene_sync();
+            return;
+        }
+        if self.waiting_windows.is_empty() {
+            return;
+        }
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        let waiting = self.waiting_windows.clone();
+        let generation = self.program_scene_gen;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        self.window_probe_inflight = true;
+        thread::spawn(move || {
+            let found = client
+                .call(
+                    "mediasdk.probeWindows",
+                    json!({
+                        "waitingWindows": waiting.as_ref(),
+                        "nativeWindows": crate::win_preview::capture_windows(),
+                    }),
+                    Duration::from_secs(5),
+                )
+                .is_ok_and(|raw| raw["found"] == true);
+            let _ = tx.send(WorkerMsg::WindowsProbed { generation, found });
+            ctx.request_repaint();
+        });
+    }
+
+    pub(in crate::app) fn tick_live_preview_and_audio_meters(
+        &mut self,
+        ctx: &egui::Context,
+        cadence: RuntimeCadence,
+    ) {
         if let Some(peaks_ms) = cadence.peaks_interval_ms
             && self.last_peaks_tick.elapsed() >= Duration::from_millis(peaks_ms)
             && let Some(client) = self.bridge.clone()
@@ -177,26 +311,40 @@ impl StudioLiteApp {
             }
         }
 
+        self.check_capture_windows(ctx);
+
         if self.scene_dirty
             && !self.studio_mode
             && self.active_drag.is_none()
             && !self.sync_inflight.load(Ordering::SeqCst)
-            && self.last_scene_sync.elapsed() >= Duration::from_millis(250)
         {
-            self.trigger_scene_sync();
+            let delay = Duration::from_millis(250).saturating_sub(self.last_scene_sync.elapsed());
+            if delay.is_zero() {
+                self.trigger_scene_sync();
+            } else {
+                ctx.request_repaint_after(delay);
+            }
         }
 
         let is_dragging = self.active_drag.is_some();
-        let effective_preview_ms = if is_dragging {
-            Some(16)
-        } else {
-            cadence.preview_interval_ms
-        };
-        if let Some(preview_ms) = effective_preview_ms
-            && self.last_preview_tick.elapsed() >= Duration::from_millis(preview_ms)
-            && !self.preview_inflight.swap(true, Ordering::SeqCst)
-        {
-            self.last_preview_tick = Instant::now();
+        if let Some(preview_ms) = cadence.preview_interval_ms {
+            let interval = Duration::from_millis(if is_dragging { 16 } else { preview_ms });
+            let now = Instant::now();
+            let Some(tick) = preview_tick(self.last_preview_tick, now, interval) else {
+                let wake = if now < self.last_preview_tick {
+                    self.last_preview_tick
+                } else {
+                    self.last_preview_tick + interval
+                };
+                ctx.request_repaint_after(wake - now);
+                return;
+            };
+            self.last_preview_tick = tick;
+            // Wake at capture start so the UI can prepare the next scene while GDI
+            // is busy, rather than adding a UI round trip after every completed frame.
+            if tick > now {
+                ctx.request_repaint_after(tick - now);
+            }
             let cw = self.profile.width;
             let ch = self.profile.height;
             let target_phys_size = effective_preview_target_size(
@@ -205,60 +353,66 @@ impl StudioLiteApp {
                 ch,
                 cadence.max_preview_dim,
             );
-            let studio_mode = self.studio_mode;
-            let layers = self.available_layers(self.profile.active_scene_idx);
-            let prog_layers = if studio_mode {
-                Some(self.available_layers(self.program_scene_idx_safe()))
+            let active = self.profile.active_scene_idx;
+            let program_idx = self.program_scene_idx_safe();
+            let mut layers = self.available_layers(active);
+            let mut program = if !self.studio_mode {
+                ProgramPreview::Single
+            } else if program_idx != active {
+                ProgramPreview::Separate(self.available_layers(program_idx))
+            } else if self.scene_dirty {
+                // Preview edits have not been transitioned to the on-air canvas.
+                ProgramPreview::OnAirOnly
             } else {
-                None
+                ProgramPreview::Shared
             };
-            let has_camera_or_media = layers.iter().any(|l| {
-                l.visible
-                    && matches!(
-                        l.kind,
-                        LayerKind::Camera | LayerKind::Media | LayerKind::MobileCast
-                    )
-            });
-            let has_mediasdk_capture_layer = layers.iter().any(|l| {
-                l.visible
-                    && matches!(
-                        l.kind,
-                        LayerKind::Monitor
-                            | LayerKind::Window
-                            | LayerKind::Game
-                            | LayerKind::Camera
-                            | LayerKind::MobileCast
-                            | LayerKind::Media
-                    )
-            });
             let remote_ready = self.mediasdk_ready
+                && self.scene_synced_once
                 && (self.studio_mode || !self.scene_dirty)
                 && !self.sync_inflight.load(Ordering::SeqCst);
             let client_opt = if remote_ready {
+                // Only the program scene has been resolved by the bridge. Never persist
+                // transient HWNDs or apply them to a different Studio Mode preview.
+                let resolved = match &mut program {
+                    ProgramPreview::Single | ProgramPreview::Shared => &mut layers[..],
+                    ProgramPreview::Separate(program_layers) => &mut program_layers[..],
+                    ProgramPreview::OnAirOnly => &mut [],
+                };
+                for layer in resolved {
+                    if matches!(layer.kind, LayerKind::Game | LayerKind::Window) {
+                        if let Some(&(hwnd, pid)) = self.preview_windows.get(&layer.id) {
+                            layer.payload["hwnd"] = Value::from(hwnd);
+                            layer.payload["pid"] = Value::from(pid);
+                        } else {
+                            layer.visible = false;
+                        }
+                    }
+                }
                 self.bridge.clone()
             } else {
                 None
             };
             let job = PreviewJob {
+                capture_at: tick,
                 preview_gen: self.preview_scene_gen,
                 program_gen: self.program_scene_gen,
                 canvas_w: cw,
                 canvas_h: ch,
                 target_phys_size,
+                surface: self.preview_surface,
                 userdata_dir: self.userdata_dir(),
-                studio_mode,
                 layers,
-                prog_layers,
-                has_camera_or_media,
-                has_mediasdk_capture_layer,
+                program,
+                awaiting_scene: self.mediasdk_ready
+                    && (self.sync_inflight.load(Ordering::SeqCst) || self.scene_dirty),
                 allow_mediasdk_snapshot: cadence.allow_mediasdk_snapshot,
                 fast_scale: cadence.fast_preview_scale || is_dragging,
                 is_dragging,
                 client_opt,
             };
-            if self.preview_worker_tx.try_send(job).is_err() {
-                self.preview_inflight.store(false, Ordering::SeqCst);
-            }
+            self.preview_worker.submit(job);
+        } else {
+            self.preview_worker.pause();
         }
     }
 
@@ -304,22 +458,41 @@ impl StudioLiteApp {
 
     pub(in crate::app) fn spawn_native_media_picker(&self, for_edit_layer_id: Option<String>) {
         let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
         thread::spawn(move || {
-            let ps_cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Filter = 'Media (*.mp4;*.mkv;*.mov;*.webm;*.flv;*.gif;*.mp3;*.wav)|*.mp4;*.mkv;*.mov;*.webm;*.flv;*.gif;*.mp3;*.wav|All (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
-            let mut cmd = Command::new("powershell");
+            let ps_cmd = r#"
+                $ErrorActionPreference = 'Stop'
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                Add-Type -AssemblyName System.Windows.Forms
+                $d = New-Object System.Windows.Forms.OpenFileDialog
+                $d.Filter = 'Media (*.mp4;*.mkv;*.mov;*.webm;*.flv;*.gif;*.mp3;*.wav)|*.mp4;*.mkv;*.mov;*.webm;*.flv;*.gif;*.mp3;*.wav|All (*.*)|*.*'
+                if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.FileName) }
+            "#;
+            let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
             studio_core::hide_console_window(&mut cmd);
-            if let Ok(out) = cmd
+            let picked = cmd
                 .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_cmd])
                 .output()
-            {
-                let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !picked.is_empty() {
-                    let _ = tx.send(WorkerMsg::MediaFilePicked {
-                        for_edit_layer_id,
-                        path: picked,
-                    });
-                }
-            }
+                .map_err(|err| format!("Could not open the media picker: {err}"))
+                .and_then(|out| {
+                    if !out.status.success() {
+                        return Err(format!(
+                            "Media picker failed: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                    }
+                    media_picker_path(&out.stdout).map(|path| path.map(str::to_owned))
+                });
+            let msg = match picked {
+                Ok(Some(path)) => WorkerMsg::MediaFilePicked {
+                    for_edit_layer_id,
+                    path,
+                },
+                Ok(None) => return,
+                Err(err) => WorkerMsg::Error(err),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
         });
     }
 
@@ -584,13 +757,16 @@ impl StudioLiteApp {
 
         self.profile.active_scene_idx = first_added_idx;
         self.selected_layer_id = self.active_scene().layers.last().map(|l| l.id.clone());
-        if !self.studio_mode {
+        if replace_scenes {
+            self.history.clear();
+        }
+        if !self.studio_mode || replace_scenes {
             self.program_scene_idx = first_added_idx;
-            self.begin_scene_transition(false);
+            self.begin_scene_transition(self.studio_mode);
         }
         self.history_rebase();
         self.mark_scene_dirty();
-        if !self.studio_mode {
+        if !self.studio_mode || replace_scenes {
             self.trigger_scene_sync();
         }
 
@@ -627,43 +803,47 @@ impl StudioLiteApp {
         Ok(msg)
     }
 
-    pub(in crate::app) fn apply_orientation(&mut self, portrait: bool) {
-        if self.profile.is_portrait == portrait {
+    pub(in crate::app) fn can_resize_canvas(&self) -> bool {
+        !self.is_live && !self.is_recording && self.busy_label.is_none()
+    }
+
+    pub(in crate::app) fn apply_canvas_size(&mut self, width: i32, height: i32) {
+        let old_size = (self.profile.width, self.profile.height);
+        // Every scene shares this canvas, so its size and orientation cannot change on air.
+        if (width, height) != old_size && !self.can_resize_canvas() {
+            self.error_banner =
+                Some("Stop streaming and recording before changing the canvas size.".into());
             return;
         }
-        self.profile.is_portrait = portrait;
-        let short = self.profile.width.min(self.profile.height);
-        let long = self.profile.width.max(self.profile.height);
-        if portrait {
-            self.profile.width = short;
-            self.profile.height = long;
-        } else {
-            self.profile.width = long;
-            self.profile.height = short;
+        if !self.profile.allows_canvas_size(width, height) {
+            self.error_banner = Some(
+                "Orientation is locked. Turn off Lock Orientation in Settings > Video to switch between landscape and portrait."
+                    .into(),
+            );
+            return;
         }
-        let cw = self.profile.width as f32;
-        let ch = self.profile.height as f32;
-        for scene in &mut self.profile.scenes {
-            for layer in &mut scene.layers {
-                if layer.kind == LayerKind::Monitor || layer.kind == LayerKind::Game {
-                    layer.apply_default_framing(cw, ch);
-                }
-            }
+        if (height > width) != self.profile.is_portrait {
+            self.switch_scene_mode(width, height);
+            return;
         }
-        // Canvas size is not part of undo, so a refit must not be undone on its own.
-        self.history_rebase();
+        let resized = self.profile.resize_canvas(width, height);
+        if resized {
+            self.last_stage_phys_size = None;
+            self.resize_scene_history(old_size);
+        }
         self.mark_scene_dirty();
+        if resized && self.studio_mode {
+            self.trigger_scene_sync();
+        }
     }
 
     pub(in crate::app) fn apply_speedtest_recommendation(&mut self) {
         let bps = self.profile.probe_upload_mbps * 1_000_000.0;
         match recommend_profile(bps, self.profile.is_portrait) {
             Ok(prof) => {
-                self.profile.width = prof.width;
-                self.profile.height = prof.height;
                 self.profile.fps = prof.fps;
                 self.profile.bitrate_kbps = prof.bitrate_kbps;
-                self.mark_scene_dirty();
+                self.apply_canvas_size(prof.width, prof.height);
             }
             Err(e) => {
                 self.error_banner = Some(e);

@@ -22,9 +22,10 @@ pub(in crate::app) fn build_browser_source_layer(
     }
     let bw = input.width.clamp(160, 1920) as f32;
     let bh = input.height.clamp(90, 1920) as f32;
-    let bfps = input.fps.clamp(5, 30);
-    let fit_w = bw.min(input.canvas_w);
-    let fit_h = bh.min(input.canvas_h);
+    let bfps = input.fps.clamp(5, 60);
+    let scale = (input.canvas_w / bw).min(input.canvas_h / bh).min(1.0);
+    let fit_w = bw * scale;
+    let fit_h = bh * scale;
     Some(ObsLayer {
         id: input.id,
         name: if input.name.trim().is_empty() {
@@ -41,7 +42,7 @@ pub(in crate::app) fn build_browser_source_layer(
             "url": url,
             "muted": input.muted,
             "customCss": input.custom_css.trim(),
-            "autoFitBounds": true,
+            "autoFitBounds": false,
         }),
         width: fit_w,
         height: fit_h,
@@ -101,6 +102,20 @@ pub(in crate::app) fn build_alert_box_layer(input: AlertBoxLayerInput<'_>) -> Ob
     }
 }
 
+fn source_pid(item: &SourceCandidate) -> u64 {
+    crate::obs_model::parse_json_u64(&item.payload["pid"])
+        .max(crate::obs_model::parse_json_u64(&item.payload["processId"]))
+}
+
+// Device scans can reorder rows between selecting a window and clicking Add.
+fn selected_source(list: &[SourceCandidate], selection: &Option<(String, u64)>) -> Option<usize> {
+    let Some((key, pid)) = selection else {
+        return (!list.is_empty()).then_some(0);
+    };
+    list.iter()
+        .position(|item| item.key == *key && (*pid == 0 || source_pid(item) == *pid))
+}
+
 impl StudioLiteApp {
     pub(in crate::app) fn ui_modal_add_source(&mut self, ctx: &egui::Context) {
         if !self.show_add_source_modal {
@@ -109,6 +124,7 @@ impl StudioLiteApp {
         let mut open = self.show_add_source_modal;
         let mut should_close = false;
         let mut confirm_add = false;
+        let mut selected_index = None;
         let mut trigger_refresh = false;
         let mut browse_image = false;
         let mut browse_media = false;
@@ -179,8 +195,12 @@ impl StudioLiteApp {
                                 browse_media = true;
                             }
                         });
-                        !self.add_source_media_path.trim().is_empty()
-                            && Path::new(self.add_source_media_path.trim()).is_file()
+                        let path = self.add_source_media_path.trim().trim_matches('"');
+                        let valid = !path.is_empty() && Path::new(path).is_file();
+                        if !valid && !path.is_empty() {
+                            ui.small("File not found. Browse to a local video or audio file.");
+                        }
+                        valid
                     }
                     LayerKind::Color => {
                         ui.add_space(10.0);
@@ -282,18 +302,19 @@ impl StudioLiteApp {
                             ui.label(RichText::new("FPS").color(TEXT_SECONDARY).size(11.5));
                             ui.add(
                                 egui::DragValue::new(&mut self.add_source_browser_fps)
-                                    .range(5..=30),
+                                    .range(5..=60),
                             );
                         });
                         ui.add_space(6.0);
                         ui.checkbox(&mut self.add_source_browser_muted, "Mute browser audio");
+                        ui.small("Paste the overlay link. Alerts stay transparent until you send a test from the provider.");
                         let trimmed = self.add_source_browser_url.trim();
                         trimmed.starts_with("http://") || trimmed.starts_with("https://")
                     }
                     LayerKind::AlertBox => {
                         ui.add_space(10.0);
                         ui.label(
-                            RichText::new("On-screen Alert Box (matches Live Feed card design)")
+                            RichText::new("On-screen Alert Box (separate from Live Feed)")
                                 .color(TEXT_SECONDARY)
                                 .size(11.5),
                         );
@@ -331,7 +352,12 @@ impl StudioLiteApp {
                                 .size(11.5),
                         );
                         ui.add_space(4.0);
-                        mobile_connection_mode(ui, &mut self.add_source_mobile_proto, inner_w);
+                        mobile_connection_mode(
+                            ui,
+                            &mut self.add_source_mobile_proto,
+                            inner_w,
+                            self.catalog.bonjour_installed,
+                        );
                         ui.add_space(8.0);
                         ui.label(
                             RichText::new("Cast Receiver Name")
@@ -341,10 +367,12 @@ impl StudioLiteApp {
                         ui.add_space(2.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.add_source_mobile_name)
+                                .hint_text(receiver_name(self.add_source_mobile_proto))
                                 .desired_width(inner_w)
                                 .margin(Margin::symmetric(10, 6)),
                         );
-                        true
+                        self.add_source_mobile_proto != 1
+                            || self.catalog.bonjour_installed != Some(false)
                     }
                     _ => {
                         let (list, field_lbl, empty_msg) = match self.add_source_kind {
@@ -384,22 +412,32 @@ impl StudioLiteApp {
                                         );
                                     });
                             } else {
-                                if self.add_source_idx >= list.len() {
-                                    self.add_source_idx = 0;
-                                }
+                                selected_index = selected_source(list, &self.add_source_selection);
+                                let previous = selected_index;
                                 egui::ComboBox::from_id_salt("add_source_target_combo")
-                                    .selected_text(&list[self.add_source_idx].label)
+                                    .selected_text(
+                                        selected_index
+                                            .map_or("Select a source", |i| list[i].label.as_str()),
+                                    )
                                     .width(combo_w)
                                     .height(260.0)
                                     .show_ui(ui, |ui| {
                                         for (i, item) in list.iter().enumerate() {
                                             ui.selectable_value(
-                                                &mut self.add_source_idx,
-                                                i,
+                                                &mut selected_index,
+                                                Some(i),
                                                 &item.label,
                                             );
                                         }
                                     });
+                                if let Some(i) = selected_index
+                                    && (self.add_source_selection.is_none()
+                                        || selected_index != previous)
+                                {
+                                    let item = &list[i];
+                                    self.add_source_selection =
+                                        Some((item.key.clone(), source_pid(item)));
+                                }
                             }
 
                             let (ref_rect, ref_resp) =
@@ -475,7 +513,7 @@ impl StudioLiteApp {
                             ui.small("Choose a mode supported by your camera. For a busy device, close other camera apps and refresh.");
                             camera_privacy_hint(ui);
                         }
-                        !list.is_empty()
+                        selected_index.is_some()
                     }
                 };
 
@@ -563,7 +601,7 @@ impl StudioLiteApp {
                 LayerKind::MobileCast => {
                     let proto = self.add_source_mobile_proto;
                     let cast_name = if self.add_source_mobile_name.trim().is_empty() {
-                        "TikTok LIVE Studio Lite".to_string()
+                        receiver_name(proto).to_string()
                     } else {
                         self.add_source_mobile_name.trim().to_string()
                     };
@@ -586,7 +624,6 @@ impl StudioLiteApp {
                         y: 0.0,
                         source_width: 720.0,
                         source_height: 1280.0,
-                        camera_fps: 60,
                         show_cursor: false,
                         force_winrt: false,
                         ..ObsLayer::default()
@@ -634,7 +671,11 @@ impl StudioLiteApp {
                     }
                 }
                 LayerKind::Media => {
-                    let p = self.add_source_media_path.trim().to_string();
+                    let p = self
+                        .add_source_media_path
+                        .trim()
+                        .trim_matches('"')
+                        .to_string();
                     if Path::new(&p).is_file() {
                         let layer = ObsLayer {
                             id: next_unique_id("layer"),
@@ -658,7 +699,11 @@ impl StudioLiteApp {
                         let id = layer.id.clone();
                         self.active_scene_mut().layers.push(layer);
                         self.selected_layer_id = Some(id);
+                        self.add_source_media_path.clear();
                         self.mark_scene_dirty();
+                        if !self.studio_mode {
+                            self.trigger_scene_sync();
+                        }
                         should_close = true;
                     }
                 }
@@ -770,7 +815,7 @@ impl StudioLiteApp {
                         LayerKind::Camera => &self.catalog.cameras,
                         _ => &self.catalog.monitors,
                     };
-                    if let Some(cand) = list.get(self.add_source_idx).cloned() {
+                    if let Some(cand) = selected_index.and_then(|i| list.get(i)).cloned() {
                         let mut layer = self.layer_from_candidate(cand, &self.add_source_name);
                         if layer.kind == LayerKind::Camera {
                             let (w, h, hz) = self.camera_mode;
@@ -1138,6 +1183,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phone_selection_survives_refresh_but_not_reused_handles() {
+        let mut list = parse_hardware_catalog(&json!({"windows": [
+            {"hwnd": "10", "pid": 1, "titleName": "scrcpy", "executeName": "explorer.exe"},
+            {"hwnd": "11", "pid": 2, "titleName": "scrcpy.exe", "executeName": "cmd.exe"},
+            {"hwnd": "12", "pid": "3", "titleName": "Device", "className": "SDL_app", "executeName": "C:\\Tools\\SCRCPY.exe"}
+        ]})).windows;
+        assert_eq!(
+            list.iter()
+                .filter(|w| w.label.starts_with("Phone screen"))
+                .count(),
+            1
+        );
+        assert!(list[2].label.contains("Device"));
+        let selected = Some((list[2].key.clone(), source_pid(&list[2])));
+        list.swap(0, 2);
+        assert_eq!(selected_source(&list, &selected), Some(0));
+        list[0].payload["pid"] = json!(4);
+        assert_eq!(selected_source(&list, &selected), None);
+        list.remove(0);
+        assert_eq!(selected_source(&list, &selected), None);
+    }
+
+    #[test]
     fn browser_source_layer_builder_validates_url_clamps_bounds_and_keeps_image_path_empty() {
         assert!(
             build_browser_source_layer(BrowserSourceInput {
@@ -1192,11 +1260,12 @@ mod tests {
         assert_eq!(portrait.source_width, 1920.0);
         assert_eq!(portrait.source_height, 1920.0);
         assert_eq!(portrait.width, 1080.0);
-        assert_eq!(portrait.height, 1920.0);
-        assert_eq!(portrait.camera_fps, 30);
+        assert_eq!(portrait.height, 1080.0);
+        assert_eq!(portrait.y, 420.0);
+        assert_eq!(portrait.camera_fps, 60);
         assert_eq!(portrait.payload["muted"], Value::Bool(true));
         assert_eq!(portrait.payload["customCss"], "body { margin: 0; }");
-        assert_eq!(portrait.payload["autoFitBounds"], Value::Bool(true));
+        assert_eq!(portrait.payload["autoFitBounds"], Value::Bool(false));
     }
 
     #[test]

@@ -307,6 +307,7 @@ const liveIm = {
     const { events, viewerCount, totalLikes } = codec.normalizeImMessages(response.messages);
     const fresh = [];
     for (const ev of events) {
+      if (ev.kind === 'hostNotice' && ev.roomId && ev.roomId !== '0' && ev.roomId !== this.roomId) continue;
       // Allow gift combo updates with the same msgId only when repeatEnd or count changed
       const dedupKey =
         ev.kind === 'gift'
@@ -323,7 +324,12 @@ const liveIm = {
           this.seenIds.delete(old);
         }
       }
-      fresh.push(ev);
+      if (ev.kind === 'hostNotice') {
+        // Never route private notices through chat, Alert Box or exported feed overlays.
+        sendEvent('im.hostNotice', { ...ev, roomId: this.roomId });
+      } else {
+        fresh.push(ev);
+      }
     }
 
     if (fresh.length > 0 || viewerCount !== null || totalLikes !== null) {

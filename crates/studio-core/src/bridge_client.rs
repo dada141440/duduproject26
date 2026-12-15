@@ -18,7 +18,7 @@ pub const DEFAULT_TIKTOK_BASE_DIRS: &[&str] = &[
 const STAGED_SOURCE_MARKER: &str = ".staged_source.json";
 pub const ENGINE_NOT_INSTALLED_ERR: &str = "ENGINE_NOT_INSTALLED";
 
-fn is_reparse_point(path: &Path) -> bool {
+pub(crate) fn is_reparse_point(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::MetadataExt;
@@ -98,23 +98,67 @@ pub fn staged_runtime_version(project_root: &Path) -> Option<String> {
     detect_installed_version(&runtime_dir)
 }
 
+// Older extractors could publish a partial schema that fails as soon as protobufjs
+// resolves SourceInfo, before even the first device enumeration request.
+fn has_device_schema(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(schema) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let types = &schema["nested"];
+    types["ls_source"]["nested"]["SourceInfo"]["fields"]["browserInfo"]["type"]
+        == "ls_browser.CreateParam"
+        && types["ls_browser"]["nested"]["CreateParam"]["fields"]
+            .as_object()
+            .is_some_and(|fields| !fields.is_empty())
+}
+
 /// Returns `true` when `.runtime` contains a complete, self-contained standalone engine
 /// (no broken directory junctions back to `C:\Program Files\TikTok LIVE Studio`).
 pub fn is_standalone_runtime_ready(project_root: &Path) -> bool {
-    let rt = project_root.join(".runtime");
+    ready_runtime_version(project_root).is_some()
+}
+
+pub(crate) fn ready_runtime_version(project_root: &Path) -> Option<String> {
+    let version = read_staged_package_json_version(project_root)?;
+    (is_supported_runtime_version(&version)
+        && staged_runtime_version(project_root).as_deref() == Some(version.as_str())
+        && runtime_files_ready(&project_root.join(".runtime")))
+    .then_some(version)
+}
+
+pub(crate) fn runtime_file_ready(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) && !is_reparse_point(path)
+}
+
+// Legacy engines without native Browser Source can still boot offline. Only new
+// installations and explicit repairs require the additional browser binaries.
+pub(crate) fn runtime_files_ready(rt: &Path) -> bool {
     let app = rt.join("resources").join("app");
     let sdk_lib = app.join("electron").join("sdk").join("lib");
+    let plugins = sdk_lib.join("MediaSDK_V2/plugins");
     let required_files = [
         rt.join("TikTok LIVE Studio.exe"),
         rt.join("tt_crash_reporter_dylib.dll"),
+        rt.join("main.dll"),
         app.join("bridge.js"),
-        app.join("proto").join("mediasdk_proto.json"),
         sdk_lib.join("MediaSDK_Server.exe"),
+        sdk_lib.join("MediaSDK_Client.node"),
+        sdk_lib.join("castmate.dll"),
+        plugins.join("fav_visual_source.dll"),
+        plugins.join("image_visual_source.dll"),
     ];
-    if !required_files.iter().all(|p| p.is_file()) {
+    if !required_files.iter().all(|p| runtime_file_ready(p)) {
         return false;
     }
     let standalone_dirs = [
+        rt.to_owned(),
+        rt.join("resources"),
+        app.join("electron/sdk"),
+        sdk_lib.clone(),
+        plugins,
         rt.join("data"),
         sdk_lib.join("ttlh_module"),
         sdk_lib.join("camera"),
@@ -123,6 +167,8 @@ pub fn is_standalone_runtime_ready(project_root: &Path) -> bool {
     standalone_dirs
         .iter()
         .all(|d| d.is_dir() && !is_reparse_point(d))
+        && !is_reparse_point(&app)
+        && has_device_schema(&app.join("proto/mediasdk_proto.json"))
 }
 
 /// Parse a `major.minor.patch` prefix (ignoring any pre-release/build suffix) into a numeric tuple
@@ -262,6 +308,12 @@ fn normalize_path_key(p: &Path) -> String {
 }
 
 pub fn runtime_needs_restage(project_root: &Path, source_dir: &Path) -> bool {
+    let Some(current_ver) = detect_installed_version(source_dir)
+        .filter(|version| is_supported_runtime_version(version))
+    else {
+        // Never replace a working Lite runtime just because the official app updated.
+        return false;
+    };
     let runtime_dir = project_root.join(".runtime");
     let runtime_exe = runtime_dir.join("TikTok LIVE Studio.exe");
     let bridge_js_dst = runtime_dir.join("resources").join("app").join("bridge.js");
@@ -299,7 +351,6 @@ pub fn runtime_needs_restage(project_root: &Path, source_dir: &Path) -> bool {
         return true;
     }
 
-    let current_ver = detect_installed_version(source_dir).unwrap_or_default();
     if let (Some(sv), Some(cv)) = (
         parse_semver_tuple(staged_ver),
         parse_semver_tuple(&current_ver),
@@ -431,8 +482,10 @@ pub fn ensure_runtime_staged(project_root: &Path, source_dir: &Path) -> Result<P
     let runtime_exe = project_root.join(".runtime").join("TikTok LIVE Studio.exe");
 
     if !runtime_needs_restage(project_root, source_dir) {
-        // Same TikTok LIVE Studio version already staged: keep bridge JS synced cheaply
-        sync_bridge_js_into_runtime(project_root);
+        if !is_standalone_runtime_ready(project_root) {
+            return Err(ENGINE_NOT_INSTALLED_ERR.into());
+        }
+        sync_bridge_js_into_runtime(project_root)?;
         return Ok(runtime_exe);
     }
 
@@ -457,7 +510,7 @@ pub fn ensure_runtime_staged(project_root: &Path, source_dir: &Path) -> Result<P
         .output()
         .map_err(|e| format!("Failed to run stage_runtime.ps1: {e}"))?;
 
-    if !output.status.success() || !runtime_exe.is_file() {
+    if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if stderr.is_empty() {
             return Err("Failed to stage headless runtime directory".into());
@@ -466,36 +519,15 @@ pub fn ensure_runtime_staged(project_root: &Path, source_dir: &Path) -> Result<P
             "Failed to stage headless runtime directory: {stderr}"
         ));
     }
+    if !is_standalone_runtime_ready(project_root) {
+        return Err(ENGINE_NOT_INSTALLED_ERR.into());
+    }
     Ok(runtime_exe)
 }
 
-pub fn sync_bridge_js_into_runtime(project_root: &Path) {
-    let app_dst = project_root.join(".runtime").join("resources").join("app");
-    if !app_dst.is_dir() {
-        return;
-    }
-    for fname in ["bridge.js", "protocol_core.js", "browser_source_preload.js"] {
-        let src = project_root.join("bridge").join("app").join(fname);
-        let dst = app_dst.join(fname);
-        if src.is_file() {
-            let _ = std::fs::copy(src, dst);
-        }
-    }
-    for subdir in ["rpc", "protocol", "runtime"] {
-        let sub_src = project_root.join("bridge").join("app").join(subdir);
-        let sub_dst = app_dst.join(subdir);
-        if sub_src.is_dir()
-            && std::fs::create_dir_all(&sub_dst).is_ok()
-            && let Ok(entries) = std::fs::read_dir(&sub_src)
-        {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file() {
-                    let _ = std::fs::copy(&p, sub_dst.join(entry.file_name()));
-                }
-            }
-        }
-    }
+pub fn sync_bridge_js_into_runtime(project_root: &Path) -> Result<(), String> {
+    let app_dst = project_root.join(".runtime/resources/app");
+    crate::engine_updater::copy_bridge(project_root, &app_dst)
 }
 
 /// Terminates any lingering processes launched from `<project_root>\.runtime` using pure Win32
@@ -639,7 +671,7 @@ impl BridgeClient {
                 .unwrap_or_default();
             (exe, ver, runtime_dir.clone())
         } else if is_standalone_runtime_ready(project_root) {
-            sync_bridge_js_into_runtime(project_root);
+            sync_bridge_js_into_runtime(project_root)?;
             let ver = staged_runtime_version(project_root).unwrap_or_default();
             (runtime_exe, ver, runtime_dir.clone())
         } else {
@@ -864,7 +896,7 @@ impl BridgeClient {
                 if let Ok(mut map) = self.pending.lock() {
                     map.remove(&id);
                 }
-                Err(format!("RPC {method} timed out after {:?}", timeout))
+                Err(format!("RPC {method} timed out after {timeout:?}"))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.connected.store(false, Ordering::SeqCst);
@@ -1107,10 +1139,34 @@ mod tests {
         std::fs::create_dir_all(rt_sdk_lib.join("MediaSDK_V2").join("RTCSDK_RES")).unwrap();
         std::fs::write(rt_root.join("TikTok LIVE Studio.exe"), b"exe").unwrap();
         std::fs::write(rt_app.join("bridge.js"), b"js").unwrap();
-        std::fs::write(rt_app.join("proto").join("mediasdk_proto.json"), b"{}").unwrap();
+        let schema = rt_app.join("proto/mediasdk_proto.json");
+        let mut proto = json!({"nested":{
+            "ls_source":{"nested":{"SourceInfo":{"fields":{"browserInfo":{"type":"ls_browser.CreateParam"}}}}}
+        }});
+        std::fs::write(&schema, proto.to_string()).unwrap();
+        std::fs::write(rt_app.join("package.json"), r#"{"version":"1.41.2"}"#).unwrap();
+        std::fs::write(rt_root.join("main.dll"), b"dll").unwrap();
+        std::fs::write(rt_sdk_lib.join("MediaSDK_Client.node"), b"node").unwrap();
         std::fs::write(rt_sdk_lib.join("MediaSDK_Server.exe"), b"ms").unwrap();
+        std::fs::write(rt_sdk_lib.join("castmate.dll"), b"dll").unwrap();
+        let bridge = proj.join("bridge/app");
+        for sub in ["rpc", "protocol", "runtime", "node_modules/protobufjs"] {
+            std::fs::create_dir_all(bridge.join(sub)).unwrap();
+        }
+        for file in [
+            "bridge.js",
+            "protocol_core.js",
+            "browser_source_preload.js",
+            "runtime/visual_sources.js",
+            "node_modules/protobufjs/package.json",
+        ] {
+            std::fs::write(bridge.join(file), b"js").unwrap();
+        }
         let v2 = rt_sdk_lib.join("MediaSDK_V2");
         std::fs::create_dir_all(v2.join("plugins")).unwrap();
+        for plugin in ["fav_visual_source.dll", "image_visual_source.dll"] {
+            std::fs::write(v2.join("plugins").join(plugin), b"plugin").unwrap();
+        }
         std::fs::create_dir_all(v2.join("libeffect")).unwrap();
         std::fs::write(
             v2.join("plugins/effect_universal_visual_filter.dll"),
@@ -1122,6 +1178,14 @@ mod tests {
         assert!(crate::engine_updater::camera_support_ready(&rt_root));
         assert!(!is_standalone_runtime_ready(&proj));
         std::fs::write(rt_root.join("tt_crash_reporter_dylib.dll"), b"dll").unwrap();
+        assert!(!is_standalone_runtime_ready(&proj));
+        assert_eq!(
+            ensure_runtime_staged(&proj, &v_new).unwrap_err(),
+            ENGINE_NOT_INSTALLED_ERR
+        );
+        proto["nested"]["ls_browser"] =
+            json!({"nested":{"CreateParam":{"fields":{"deviceId":{"type":"sint32","id":3}}}}});
+        std::fs::write(&schema, proto.to_string()).unwrap();
         assert!(is_standalone_runtime_ready(&proj));
         assert!(runtime_needs_restage(&proj, &v_cur));
 
@@ -1135,8 +1199,40 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        // Missing native Browser Source must not force a download or local restage.
         assert!(!runtime_needs_restage(&proj, &v_cur));
-        assert!(runtime_needs_restage(&proj, &v_new));
+        assert!(!runtime_needs_restage(&proj, &v_new));
+        let repair = crate::engine_updater::browser_repair_offer(&proj).unwrap();
+        assert!(repair.is_browser_repair());
+        assert_eq!(repair.latest.version, "1.41.2");
+        let plugin = v2.join("plugins/browser_visual_source.dll");
+        std::fs::write(&plugin, b"plugin").unwrap();
+        assert!(crate::engine_updater::browser_repair_offer(&proj).is_some());
+        std::fs::write(rt_root.join("capture_service_client.dll"), b"dll").unwrap();
+        assert!(crate::engine_updater::browser_repair_offer(&proj).is_none());
+        std::fs::write(&plugin, b"").unwrap();
+        assert!(crate::engine_updater::browser_repair_offer(&proj).is_some());
+        assert_eq!(
+            ensure_runtime_staged(&proj, &v_new).unwrap(),
+            rt_root.join("TikTok LIVE Studio.exe")
+        );
+        assert_eq!(
+            std::fs::read(rt_app.join("runtime/visual_sources.js")).unwrap(),
+            b"js"
+        );
+        std::fs::remove_file(bridge.join("protocol_core.js")).unwrap();
+        assert!(
+            sync_bridge_js_into_runtime(&proj)
+                .unwrap_err()
+                .contains("protocol_core.js")
+        );
+        std::fs::write(rt_app.join("package.json"), r#"{"version":"1.42.0"}"#).unwrap();
+        assert_eq!(
+            ensure_runtime_staged(&proj, &v_new).unwrap_err(),
+            ENGINE_NOT_INSTALLED_ERR
+        );
+        assert!(runtime_needs_restage(&proj, &v_cur));
+        std::fs::write(rt_app.join("package.json"), r#"{"version":"1.41.2"}"#).unwrap();
         // CDN-updated newer standalone runtime must NOT downgrade to an older local OG install
         assert!(!runtime_needs_restage(&proj, &v_old));
         assert_eq!(staged_runtime_version(&proj).as_deref(), Some("1.41.2"));

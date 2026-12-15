@@ -1,6 +1,8 @@
 use flate2::read::DeflateDecoder;
-use std::io::Read;
+use std::fs;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use studio_core::engine_updater::installed_start_menu_preference;
 
 #[cfg(test)]
 use flate2::{Compression, write::DeflateEncoder};
@@ -8,6 +10,11 @@ use flate2::{Compression, write::DeflateEncoder};
 use std::io::Write;
 
 pub const BUNDLE_MAGIC: &[u8; 4] = b"TTLB";
+
+fn safe_segment(seg: &std::ffi::OsStr) -> bool {
+    let name = seg.to_string_lossy();
+    !name.ends_with([' ', '.']) && !name.contains([':', '"', '<', '>', '|', '?', '*', '\0'])
+}
 
 /// Validates that a relative path inside a bundle cannot escape the target install directory.
 pub fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
@@ -18,7 +25,7 @@ pub fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for comp in Path::new(&trimmed).components() {
         match comp {
-            Component::Normal(seg) => out.push(seg),
+            Component::Normal(seg) if safe_segment(seg) => out.push(seg),
             Component::CurDir => {}
             _ => return Err(format!("Unsafe bundle path: {rel:?}")),
         }
@@ -29,7 +36,44 @@ pub fn sanitize_rel_path(rel: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-/// Validates a user-chosen install directory (must be absolute and not a bare drive root).
+fn reject_link(path: &Path) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Checking {}: {e}", path.display())),
+    };
+    #[cfg(windows)]
+    let linked = {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let linked = metadata.file_type().is_symlink();
+    if linked {
+        return Err(format!(
+            "Choose a folder without links or junctions: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn checked_destination(root: &Path, relative: &Path) -> Result<PathBuf, String> {
+    let mut dst = root.to_owned();
+    for part in relative.components() {
+        dst.push(part);
+        reject_link(&dst)?;
+    }
+    Ok(dst)
+}
+
+pub fn is_installation(dir: &Path) -> bool {
+    installed_start_menu_preference(dir).is_some()
+        || (dir.join("Uninstall.exe").is_file()
+            && dir.join("tiktok-studio-lite.exe").is_file()
+            && dir.join("bridge/app/bridge.js").is_file())
+}
+
 pub fn validate_install_dir(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
@@ -39,12 +83,41 @@ pub fn validate_install_dir(raw: &str) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("Installation path must be an absolute folder path.".into());
     }
-    let normal_count = path
-        .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .count();
-    if normal_count == 0 {
-        return Err("Cannot install directly into a drive root. Choose a subfolder.".into());
+    if path.file_name().is_none()
+        || path.components().any(|part| match part {
+            Component::ParentDir => true,
+            Component::Normal(name) => !safe_segment(name),
+            Component::Prefix(prefix) => !matches!(
+                prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::UNC(..)
+            ),
+            _ => false,
+        })
+    {
+        return Err("Choose a subfolder without parent references or invalid names.".into());
+    }
+    for parent in path.ancestors().filter(|p| p.file_name().is_some()) {
+        reject_link(parent)?;
+    }
+    let entries = match fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(path),
+        Err(e) => return Err(format!("Checking installation folder: {e}")),
+    };
+    if !is_installation(&path) {
+        // A previous uninstall may have intentionally retained these account files.
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Checking installation folder: {e}"))?;
+            if !matches!(
+                entry.file_name().to_str(),
+                Some(".userdata" | "obs_profile.json")
+            ) {
+                return Err(
+                    "Choose an empty folder or an existing Studio Lite installation.".into(),
+                );
+            }
+            reject_link(&entry.path())?;
+        }
     }
     Ok(path)
 }
@@ -78,13 +151,12 @@ fn read_u32(input: &mut impl Read) -> Result<u32, String> {
     Ok(u32::from_le_bytes(bytes))
 }
 
-/// Inflates and extracts a raw-deflate `TTLB` bundle into `dest_dir`, calling `on_file(done, total)`
-/// after each file.
-pub fn extract_bundle(
+// Uninstall.exe is an exact copy of the installer. Its embedded payload is the
+// authoritative list of owned files, not a writable manifest or a whole directory.
+fn visit_bundle(
     compressed: &[u8],
-    dest_dir: &Path,
-    mut on_file: impl FnMut(usize, usize),
-) -> Result<usize, String> {
+    mut visit: impl FnMut(&Path, &mut dyn Read, u64, usize, usize) -> Result<(), String>,
+) -> Result<(), String> {
     let mut dec = DeflateDecoder::new(compressed);
     let mut magic = [0; 4];
     if dec.read_exact(&mut magic).is_err() || magic != *BUNDLE_MAGIC {
@@ -94,8 +166,6 @@ pub fn extract_bundle(
     if total == 0 {
         return Err("Installer payload is empty (dev build without embedded app files)".into());
     }
-    std::fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("Failed creating {}: {e}", dest_dir.display()))?;
 
     let mut path_bytes = Vec::new();
     for idx in 0..total {
@@ -108,8 +178,25 @@ pub fn extract_bundle(
             .map_err(|_| "Truncated bundle entry path")?;
         let rel_str = std::str::from_utf8(&path_bytes)
             .map_err(|_| "Invalid UTF-8 path in installer payload")?;
-        let dst = dest_dir.join(sanitize_rel_path(rel_str)?);
+        let rel = sanitize_rel_path(rel_str)?;
         let data_len = u64::from(read_u32(&mut dec)?);
+        let mut data = dec.by_ref().take(data_len);
+        visit(&rel, &mut data, data_len, idx, total)?;
+        if data.limit() != 0 {
+            return Err(format!("Truncated installer payload: {}", rel.display()));
+        }
+    }
+    Ok(())
+}
+
+pub fn extract_bundle(
+    compressed: &[u8],
+    dest_dir: &Path,
+    mut on_file: impl FnMut(usize, usize) -> Result<(), String>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    visit_bundle(compressed, |rel, data, data_len, idx, total| {
+        let dst = dest_dir.join(rel);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
@@ -118,7 +205,7 @@ pub fn extract_bundle(
         let tmp = dst.with_file_name(format!(".ttl-setup-{}-{}.tmp", std::process::id(), idx));
         let mut file = std::fs::File::create_new(&tmp)
             .map_err(|e| format!("Creating {}: {e}", tmp.display()))?;
-        let copy = std::io::copy(&mut dec.by_ref().take(data_len), &mut file);
+        let copy = std::io::copy(data, &mut file);
         drop(file);
         let result = copy.and_then(|n| {
             if n != data_len {
@@ -130,15 +217,143 @@ pub fn extract_bundle(
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("Failed writing {}: {e}", dst.display()));
         }
-        on_file(idx + 1, total);
+        paths.push(rel.to_owned());
+        on_file(idx + 1, total)
+    })?;
+    Ok(paths)
+}
+
+pub struct SetupStage(pub PathBuf);
+
+impl SetupStage {
+    pub fn new(root: &Path) -> Result<Self, String> {
+        fs::create_dir_all(root).map_err(|e| format!("Creating {}: {e}", root.display()))?;
+        let dir = root.join(format!(".ttl-setup-{}", std::process::id()));
+        fs::create_dir(&dir).map_err(|e| format!("Creating {}: {e}", dir.display()))?;
+        Ok(Self(dir))
     }
 
-    Ok(total)
+    pub fn publish(&self, root: &Path, files: &[PathBuf]) -> Result<(), String> {
+        for file in files {
+            checked_destination(root, file)?;
+        }
+        for file in files {
+            let dst = root.join(file);
+            if matches!(file.to_str(), Some("README.md" | "LICENSE" | "NOTICE")) && dst.exists() {
+                continue;
+            }
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Creating {}: {e}", parent.display()))?;
+            }
+            fs::rename(self.0.join(file), &dst).map_err(|e| {
+                format!(
+                    "Installing {}: {e}. Close Studio Lite and retry.",
+                    dst.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SetupStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn matches_bundle_file(dst: &Path, data: &mut dyn Read, len: u64) -> std::io::Result<bool> {
+    let mut file = match fs::File::open(dst) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if file.metadata()?.len() != len {
+        return Ok(false);
+    }
+    let mut expected = [0; 16 * 1024];
+    let mut actual = [0; 16 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let n = remaining.min(expected.len() as u64) as usize;
+        data.read_exact(&mut expected[..n])?;
+        file.read_exact(&mut actual[..n])?;
+        if actual[..n] != expected[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    Ok(true)
+}
+
+pub fn remove_bundle(compressed: &[u8], root: &Path) -> Result<(), String> {
+    visit_bundle(compressed, |rel, data, len, _, _| {
+        let dst = checked_destination(root, rel)?;
+        if !matches_bundle_file(&dst, data, len)
+            .map_err(|e| format!("Checking {}: {e}", dst.display()))?
+        {
+            std::io::copy(data, &mut std::io::sink()).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        fs::remove_file(&dst).map_err(|e| {
+            format!(
+                "Removing {}: {e}. Close Studio Lite and retry.",
+                dst.display()
+            )
+        })?;
+        for parent in dst.ancestors().skip(1).take_while(|p| *p != root) {
+            match fs::remove_dir(parent) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => break,
+                Err(e) => return Err(format!("Removing {}: {e}", parent.display())),
+            }
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use studio_core::engine_updater::INSTALL_MARKER;
+
+    #[test]
+    fn upgrade_and_removal_preserve_unowned_and_edited_files() {
+        let root = std::env::temp_dir().join(format!("ttl_ownership_{}", std::process::id()));
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::create_dir_all(root.join("bridge/app")).unwrap();
+        fs::write(root.join("scripts/user.js"), b"user").unwrap();
+        fs::write(root.join("bridge/app/other.js"), b"mine").unwrap();
+        fs::write(root.join("README.md"), b"mine").unwrap();
+        assert!(validate_install_dir(&root.to_string_lossy()).is_err());
+        fs::write(root.join(INSTALL_MARKER), b"start-menu=0").unwrap();
+        assert!(validate_install_dir(&root.to_string_lossy()).is_ok());
+        assert_eq!(installed_start_menu_preference(&root), Some(false));
+        let blob = pack_bundle(&[
+            ("scripts/extract.js", b"owned"),
+            ("bridge/app/bridge.js", b"owned"),
+            ("bridge/app/runtime/visual_sources.js", b"owned"),
+            ("README.md", b"app docs"),
+        ])
+        .unwrap();
+        let stage = SetupStage::new(&root).unwrap();
+        let files = extract_bundle(&blob, &stage.0, |_, _| Ok(())).unwrap();
+        stage.publish(&root, &files).unwrap();
+        drop(stage);
+        fs::write(root.join("bridge/app/bridge.js"), b"edits").unwrap();
+        remove_bundle(&blob, &root).unwrap();
+        assert!(!root.join("scripts/extract.js").exists());
+        assert!(!root.join("bridge/app/runtime").exists());
+        assert_eq!(fs::read(root.join("scripts/user.js")).unwrap(), b"user");
+        assert_eq!(
+            fs::read(root.join("bridge/app/bridge.js")).unwrap(),
+            b"edits"
+        );
+        assert_eq!(fs::read(root.join("bridge/app/other.js")).unwrap(), b"mine");
+        assert_eq!(fs::read(root.join("README.md")).unwrap(), b"mine");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn truncated_entry_preserves_installed_file() {
@@ -147,7 +362,7 @@ mod tests {
         let old = dir.join("app.exe");
         std::fs::write(&old, b"working").unwrap();
         let blob = pack_bundle(&[("app.exe", &[5; 100_000])]).unwrap();
-        assert!(extract_bundle(&blob[..blob.len() - 5], &dir, |_, _| {}).is_err());
+        assert!(extract_bundle(&blob[..blob.len() - 5], &dir, |_, _| Ok(())).is_err());
         assert_eq!(std::fs::read(old).unwrap(), b"working");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
@@ -161,7 +376,10 @@ mod tests {
         assert!(validate_install_dir("").is_err());
         assert!(validate_install_dir("relative/path").is_err());
         assert!(validate_install_dir(r"C:\").is_err());
-        assert!(validate_install_dir(r"C:\Apps\TikTok LIVE Studio Lite").is_ok());
+        assert!(validate_install_dir(r"C:\Apps\..").is_err());
+        assert!(validate_install_dir(r"C:\Apps\..\Windows").is_err());
+        assert!(sanitize_rel_path("bridge/.. /other").is_err());
+        assert!(sanitize_rel_path("bridge/file:other").is_err());
 
         let blob = pack_bundle(&[
             ("tiktok-studio-lite.exe", b"MZ_STUB"),
@@ -171,9 +389,14 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("ttl_bundle_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
+        assert!(validate_install_dir(&tmp.to_string_lossy()).is_ok());
         let mut last = (0, 0);
-        let count = extract_bundle(&blob, &tmp, |d, t| last = (d, t)).expect("extract");
-        assert_eq!(count, 2);
+        let files = extract_bundle(&blob, &tmp, |d, t| {
+            last = (d, t);
+            Ok(())
+        })
+        .expect("extract");
+        assert_eq!(files.len(), 2);
         assert_eq!(last, (2, 2));
         assert_eq!(
             std::fs::read(tmp.join("tiktok-studio-lite.exe")).unwrap(),

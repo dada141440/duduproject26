@@ -131,7 +131,6 @@ struct AlertPalette {
 }
 
 fn alert_palette(kind: AlertKind) -> AlertPalette {
-    // Exact RGB palettes from Live Feed tactical cards (docks.rs::live_feed_card_palette)
     match kind {
         AlertKind::Follow => AlertPalette {
             ribbon_top: [146, 212, 34],

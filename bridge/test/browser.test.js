@@ -358,7 +358,8 @@ test('redactUrl strips query strings, fragments, and credentials while blocking 
   assert.equal(isAllowedBrowserNavigationUrl('ms-msdt:/id'), false);
 });
 
-test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, paint, and shutdown cleanly', async () => {
+test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, paint, and shutdown cleanly', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-browser-runtime-'));
   try {
     let shuttingDownFlag = false;
@@ -380,6 +381,9 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
             'Mozilla/5.0 Chrome/120.0.0.0 Electron/28.0.0 TikTok LIVE Studio/1.41.2 Safari/537.36',
         };
         wc.setBackgroundThrottling = () => {};
+        wc.id = createdWindows.length + 1;
+        wc.startCapture = options => { this.capture = options; };
+        wc.stopCapture = () => { this.capture = null; };
         wc.setWindowOpenHandler = (fn) => {
           this.windowOpenHandler = fn;
         };
@@ -419,6 +423,9 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
       destroy() {
         this.destroyed = true;
       }
+      setContentSize(width, height) {
+        this.contentSize = [width, height];
+      }
       async loadURL(url) {
         this.loadedUrl = url;
       }
@@ -437,7 +444,7 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
     };
 
     const state = { browserWindows: new Map() };
-    const runtime = createBrowserSourceRuntime({
+    const context = {
       BROWSER_DEBUG_LOG_KEEP_BYTES,
       BROWSER_DEBUG_LOG_MAX_BYTES,
       BROWSER_PREVIEW_MIN_INTERVAL_MS: 0,
@@ -449,9 +456,12 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
       buildVisualUniAttrFromLayer: () => ({}),
       callMediaSdk: async (method, params) => {
         sdkCalls.push({ method, params });
-        if (method === 'ls_image.Create') return { visualId: 'vis_browser_1' };
+        if (method === 'ls_browser.Create') return { visualId: 'video', sourceId: 'native' };
+        if (method === 'ls_image.Create') return { visualId: 'vis_browser_1', sourceId: 'blank' };
+        if (method === 'ls_source.CreateSource') return { sourceId: 'alert' };
         return { ok: true };
       },
+      serialize: change => change(),
       clampBrowserSourceDimensions,
       deleteBrowserFrameFiles,
       fs,
@@ -471,13 +481,14 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
       userDataDir: tmpRoot,
       validateBrowserSourceUrl,
       webFrameMain,
-    });
+    };
+    const runtime = createBrowserSourceRuntime(context);
 
     const created = await runtime.createBrowserVisualLayer(
-      { id: 'browser_test_1', sourceWidth: 800, sourceHeight: 600, cameraFps: 20 },
+      { id: 'browser_test_1', sourceWidth: 1080, sourceHeight: 1920, cameraFps: 20 },
       { url: 'https://sociabuzz.com/pro/tribe/alert1/v3/12345?secret=tok#frag', muted: false, customCss: '' },
-      1920,
-      1080,
+      720,
+      1280,
       60
     );
     assert.equal(created.visualId, 'vis_browser_1');
@@ -496,8 +507,8 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
     win.webContents.emit('did-finish-load');
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(subframeScripts.length, 1);
-    // Initial solid-white capturePage frame should have been skipped (no SetFile yet)
-    assert.equal(sdkCalls.filter((c) => c.method === 'ls_image.SetFile').length, 0);
+    assert.deepEqual(win.contentSize, [1080, 1920]);
+    assert.equal(sdkCalls.some(c => c.method === 'ls_layer.UpdateLayerSource'), false);
 
     // Emit a real non-white overlay paint frame
     const alertPng = Buffer.from('FAKE_OVERLAY_PNG_PAYLOAD');
@@ -506,12 +517,21 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
       isEmpty: () => false,
       getSize: () => ({ width: 32, height: 32 }),
       toBitmap: () => transparentBgra,
-      toPNG: () => alertPng,
+      resize: ({ width, height }) => ({
+        toPNG: () => {
+          assert.deepEqual([width, height], [1080, 1920]);
+          return alertPng;
+        },
+      }),
     });
     await new Promise((r) => setTimeout(r, 20));
 
-    const setFileCallsBeforeShutdown = sdkCalls.filter((c) => c.method === 'ls_image.SetFile').length;
-    assert.equal(setFileCallsBeforeShutdown, 1);
+    const boxes = () => events.filter(e => e.name === 'browser.bounds').map(e => e.data);
+    t.mock.timers.tick(250);
+    assert.deepEqual(boxes(), [{ layerId: 'browser_test_1', bounds: [0, 0, 0, 0] }]);
+    const swaps = () => sdkCalls.filter(c => c.method === 'ls_layer.UpdateLayerSource');
+    assert.deepEqual(swaps().map(c => c.params), [{ layerId: 'vis_browser_1', targetSourceId: 'alert' }]);
+    assert.deepEqual(sdkCalls.at(-1).params.sourceIds, ['blank']);
     const latestPath = path.join(tmpRoot, 'browser_frames', 'browser_browser_test_1_latest.png');
     assert.deepEqual(fs.readFileSync(latestPath), alertPng);
 
@@ -534,10 +554,7 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
       toPNG: () => Buffer.from('AFTER_SHUTDOWN_SHOULD_NOT_WRITE'),
     });
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(
-      sdkCalls.filter((c) => c.method === 'ls_image.SetFile').length,
-      setFileCallsBeforeShutdown
-    );
+    assert.equal(swaps().length, 1);
 
     runtime.destroyBrowserSource('browser_test_1', { deleteFiles: true });
     assert.equal(fs.existsSync(latestPath), false);
@@ -547,6 +564,81 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
       ['loading', 'closed']
     );
     assert.equal(events.filter((e) => e.name === 'bridge.warn').length, 0);
+
+    // A repaired engine must stream frames to the visual without creating an
+    // image layer or calling toPNG on every paint. Removing it must stop capture.
+    shuttingDownFlag = false;
+    const appDir = path.join(tmpRoot, 'resources', 'app');
+    const plugin = path.join(appDir, 'electron/sdk/lib/MediaSDK_V2/plugins/browser_visual_source.dll');
+    fs.mkdirSync(path.dirname(plugin), { recursive: true });
+    fs.writeFileSync(plugin, 'plugin');
+    fs.writeFileSync(path.join(tmpRoot, 'capture_service_client.dll'), 'client');
+    state.mediaServerPid = 741;
+    let connectedPid;
+    const native = createBrowserSourceRuntime({
+      ...context, appDir, electron: { webContents: {
+        captureServiceName: () => 'service',
+        setupCaptureService: (pid, ready) => { connectedPid = pid; ready(); },
+        isCaptureServiceAlive: () => connectedPid === state.mediaServerPid,
+      } },
+    });
+    const video = await native.createBrowserVisualLayer(
+      { id: 'web_video', sourceWidth: 1920, sourceHeight: 1080, cameraFps: 60 },
+      { url: 'https://example.org/stream', muted: true }, 1920, 1080, 60
+    );
+    const player = createdWindows.at(-1);
+    assert.equal(video.visualId, 'video');
+    assert.equal(player.muted, true);
+    assert.equal(player.opts.webPreferences.backgroundThrottling, false);
+    assert.equal(player.capture.frame_rate, 60);
+    assert.deepEqual([player.capture.width, player.capture.height], [1920, 1080]);
+    assert.equal(sdkCalls.at(-1).params.createParam.deviceId, player.webContents.id);
+    player.webContents.emit('did-finish-load');
+    player.webContents.emit('paint', {}, {}, { isEmpty: () => false, toPNG: () => alertPng });
+    assert.equal(fs.existsSync(path.join(tmpRoot, 'browser_frames', 'browser_web_video_latest.png')), false);
+    assert.equal(swaps().length, 1);
+    // A native layer with auto-crop off still follows each new media share.
+    const sample = Buffer.alloc(480 * 270 * 4);
+    player.webContents.capturePage = async () => ({
+      isEmpty: () => false,
+      getSize: () => ({ width: 1920, height: 1080 }),
+      resize: ({ width, height }) => {
+        assert.deepEqual([width, height], [480, 270]);
+        return { toBitmap: () => sample };
+      },
+    });
+    const tick = async () => { t.mock.timers.tick(250); await Promise.resolve(); };
+    const pixel = (x, y, alpha) => { sample[(y * 480 + x) * 4 + 3] = alpha; };
+    pixel(0, 269, 8); // faint shadow outside the donation
+    pixel(120, 0, 255);
+    pixel(359, 53, 255);
+    await tick();
+    assert.deepEqual(boxes().at(-1), { layerId: 'web_video', bounds: [0.25, 0, 0.75, 0.2] });
+    await tick();
+    assert.equal(boxes().length, 2);
+    sample.fill(0);
+    pixel(192, 135, 255);
+    pixel(287, 161, 255);
+    await tick();
+    assert.deepEqual(boxes().at(-1).bounds, [0.4, 0.5, 0.6, 0.6]);
+    sample.fill(0);
+    await tick();
+    assert.deepEqual(boxes().at(-1).bounds, [0, 0, 0, 0]);
+    sample.fill(255);
+    await tick();
+    assert.deepEqual(boxes().at(-1).bounds, [0, 0, 1, 1]);
+    assert.equal(fs.existsSync(path.join(tmpRoot, 'browser_frames', 'browser_web_video_latest.png')), false);
+    native.destroyBrowserSource('web_video');
+    assert.equal(player.capture, null);
+    assert.equal(player.destroyed, true);
+    state.mediaServerPid = 884;
+    const reconnected = await native.createBrowserVisualLayer(
+      { id: 'reconnect', sourceWidth: 1080, sourceHeight: 1920, cameraFps: 30 },
+      { url: 'https://example.org/stream' }, 1080, 1920, 30
+    );
+    assert.equal(reconnected.backend, 'ls_browser');
+    assert.equal(connectedPid, 884);
+    native.destroyBrowserSource('reconnect');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -579,7 +671,7 @@ test('pure protocol payload builders execute without main-bundle.js (catches mis
     monitorType: 2,
   });
   assert.equal(audioParam.volume, 1.5);
-  assert.equal(audioParam.balanceing, -0.25);
+  assert.equal(audioParam.balanceing, 0.375);
   assert.equal(audioParam.syncOffset, 120);
   assert.equal(audioParam.downMixMono, true);
 
