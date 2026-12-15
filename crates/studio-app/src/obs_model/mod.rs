@@ -1108,7 +1108,7 @@ mod tests {
         });
         assert_eq!(
             (portrait.preview_interval_ms, portrait.max_preview_dim),
-            (Some(67), 720)
+            (Some(33), 720)
         );
         // Focused offline: fluid ~60 FPS local preview
         let normal = compute_runtime_cadence(base);
@@ -1143,10 +1143,10 @@ mod tests {
         };
         assert_eq!(compute_runtime_cadence(saving), normal);
         for (focused, under_load, ms, cap) in [
-            (true, false, 50, 960),
-            (true, true, 67, 640),
-            (false, false, 125, 640),
-            (false, true, 200, 480),
+            (true, false, 33, 960),
+            (true, true, 50, 640),
+            (false, false, 67, 640),
+            (false, true, 100, 480),
         ] {
             for is_live in [true, false] {
                 let input = RuntimePowerInput {
@@ -1159,6 +1159,12 @@ mod tests {
                 let c = compute_runtime_cadence(input);
                 assert_eq!((c.preview_interval_ms, c.max_preview_dim), (Some(ms), cap));
                 assert!(c.allow_mediasdk_snapshot);
+                let vertical = compute_runtime_cadence(RuntimePowerInput {
+                    portrait: true,
+                    ..input
+                });
+                assert_eq!(vertical.preview_interval_ms, c.preview_interval_ms);
+                assert!(vertical.max_preview_dim <= c.max_preview_dim);
                 for paused in [
                     RuntimePowerInput {
                         minimized: true,
@@ -1252,9 +1258,9 @@ mod tests {
             is_live: true,
             ..base
         });
-        assert_eq!(game_live.preview_interval_ms, Some(250));
+        assert_eq!(game_live.preview_interval_ms, Some(100));
         assert_eq!(game_live.peaks_interval_ms, Some(500));
-        assert_eq!(game_live.repaint_interval_ms, Some(250));
+        assert_eq!(game_live.repaint_interval_ms, Some(100));
         assert!(!game_live.drop_preview_buffers);
         assert!(game_live.allow_mediasdk_snapshot);
 

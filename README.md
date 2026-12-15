@@ -9,7 +9,7 @@ TikTok LIVE Studio Lite is an unofficial Windows client for streaming and record
 
 **Windows 10/11 x64** | [Download v1.6.2](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) | [Changelog](CHANGELOG.md) · [User guide](docs/USER_GUIDE.md)
 
-**Which build should I use?** The latest published installer is v1.6.2. To try the Program overlay checks, scene backups, media cropping or OBS Virtual Camera, [build from the current main branch](#build-from-source). This test build reports 1.6.1 in the app and Windows. The older Git tag `v1.6.1` predates these changes.
+**Which build should I use?** The latest published installer is v1.6.2. To try the Smooth preview updates, Program overlay checks, scene backups, media cropping or OBS Virtual Camera, [build from the current main branch](#build-from-source). The Smooth test build reports 1.6.1 in the app and Windows. The older Git tag `v1.6.1` predates these changes.
 
 ## Installation
 
@@ -30,7 +30,11 @@ Switching clears undo and redo history. Finish streaming, recording or pending o
 During streaming and recording, the Program monitor shows the scene composed by MediaSDK. In Studio Mode, use **Transition** to put Preview on air. At startup and about every eight seconds during LIVE telemetry, Studio Lite checks that visible overlays are attached to Program and tries to restore missing layers. A browser page can still load blank. [Check the stream on a second device](docs/USER_GUIDE.md#checking-what-goes-on-air) to confirm what viewers receive.
 
 
-**View > Low Power Preview** is enabled by default. During LIVE or recording, landscape preview targets 20 FPS in focus and 8 FPS in the background. Portrait targets about 15 and 5 FPS, or 10 and 4 under load. For a full-size preview, turn it off and resync the scene before going live. A detected fullscreen game limits background preview to 4 FPS. Minimize the app or enable Eco Mode during LIVE to pause preview. These targets apply to the editor. Encoder resolution, frame rate and bitrate stay unchanged. See [preview settings](docs/USER_GUIDE.md#workspace-and-sources).
+For Display Capture, enable **Show Cursor** in Properties. The local preview now picks up small pointer movements on a static desktop. During LIVE or recording, check Program to see what MediaSDK captures.
+
+**View > Low Power Preview** is enabled by default. During LIVE or recording, both orientations target about 30 FPS in focus and 15 FPS in the background. Under load, these targets drop to 20 and 10 FPS. During fullscreen gameplay the background preview targets 10 FPS, or 4 FPS under load. The JPEG fallback allows up to eight requests per second during output.
+
+For a full-size preview, turn off Low Power Preview and resync the scene before going live. Minimize the app or enable Eco Mode during LIVE to pause preview. These targets apply to the editor. Encoder resolution, frame rate and bitrate stay unchanged. See [preview settings](docs/USER_GUIDE.md#workspace-and-sources).
 
 ## Scene backups
 
@@ -54,7 +58,7 @@ Hold **Ctrl** while dragging a resize handle to keep the source proportions. To 
 - **Tools > Extension Hub** provides optional Mobile Casting and the Viewer Wishes gift catalog.
 - **Help > LIVE Diagnostics** shows recent capture, encoder and outgoing video statistics. Auto-sync can retry a reconnect up to three times. Selecting Stop cancels pending retries.
 
-See [source controls and troubleshooting](docs/USER_GUIDE.md#source-controls) and [performance measurement](docs/PERFORMANCE.md).
+See [source controls and troubleshooting](docs/USER_GUIDE.md#source-controls) and [preview memory tests and measurement guidance](docs/PERFORMANCE.md).
 
 ## Supported TikTok LIVE Studio Runtime
 

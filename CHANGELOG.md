@@ -29,6 +29,9 @@ The 2026-12-15 test build reports 1.6.1 in the app and Windows. Build from `main
 
 ### Preview
 
+- Draw the visible Windows cursor in local display, window and game previews when Show Cursor is enabled. Detect small changes across the entire frame.
+- Use the same live preview cadence for both orientations. Retry transient shared texture failures up to three times and discard stale browser bounds when the scene changes.
+
 - Enable Low Power Preview by default. Reduce editor work in portrait, in the background and under load while keeping encoder settings unchanged.
 - Reuse confirmed SDK textures, combine pending requests and retry at native size if compact preview fails. Limit JPEG fallback requests.
 - Pause browser selection readbacks when preview sleeps. Apply Browser page and Media playback edits on Done to avoid repeated decoder restarts.

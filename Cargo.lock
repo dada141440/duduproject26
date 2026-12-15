@@ -3054,6 +3054,7 @@ dependencies = [
 name = "tiktok-studio-lite"
 version = "1.6.1"
 dependencies = [
+ "crc32fast",
  "eframe",
  "image",
  "qrcode",

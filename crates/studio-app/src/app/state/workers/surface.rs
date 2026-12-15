@@ -13,6 +13,7 @@ pub(super) struct SurfaceReader {
     key: Option<PreviewSurface>,
     texture: Option<Texture>,
     retry_at: Option<std::time::Instant>,
+    failures: u8,
     // Kept across scene syncs: creating a D3D11 device per new surface is costly
     // and some drivers do not return all of its memory.
     device: Option<Device>,
@@ -36,18 +37,37 @@ impl SurfaceReader {
                 .is_some_and(|at| std::time::Instant::now() >= at)
         {
             self.retry_at = None;
+            if self.key != surface {
+                self.failures = 0;
+            }
             self.key = surface;
             self.texture = None;
             self.texture = surface.and_then(|s| Texture::open(s, &mut self.device));
+            // The SDK can publish a handle just before duplication becomes possible.
+            // Retry at a bounded rate instead of staying on JPEG until scene switch.
+            if surface.is_some() && self.texture.is_none() {
+                self.schedule_retry();
+            }
         }
         let frame = self.texture.as_ref()?.read(size);
         if frame.is_none() {
             self.texture = None;
             self.device = None;
             // A transient read failure should not force JPEG for the rest of LIVE.
-            self.retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(3));
+            self.schedule_retry();
+        } else {
+            self.failures = 0;
         }
         frame
+    }
+
+    fn schedule_retry(&mut self) {
+        // Bound device creation even when a driver permanently rejects the format.
+        let delays = [1, 3, 10];
+        self.retry_at = delays
+            .get(self.failures as usize)
+            .map(|&seconds| std::time::Instant::now() + std::time::Duration::from_secs(seconds));
+        self.failures = self.failures.saturating_add(1);
     }
 }
 
@@ -217,6 +237,17 @@ fn scale_bgra<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permanent_surface_failure_stops_device_recreation() {
+        let mut reader = SurfaceReader::default();
+        for _ in 0..3 {
+            reader.schedule_retry();
+            assert!(reader.retry_at.is_some());
+        }
+        reader.schedule_retry();
+        assert!(reader.retry_at.is_none());
+    }
 
     #[test]
     fn portrait_bgra_keeps_row_order_and_ignores_padding_when_scaled() {

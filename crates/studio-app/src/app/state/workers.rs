@@ -449,6 +449,7 @@ pub(in crate::app) fn spawn_preview_worker(
             let mut last_browser_bounds: HashMap<String, BoundsCacheVal> = HashMap::new();
             #[cfg(windows)]
             let mut reader = surface::SurfaceReader::default();
+            let mut bounds_generation = None;
             let mut previous = Pressure::Normal;
             let cores = thread::available_parallelism().map_or(0, |n| n.get());
             let mut next_trim = Instant::now();
@@ -533,6 +534,12 @@ pub(in crate::app) fn spawn_preview_worker(
                     )
                 {
                     sent_any |= output.publish(&frames, frame.image, Some(job.preview_gen), None);
+                }
+                // A deleted browser must not leave its id in this worker forever.
+                let generation = (job.preview_gen, job.program_gen);
+                if bounds_generation != Some(generation) {
+                    last_browser_bounds.clear();
+                    bounds_generation = Some(generation);
                 }
                 let extra = match &job.program {
                     ProgramPreview::Separate(layers) => layers.as_slice(),

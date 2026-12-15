@@ -87,3 +87,16 @@ fn pool_bounds_retained_frames_and_skips_oversized_buffers() {
     let _small = pool.take(16);
     assert!(pool.0.is_empty());
 }
+
+#[test]
+fn repeated_layout_changes_preserve_the_pool_budget() {
+    let mut pool = FramePool(Vec::new());
+    for i in 0..10_000 {
+        let len = [960 * 540, 396 * 704, 1920 * 1080, 270 * 480][i % 4];
+        let frame = pool.take(len);
+        assert!(frame.capacity() >= len);
+        pool.recycle(frame);
+        assert!(pool.0.len() <= MAX_POOLED);
+        assert!(pool.0.iter().map(Vec::capacity).sum::<usize>() <= MAX_PIXELS);
+    }
+}

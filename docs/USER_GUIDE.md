@@ -33,6 +33,8 @@ Studio Lite checks the Program layout when streaming starts and about every eigh
 
 ## Source controls
 
+For Display Capture, enable **Show Cursor** in Properties. Local window and game previews also respect the saved cursor setting. Windows can hide the pointer during gameplay. During LIVE and recording, Program uses the SDK capture. Check a recording to confirm the cursor appears with your capture method.
+
 - **Game Capture / Window Capture**: separate audio is off for each new source. Leave it off if Desktop Audio already captures the app. For independent volume, enable **Capture Game Audio** or **Capture Window Audio** and mute Desktop Audio if it captures the same sound. Existing mixer channels are preserved.
 - **Camera / Video Capture Device**: select a camera and a supported 720p or 1080p mode at 30 or 60 FPS. Start with 720p30 if the camera is busy or the driver rejects a mode.
 - **Position and aspect ratio**: right-click a source or open Properties. Lock position (`L`) pins the top-left corner. Lock aspect ratio keeps width and height proportional. The locks are independent.
@@ -79,4 +81,4 @@ This experimental output uses a separate readback worker. It adds load only when
 
 ## Shared texture
 
-Low Power Preview requests a display texture up to 960 pixels on the long edge in landscape or 704 in portrait. Portrait LIVE preview targets about 15 FPS in focus or 5 in the background, reduced to 10 and 4 under load. Unsupported compact requests retry at canvas size. The display copy is separate from the encoder resolution and canvas layout. Switch off Low Power Preview before going live and resync the scene to use native preview resolution. A working display is kept during streaming and recording. The SDK render clock stays active even if the editor preview is hidden.
+Low Power Preview requests a display texture up to 960 pixels on the long edge in landscape or 704 in portrait. Both orientations target about 30 FPS in focus and 15 FPS in the background during LIVE or recording. Under load these targets drop to 20 and 10 FPS. During fullscreen gameplay the background target drops to 10 FPS, or 4 FPS under load. The JPEG fallback remains limited to eight requests per second during output. Unsupported compact requests retry at canvas size. The display copy is separate from the encoder resolution and canvas layout. Switch off Low Power Preview before going live and resync the scene to use native preview resolution. A working display is kept during streaming and recording. The SDK render clock stays active even if the editor preview is hidden.

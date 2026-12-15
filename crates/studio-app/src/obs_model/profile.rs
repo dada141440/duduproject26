@@ -332,10 +332,11 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     if input.fullscreen_game_foreground && !input.focused && !input.minimized {
         if input.is_live || input.is_recording || input.busy_or_polling {
             let snapshot_active = input.has_visible_layers && !drop_preview_buffers;
+            let game_ms = if input.under_load { 250 } else { 100 };
             return RuntimeCadence {
-                preview_interval_ms: snapshot_active.then_some(250),
+                preview_interval_ms: snapshot_active.then_some(game_ms),
                 peaks_interval_ms: input.has_audio_channels.then_some(500),
-                repaint_interval_ms: Some(if snapshot_active { 250 } else { 500 }),
+                repaint_interval_ms: Some(if snapshot_active { game_ms } else { 500 }),
                 drop_preview_buffers,
                 preview_paused_by_eco,
                 allow_mediasdk_snapshot: snapshot_active,
@@ -382,19 +383,14 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         None
     } else if input.eco_mode {
         Some(if input.focused { 200 } else { 600 })
-    } else if saving && input.portrait {
-        Some(match (input.focused, input.under_load) {
-            (true, false) => 67,
-            (true, true) => 100,
-            (false, false) => 200,
-            (false, true) => 250,
-        })
     } else if saving {
+        // Keep time between frames consistent across orientations. Cut pixels
+        // before sacrificing motion, leaving the SDK encoder on its own clock.
         Some(match (input.focused, input.under_load) {
-            (true, false) => 50,
-            (true, true) => 67,
-            (false, false) => 125,
-            (false, true) => 200,
+            (true, false) => 33,
+            (true, true) => 50,
+            (false, false) => 67,
+            (false, true) => 100,
         })
     } else if !input.focused {
         Some(if input.under_load { 100 } else { 67 })

@@ -553,7 +553,7 @@ mod tests {
         let mut a = ColorImage::new([320, 180], Color32::from_rgb(12, 34, 56));
         let b = a.clone();
         assert_eq!(preview_frame_fingerprint(&a), preview_frame_fingerprint(&b));
-        a.pixels[0] = Color32::from_rgb(200, 100, 50);
+        a.pixels[1] = Color32::from_rgb(200, 100, 50);
         assert_ne!(preview_frame_fingerprint(&a), preview_frame_fingerprint(&b));
         let c = ColorImage::new([320, 181], Color32::from_rgb(12, 34, 56));
         assert_ne!(preview_frame_fingerprint(&b), preview_frame_fingerprint(&c));

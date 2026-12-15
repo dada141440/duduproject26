@@ -11,6 +11,7 @@ name = "tiktok-studio-lite"
 path = "src/main.rs"
 
 [dependencies]
+crc32fast = "1"
 studio-core = { path = "../studio-core" }
 eframe = "0.31"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

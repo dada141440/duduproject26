@@ -318,6 +318,25 @@ pub(super) mod win32_gdi {
     }
 
     #[repr(C)]
+    #[derive(Default)]
+    struct CursorInfo {
+        size: u32,
+        flags: u32,
+        handle: isize,
+        position: WinPoint,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IconInfo {
+        icon: Bool,
+        hotspot_x: u32,
+        hotspot_y: u32,
+        mask: Hbitmap,
+        color: Hbitmap,
+    }
+
+    #[repr(C)]
     struct BitmapInfoHeader {
         bi_size: u32,
         bi_width: i32,
@@ -506,6 +525,23 @@ pub(super) mod win32_gdi {
             fu_load: u32,
         ) -> isize;
         fn DestroyIcon(hicon: isize) -> Bool;
+        #[cfg(test)]
+        fn GetGuiResources(process: windows::Win32::Foundation::HANDLE, flags: u32) -> u32;
+        fn GetCursorInfo(info: *mut CursorInfo) -> Bool;
+        fn GetIconInfo(handle: isize, info: *mut IconInfo) -> Bool;
+        fn WindowFromPoint(point: WinPoint) -> Hwnd;
+        fn IsChild(parent: Hwnd, child: Hwnd) -> Bool;
+        fn DrawIconEx(
+            dc: Hdc,
+            x: i32,
+            y: i32,
+            handle: isize,
+            w: i32,
+            h: i32,
+            step: u32,
+            brush: isize,
+            flags: u32,
+        ) -> Bool;
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn EnumWindows(
@@ -538,6 +574,7 @@ pub(super) mod win32_gdi {
             offset: u32,
         ) -> Hbitmap;
         fn SelectObject(hdc: Hdc, h: HgdioBJ) -> HgdioBJ;
+        fn GdiFlush() -> Bool;
         fn DeleteObject(ho: HgdioBJ) -> Bool;
         fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
         fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, lppt: *mut WinPoint) -> Bool;
@@ -1310,6 +1347,116 @@ pub(super) mod win32_gdi {
         }
     }
 
+    fn pointer_rect(
+        source: (i32, i32, i32, i32),
+        target: (u32, u32),
+        pointer: (i32, i32),
+        hotspot: (u32, u32),
+        size: (i32, i32),
+    ) -> Option<(i32, i32, i32, i32)> {
+        let (x, y, w, h) = source;
+        if w <= 0 || h <= 0 || target.0 == 0 || target.1 == 0 {
+            return None;
+        }
+        let sx = target.0 as f64 / w as f64;
+        let sy = target.1 as f64 / h as f64;
+        let left = ((pointer.0 as f64 - x as f64 - hotspot.0 as f64) * sx).round() as i32;
+        let top = ((pointer.1 as f64 - y as f64 - hotspot.1 as f64) * sy).round() as i32;
+        let width = (size.0 as f64 * sx).round().max(1.0) as i32;
+        let height = (size.1 as f64 * sy).round().max(1.0) as i32;
+        (left < target.0 as i32 && top < target.1 as i32 && left > -width && top > -height)
+            .then_some((left, top, width, height))
+    }
+
+    #[test]
+    fn pointer_accounts_for_hotspot_crop_and_negative_monitor_origin() {
+        assert_eq!(
+            pointer_rect(
+                (-1920, 0, 1920, 1080),
+                (960, 540),
+                (-950, 510),
+                (10, 10),
+                (32, 32)
+            ),
+            Some((480, 250, 16, 16))
+        );
+        assert_eq!(
+            pointer_rect((20, 30, 1080, 1920), (360, 640), (20, 30), (3, 3), (30, 30)),
+            Some((-1, -1, 10, 10))
+        );
+        assert_eq!(
+            pointer_rect((0, 0, 1080, 1920), (360, 640), (1200, 80), (0, 0), (32, 32)),
+            None
+        );
+    }
+
+    // GDI omits the hardware pointer. Only paint into the local preview DIB.
+    fn paint_pointer(dc: Hdc, source: (i32, i32, i32, i32), target: (u32, u32), hwnd: Hwnd) {
+        let mut cursor = CursorInfo {
+            size: size_of::<CursorInfo>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: dc is the worker's selected DIB. The system owns the cursor.
+        // GetIconInfo returns bitmap copies that must be deleted even when clipped.
+        unsafe {
+            if GetCursorInfo(&mut cursor) == 0 || cursor.flags != 1 || cursor.handle == 0 {
+                return;
+            }
+            let point = (cursor.position.x, cursor.position.y);
+            if hwnd != 0 {
+                let owner = WindowFromPoint(cursor.position);
+                if owner != hwnd && IsChild(hwnd, owner) == 0 {
+                    return;
+                }
+            }
+            thread_local! {
+                static HOTSPOT: std::cell::Cell<(isize,u32,u32)> = const { std::cell::Cell::new((0,0,0)) };
+            }
+            let (old, mut x, mut y) = HOTSPOT.get();
+            if old != cursor.handle {
+                let mut info = IconInfo::default();
+                if GetIconInfo(cursor.handle, &mut info) == 0 {
+                    return;
+                }
+                for bitmap in [info.mask, info.color] {
+                    if bitmap != 0 {
+                        DeleteObject(bitmap);
+                    }
+                }
+                (x, y) = (info.hotspot_x, info.hotspot_y);
+                HOTSPOT.set((cursor.handle, x, y));
+            }
+            let size = (GetSystemMetrics(13), GetSystemMetrics(14));
+            if let Some((left, top, w, h)) = pointer_rect(source, target, point, (x, y), size) {
+                DrawIconEx(dc, left, top, cursor.handle, w, h, 0, 0, 3);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an interactive Windows desktop and isolated process GDI counts"]
+    fn cursor_preview_releases_gdi_objects_after_orientation_switches() {
+        let screen = ScreenDcGuard::acquire().unwrap();
+        // SAFETY: the pseudo handle always denotes the current process.
+        let count = || unsafe {
+            GetGuiResources(windows::Win32::System::Threading::GetCurrentProcess(), 0)
+        };
+        let exercise = |n| {
+            let mut scratch = GdiScratchDib::default();
+            for i in 0..n {
+                let size = if i % 2 == 0 { (960, 540) } else { (396, 704) };
+                let (dc, _, _) = scratch.ensure(screen.0, size.0, size.1).unwrap();
+                paint_pointer(dc, (0, 0, 1920, 1080), size, 0);
+            }
+        };
+        exercise(10);
+        let before = count();
+        exercise(1000);
+        let after = count();
+        println!("GDI objects before={before} after={after}");
+        assert!(after <= before + 1);
+    }
+
     /// Captures a desktop region into a reusable GDI DIB and invokes `on_bgra` directly on its pixels,
     /// avoiding per-frame DC/DIB creation and intermediate Vec<u8> allocation.
     pub fn capture_desktop_region_into<F>(
@@ -1318,6 +1465,7 @@ pub(super) mod win32_gdi {
         dst_w: u32,
         dst_h: u32,
         fast_scale: bool,
+        show_cursor: bool,
         on_bgra: F,
     ) -> bool
     where
@@ -1358,6 +1506,10 @@ pub(super) mod win32_gdi {
             );
             let mut captured = false;
             if ok != 0 {
+                if show_cursor {
+                    paint_pointer(mem_dc, src_rect, (dst_w, dst_h), 0);
+                }
+                GdiFlush();
                 let bgra = std::slice::from_raw_parts(bits_ptr, byte_len);
                 if bgra
                     .as_chunks::<4>()
@@ -1389,6 +1541,7 @@ pub(super) mod win32_gdi {
             (src_x, src_y, src_w, src_h),
             dst_w,
             dst_h,
+            false,
             false,
             |bgra| {
                 out = Some(convert_bgra_to_opaque_rgba(bgra));
@@ -1468,6 +1621,7 @@ pub(super) mod win32_gdi {
         layer_src: (f32, f32),
         crop: (f32, f32, f32, f32),
         fast_scale: bool,
+        show_cursor: bool,
         on_bgra: F,
     ) -> bool
     where
@@ -1521,7 +1675,8 @@ pub(super) mod win32_gdi {
             // from DWM desktop DC in ~2ms. Works on OpenGL/Vulkan/DirectX/Shaders without triggering
             // PrintWindow black screens or 2 FPS MediaSDK GPU-to-disk snapshot fallbacks.
             let mut origin = WinPoint { x: 0, y: 0 };
-            if ClientToScreen(hwnd, &mut origin) != 0 {
+            let positioned = ClientToScreen(hwnd, &mut origin) != 0;
+            if positioned {
                 let screen_client_rect = WinRect {
                     left: origin.x,
                     top: origin.y,
@@ -1544,6 +1699,15 @@ pub(super) mod win32_gdi {
                         fast_scale,
                     );
                     if sb_ok != 0 {
+                        if show_cursor {
+                            paint_pointer(
+                                scaled_dc,
+                                (origin.x + cx, origin.y + cy, cw, ch),
+                                dst_size,
+                                hwnd,
+                            );
+                        }
+                        GdiFlush();
                         let bgra = std::slice::from_raw_parts(dst_bits, dst_len);
                         if bgra
                             .as_chunks::<4>()
@@ -1565,6 +1729,15 @@ pub(super) mod win32_gdi {
             };
 
             let pw_ok = PrintWindow(hwnd, full_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+            if pw_ok != 0 && positioned && show_cursor {
+                paint_pointer(
+                    full_dc,
+                    (origin.x, origin.y, raw_w, raw_h),
+                    (win_w as u32, win_h as u32),
+                    hwnd,
+                );
+            }
+            GdiFlush();
             let full_bgra = std::slice::from_raw_parts(full_bits, full_byte_len);
             let has_rendered_pixels = pw_ok != 0
                 && super::is_valid_print_window_bgra(full_bgra, win_w as usize, win_h as usize);
@@ -1590,6 +1763,7 @@ pub(super) mod win32_gdi {
                         fast_scale,
                     );
                     if sb_ok != 0 {
+                        GdiFlush();
                         let bgra = std::slice::from_raw_parts(dst_bits, dst_len);
                         on_bgra(bgra);
                         captured = true;

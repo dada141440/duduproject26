@@ -748,31 +748,12 @@ fn blend_layer<const GDI_BGRA: bool>(
     }
 }
 
-/// Computes a fast sampled 64-bit FNV-1a fingerprint over a `ColorImage` (<5 µs for 1080p)
-/// so unchanged preview frames can skip GPU texture uploads and UI repaints.
+/// A sampled hash can miss a pointer or a thin moving overlay on a static desktop.
+/// Check the whole buffer without copying it or retaining a previous frame.
 pub fn preview_frame_fingerprint(img: &ColorImage) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
-    let mut h = FNV_OFFSET;
-    h = (h ^ img.size[0] as u64).wrapping_mul(FNV_PRIME);
-    h = (h ^ img.size[1] as u64).wrapping_mul(FNV_PRIME);
-    let len = img.pixels.len();
-    if len == 0 {
-        return h;
-    }
-    // Prime stride avoids aligning with power-of-two widths/tiles while sampling ~4k pixels max.
-    let step = (len / 4096).max(1) | 1;
-    let mut idx = 0usize;
-    while idx < len {
-        let p = img.pixels[idx];
-        let v = u32::from_le_bytes([p.r(), p.g(), p.b(), p.a()]) as u64;
-        h = (h ^ v).wrapping_mul(FNV_PRIME);
-        idx += step;
-    }
-    // Always mix last pixel so single-pixel tail changes are caught too.
-    let last = img.pixels[len - 1];
-    let lv = u32::from_le_bytes([last.r(), last.g(), last.b(), last.a()]) as u64;
-    (h ^ lv).wrapping_mul(FNV_PRIME)
+    ((img.size[0] as u64) << 48)
+        | ((img.size[1] as u64) << 32)
+        | u64::from(crc32fast::hash(img.as_raw()))
 }
 
 pub fn compute_preview_dimensions(
@@ -940,6 +921,7 @@ pub fn compose_local_obs_preview(
                         dst_w as u32,
                         dst_h as u32,
                         fast_scale,
+                        layer.show_cursor,
                         |bgra| {
                             blit_bgra_onto_canvas(
                                 &mut pixels,
@@ -996,6 +978,7 @@ pub fn compose_local_obs_preview(
                             layer.crop_bottom,
                         ),
                         fast_scale,
+                        layer.show_cursor,
                         |bgra| {
                             blit_bgra_onto_canvas(
                                 &mut pixels,

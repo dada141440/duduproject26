@@ -4,7 +4,7 @@ use super::*;
 // after the deadline. Don't hold an Eco Mode job (and its scene) for hundreds of ms.
 fn preview_tick(last: Instant, now: Instant, interval: Duration) -> Option<Instant> {
     let due = last + interval;
-    if now < last || (now < due && interval > Duration::from_millis(16)) {
+    if now < last || (now < due && interval > Duration::from_millis(33)) {
         return None;
     }
     Some(if now.saturating_duration_since(due) < interval / 2 {
@@ -27,6 +27,10 @@ fn early_repaints_and_late_frames_do_not_shift_every_following_preview() {
     let resumed = preview_tick(tick, at(300), ms(16)).unwrap();
     assert_eq!(preview_tick(resumed, at(301), ms(16)), Some(at(316)));
     assert_eq!(preview_tick(start, at(6), ms(200)), None);
+    let armed = preview_tick(start, at(17), ms(33)).unwrap();
+    assert_eq!(armed, at(33));
+    assert_eq!(preview_tick(armed, at(25), ms(33)), None);
+    assert_eq!(preview_tick(armed, at(36), ms(33)), Some(at(66)));
 }
 
 fn media_picker_path(bytes: &[u8]) -> Result<Option<&str>, String> {
