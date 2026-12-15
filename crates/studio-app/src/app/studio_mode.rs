@@ -28,6 +28,109 @@ fn friendly_user_error(raw: &str) -> String {
     }
 }
 
+const FULL_VIEWPORT: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+
+// Coordinates in the part of the original viewport left after the user's crop.
+// Keep an empty sample distinct from a browser that has not sent its first frame.
+fn browser_hit_uv(layer: &ObsLayer, bounds: Rect) -> Rect {
+    let sw = layer.source_width.max(1.0);
+    let sh = layer.source_height.max(1.0);
+    let left = layer.crop_left.clamp(0.0, sw - 1.0);
+    let top = layer.crop_top.clamp(0.0, sh - 1.0);
+    let right = sw - layer.crop_right.clamp(0.0, sw - left - 1.0);
+    let bottom = sh - layer.crop_bottom.clamp(0.0, sh - top - 1.0);
+    let map = |p: Pos2| {
+        Pos2::new(
+            (p.x * sw - left) / (right - left),
+            (p.y * sh - top) / (bottom - top),
+        )
+    };
+    let mut uv = Rect::from_min_max(map(bounds.min), map(bounds.max)).intersect(FULL_VIEWPORT);
+    if layer.flip_h {
+        (uv.min.x, uv.max.x) = (1.0 - uv.max.x, 1.0 - uv.min.x);
+    }
+    if layer.flip_v {
+        (uv.min.y, uv.max.y) = (1.0 - uv.max.y, 1.0 - uv.min.y);
+    }
+    uv
+}
+
+fn selection_rect(layer: &ObsLayer, uv: Rect) -> Rect {
+    Rect::from_min_size(
+        Pos2::new(
+            layer.x + uv.min.x * layer.width,
+            layer.y + uv.min.y * layer.height,
+        ),
+        Vec2::new(uv.width() * layer.width, uv.height() * layer.height),
+    )
+}
+
+impl ActiveCanvasDrag {
+    fn start(mut raw_layer: ObsLayer, handle: DragHandle, hit_uv: Rect) -> Self {
+        let bounds = selection_rect(&raw_layer, hit_uv);
+        raw_layer.x = bounds.left();
+        raw_layer.y = bounds.top();
+        raw_layer.width = bounds.width();
+        raw_layer.height = bounds.height();
+        Self {
+            layer_id: raw_layer.id.clone(),
+            handle,
+            last_bridge_push: Instant::now(),
+            raw_layer,
+            hit_uv,
+        }
+    }
+}
+
+// Drag and snap the visible box, then invert its transform for the SDK. Never
+// resize the browser's viewport or persist a crop based on a transient alert.
+fn drag_selection(
+    drag: &mut ActiveCanvasDrag,
+    layer: &mut ObsLayer,
+    delta: Vec2,
+    cw: f32,
+    ch: f32,
+) -> SnapGuides {
+    let uv = drag.hit_uv;
+    let guides = apply_drag_step(&mut drag.raw_layer, layer, drag.handle, delta, cw, ch, 12.0);
+    if uv != FULL_VIEWPORT {
+        layer.width /= uv.width();
+        layer.height /= uv.height();
+        if !layer.locked {
+            layer.x -= uv.min.x * layer.width;
+            layer.y -= uv.min.y * layer.height;
+        }
+    }
+    guides
+}
+
+impl ActiveTransitionAnim {
+    fn start_deadline(&self) -> Instant {
+        self.created_at + Duration::from_secs(5)
+    }
+
+    fn progress(&self, now: Instant) -> f32 {
+        // An evicted image may take longer to decode than the entire fade.
+        // Keep the outgoing texture until upload; never show it indefinitely
+        // if an unavailable capture fails to produce its first frame.
+        let deadline = self.start_deadline();
+        let start = self.started_at.map_or(deadline, |t| t.min(deadline));
+        let duration = Duration::from_millis(u64::from(self.duration_ms.max(50)));
+        (now.saturating_duration_since(start).as_secs_f32() / duration.as_secs_f32()).min(1.0)
+    }
+
+    fn request_next_frame(&self, ctx: &egui::Context) {
+        // The worker wakes the UI on upload. Don't spin during a cold decode.
+        if self.started_at.is_none()
+            && let Some(delay) = self.start_deadline().checked_duration_since(Instant::now())
+        {
+            ctx.request_repaint_after(delay);
+        } else {
+            ctx.request_repaint();
+        }
+    }
+}
+
 pub(super) fn paint_stage_with_transition(
     painter: &egui::Painter,
     stage_rect: Rect,
@@ -75,6 +178,55 @@ pub(super) fn paint_stage_with_transition(
     }
 }
 
+fn finish_live_room(client: &BridgeClient, room_id: &str) -> Result<(), String> {
+    client.call(
+        "webcast.finishRoom",
+        json!({ "roomId": room_id }),
+        Duration::from_secs(6),
+    )?;
+    Ok(())
+}
+
+fn stop_broadcast_output(
+    client: &BridgeClient,
+    stream_id: &str,
+    room_id: &str,
+) -> Result<(), String> {
+    let stopped = client.call(
+        "mediasdk.stopStream",
+        json!({ "streamId": stream_id }),
+        Duration::from_secs(6),
+    );
+    // A failed encoder stop must not leave the server-side room open.
+    finish_live_room(client, room_id)?;
+    stopped.map(|_| ())
+}
+
+fn appended_feed_items(feed: &LiveFeedState, added: usize) -> std::ops::Range<usize> {
+    // Each insertion can also evict an item from the front of the bounded feed.
+    let len = feed.items.len();
+    len.saturating_sub(added)..len
+}
+
+/// Reuses the GPU storage of a same-sized texture. `TextureHandle::set` makes
+/// the driver allocate a whole new image for every preview frame.
+fn upload_frame(
+    ctx: &egui::Context,
+    slot: &mut Option<TextureHandle>,
+    name: &str,
+    image: Arc<ColorImage>,
+    options: TextureOptions,
+) {
+    let image = egui::ImageData::Color(image);
+    match slot {
+        Some(texture) if texture.size() == image.size() => {
+            texture.set_partial([0, 0], image, options);
+        }
+        Some(texture) => texture.set(image, options),
+        None => *slot = Some(ctx.load_texture(name, image, options)),
+    }
+}
+
 impl StudioLiteApp {
     pub(super) fn start_recording(&mut self) {
         let Some(client) = self.bridge.clone() else {
@@ -119,6 +271,12 @@ impl StudioLiteApp {
                 Ok(raw) => {
                     let sid = raw["streamId"].as_str().unwrap_or("").to_string();
                     let path = raw["outputPath"].as_str().unwrap_or("").to_string();
+                    if raw["started"] != true || sid.is_empty() || path.is_empty() {
+                        let _ = tx.send(WorkerMsg::Error(
+                            "Recording start was not confirmed.".into(),
+                        ));
+                        return;
+                    }
                     let _ = tx.send(WorkerMsg::RecordingStarted {
                         stream_id: sid,
                         output_path: path,
@@ -135,23 +293,30 @@ impl StudioLiteApp {
 
     pub(super) fn stop_recording(&mut self) {
         let Some(client) = self.bridge.clone() else {
-            self.is_recording = false;
-            self.record_started_at = None;
+            self.clear_recording_state();
+            self.error_banner = Some("Recording interrupted. The file may be incomplete.".into());
             return;
         };
         self.busy_label = Some("Stopping recording...".into());
         let tx = self.tx.clone();
         thread::spawn(move || {
             let res = client.call("mediasdk.stopRecording", json!({}), Duration::from_secs(10));
-            let saved = res
-                .ok()
-                .and_then(|v| v["outputPath"].as_str().map(String::from))
-                .unwrap_or_default();
+            let saved = res.and_then(|v| {
+                v["outputPath"]
+                    .as_str()
+                    .filter(|path| v["stopped"] == true && !path.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| "Recording was not finalized.".to_owned())
+            });
             let _ = tx.send(WorkerMsg::RecordingStopped(saved));
         });
     }
 
     pub(super) fn start_live_broadcast(&mut self) {
+        if !self.mediasdk_ready {
+            self.error_banner = Some("The media engine is not ready. Restart Studio Lite.".into());
+            return;
+        }
         if !self.check_staged_runtime_version_guard(None) {
             if let Some(ref msg) = self.runtime_version_unsupported {
                 self.error_banner = Some(msg.clone());
@@ -178,9 +343,9 @@ impl StudioLiteApp {
         let title = self.profile.room_title.clone();
         let game_tag_id = self.profile.game_tag_id.trim().to_string();
         let is_game_topic = self.profile.is_game_topic;
-        let is_portrait = self.profile.is_portrait;
         let width = self.profile.width;
         let height = self.profile.height;
+        let is_portrait = height > width;
         let fps = self.profile.fps;
         let bitrate_kbps = self.profile.bitrate_kbps;
         let audio_bitrate_kbps = self.profile.audio_bitrate_kbps;
@@ -218,11 +383,13 @@ impl StudioLiteApp {
 
         let tx = self.tx.clone();
         thread::spawn(move || {
+            let native_windows = native_capture_candidates(&layers_json);
             if let Err(e) = client.call(
                 "mediasdk.syncObsScene",
                 json!({
                     "sceneId": prog_scene_id,
                     "prepareLive": true,
+                    "nativeWindows": native_windows,
                     "transition": transition_json,
                     "width": width,
                     "height": height,
@@ -237,6 +404,9 @@ impl StudioLiteApp {
                 return;
             }
 
+            if stop_flag.load(Ordering::SeqCst) {
+                return;
+            }
             let room_resp = match client.call(
                 "webcast.createRoom",
                 build_create_room_params(&title, is_game_topic, &game_tag_id),
@@ -244,6 +414,8 @@ impl StudioLiteApp {
             ) {
                 Ok(r) => r,
                 Err(e) => {
+                    // A timed-out response can still create a room in the bridge.
+                    let _ = finish_live_room(&client, "");
                     let _ = tx.send(WorkerMsg::Error(format!("Could not create live room: {e}")));
                     return;
                 }
@@ -262,7 +434,11 @@ impl StudioLiteApp {
             }
 
             let room_data = &room_resp["data"];
-            let room_id = room_data["id_str"].as_str().unwrap_or("").to_string();
+            let room_id = parse_json_id(&room_data["id_str"]);
+            if stop_flag.load(Ordering::SeqCst) {
+                let _ = finish_live_room(&client, &room_id);
+                return;
+            }
             let stream_id = room_data["stream_id_str"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -321,13 +497,7 @@ impl StudioLiteApp {
             }) {
                 Ok(c) => c,
                 Err(e) => {
-                    if !room_id.is_empty() {
-                        let _ = client.call(
-                            "webcast.finishRoom",
-                            json!({ "roomId": room_id }),
-                            Duration::from_secs(6),
-                        );
-                    }
+                    let _ = finish_live_room(&client, &room_id);
                     let _ = tx.send(WorkerMsg::Error(e));
                     return;
                 }
@@ -355,7 +525,6 @@ impl StudioLiteApp {
                 "videoCodecName": video_codec_name,
                 "bitrateKbps": bitrate_kbps,
                 "audioBitrateKbps": audio_bitrate_kbps,
-                "isPortrait": is_portrait,
                 "isGameTopic": is_game_topic,
                 "streamConfig": stream_cfg,
             });
@@ -363,24 +532,31 @@ impl StudioLiteApp {
                 start_stream_payload["rtpTokenMap"] = Value::String(rtp_map);
             }
 
+            if stop_flag.load(Ordering::SeqCst) {
+                let _ = finish_live_room(&client, &room_id);
+                return;
+            }
             let start_resp = match client.call(
                 "mediasdk.startStream",
                 start_stream_payload.clone(),
                 Duration::from_secs(25),
             ) {
-                Ok(v) => v,
+                Ok(v) if v["started"] == true && v["streamId"] == stream_id => v,
+                Ok(_) => {
+                    let _ = stop_broadcast_output(&client, &stream_id, &room_id);
+                    let _ = tx.send(WorkerMsg::Error("Stream start was not confirmed.".into()));
+                    return;
+                }
                 Err(e) => {
-                    if !room_id.is_empty() {
-                        let _ = client.call(
-                            "webcast.finishRoom",
-                            json!({ "roomId": room_id }),
-                            Duration::from_secs(6),
-                        );
-                    }
+                    let _ = finish_live_room(&client, &room_id);
                     let _ = tx.send(WorkerMsg::Error(format!("Could not start stream: {e}")));
                     return;
                 }
             };
+            if stop_flag.load(Ordering::SeqCst) {
+                let _ = stop_broadcast_output(&client, &stream_id, &room_id);
+                return;
+            }
             optimize_bridge_response_pids(&start_resp);
 
             let _ = tx.send(WorkerMsg::LiveStarted {
@@ -388,6 +564,7 @@ impl StudioLiteApp {
                 stream_id: stream_id.clone(),
             });
 
+            let started = Instant::now();
             let mut cur_w = width;
             let mut cur_h = height;
             let mut cur_fps = fps;
@@ -420,11 +597,17 @@ impl StudioLiteApp {
                         .unwrap_or(0);
                 }
 
-                if let Ok(stats) = client.call(
+                let stats = client.call(
                     "mediasdk.getStats",
                     json!({ "streamId": stream_id }),
                     Duration::from_secs(6),
-                ) {
+                );
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let elapsed = started.elapsed().as_secs();
+                let output = (cur_w, cur_h, cur_fps, cur_br);
+                if let Ok(stats) = stats {
                     let is_streaming_now = stats["isStreaming"].as_bool().unwrap_or(true);
                     let last_err = stats["lastStreamError"]
                         .as_str()
@@ -437,14 +620,18 @@ impl StudioLiteApp {
                     let drops = parse_json_i64(&rtmp["totalDrops"]).max(0);
                     let delay_ms = parse_json_i64(&rtmp["packageDelayMs"]).max(0);
 
-                    match sync_monitor.evaluate(
+                    let action = sync_monitor.evaluate(
                         is_streaming_now,
                         delay_ms,
                         send_br,
                         enc_fps,
                         last_resync_at.elapsed().as_secs(),
                         last_err,
-                    ) {
+                    );
+                    let _ = tx.send(WorkerMsg::LiveSample(diagnostics::Sample::new(
+                        elapsed, output, &stats, &action,
+                    )));
+                    match action {
                         StreamSyncAction::SetAbrOffset(offset) => {
                             let _ = client.call(
                                 "mediasdk.setAbrConfig",
@@ -487,18 +674,7 @@ impl StudioLiteApp {
                                     sync_monitor.record_resync_attempt(false);
                                     let _ = tx.send(WorkerMsg::StreamSyncState(None));
                                     stop_flag.store(true, Ordering::SeqCst);
-                                    let _ = client.call(
-                                        "mediasdk.stopStream",
-                                        json!({ "streamId": stream_id }),
-                                        Duration::from_secs(6),
-                                    );
-                                    if !room_id.is_empty() {
-                                        let _ = client.call(
-                                            "webcast.finishRoom",
-                                            json!({ "roomId": room_id }),
-                                            Duration::from_secs(6),
-                                        );
-                                    }
+                                    let _ = stop_broadcast_output(&client, &stream_id, &room_id);
                                     let _ = tx.send(WorkerMsg::LiveDropped(format!(
                                         "Auto-sync reconnect failed: {err}"
                                     )));
@@ -509,18 +685,7 @@ impl StudioLiteApp {
                         StreamSyncAction::GiveUpDisconnect(drop_err) => {
                             let _ = tx.send(WorkerMsg::StreamSyncState(None));
                             stop_flag.store(true, Ordering::SeqCst);
-                            let _ = client.call(
-                                "mediasdk.stopStream",
-                                json!({ "streamId": stream_id }),
-                                Duration::from_secs(6),
-                            );
-                            if !room_id.is_empty() {
-                                let _ = client.call(
-                                    "webcast.finishRoom",
-                                    json!({ "roomId": room_id }),
-                                    Duration::from_secs(6),
-                                );
-                            }
+                            let _ = stop_broadcast_output(&client, &stream_id, &room_id);
                             let _ = tx.send(WorkerMsg::LiveDropped(drop_err));
                             break;
                         }
@@ -601,6 +766,13 @@ impl StudioLiteApp {
                         gpu_percent: gpu_pct,
                         adapt: applied_adapt,
                     });
+                } else {
+                    let _ = tx.send(WorkerMsg::LiveSample(diagnostics::Sample::new(
+                        elapsed,
+                        output,
+                        &Value::Null,
+                        &StreamSyncAction::None,
+                    )));
                 }
 
                 if !stop_flag.load(Ordering::SeqCst) {
@@ -634,7 +806,8 @@ impl StudioLiteApp {
             flag.store(true, Ordering::SeqCst);
         }
         let Some(client) = self.bridge.clone() else {
-            self.is_live = false;
+            self.clear_live_state();
+            self.error_banner = Some("Could not confirm the end of the LIVE room.".into());
             return;
         };
         let room_id = self.active_room_id.clone();
@@ -642,20 +815,136 @@ impl StudioLiteApp {
         self.busy_label = Some("Stopping...".into());
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let _ = client.call(
-                "mediasdk.stopStream",
-                json!({ "streamId": stream_id }),
-                Duration::from_secs(10),
-            );
-            if !room_id.is_empty() {
-                let _ = client.call(
-                    "webcast.finishRoom",
-                    json!({ "roomId": room_id }),
-                    Duration::from_secs(10),
-                );
-            }
-            let _ = tx.send(WorkerMsg::LiveStopped);
+            let msg = match stop_broadcast_output(&client, &stream_id, &room_id) {
+                Ok(()) => WorkerMsg::LiveStopped,
+                Err(err) => WorkerMsg::LiveDropped(format!("Could not confirm LIVE stop: {err}")),
+            };
+            let _ = tx.send(msg);
         });
+    }
+
+    pub(super) fn shutdown_outputs_and_bridge(&mut self) {
+        let live_worker = self.live_stop_flag.take();
+        if let Some(flag) = &live_worker {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let Some(client) = self.bridge.take() else {
+            return;
+        };
+        // on_exit cannot rely on another frame to process a worker reply. Finish
+        // even while connecting, when the room ID may still be known only to JS.
+        if (live_worker.is_some() || !self.active_room_id.is_empty())
+            && let Err(err) = finish_live_room(&client, &self.active_room_id)
+        {
+            eprintln!(
+                "Could not confirm LIVE room closure: {}",
+                friendly_user_error(&err)
+            );
+        }
+        if self.is_recording
+            && let Err(err) =
+                client.call("mediasdk.stopRecording", json!({}), Duration::from_secs(6))
+        {
+            eprintln!(
+                "Could not finalize recording: {}",
+                friendly_user_error(&err)
+            );
+        }
+        client.shutdown();
+    }
+
+    fn clear_recording_state(&mut self) {
+        self.is_recording = false;
+        self.record_started_at = None;
+        self.active_record_stream_id.clear();
+        self.record_output_path.clear();
+    }
+
+    fn clear_live_state(&mut self) {
+        if let Some(flag) = self.live_stop_flag.take() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.is_live = false;
+        self.live_started_at = None;
+        self.active_room_id.clear();
+        self.active_stream_id.clear();
+        self.telemetry_bitrate_kbps = 0.0;
+        self.telemetry_fps = 0.0;
+        self.telemetry_delay_ms = 0;
+        self.telemetry_drops = 0;
+        self.telemetry_cpu_pct = 0.0;
+        self.telemetry_gpu_pct = 0.0;
+        self.health_ticks = 0;
+        self.health_prev_drops = None;
+        self.health_drop_delta = 0;
+        self.stream_sync_status = None;
+        self.live_chat_sending = false;
+        self.live_feed.connected = false;
+        self.live_feed.transport.clear();
+        self.clear_active_boost();
+    }
+
+    fn output_disconnected(&mut self, bridge_lost: bool) {
+        self.browser_bounds.clear();
+        if bridge_lost {
+            self.bridge = None;
+            self.ttnet_ready = false;
+            self.metasec_ready = false;
+        }
+        self.busy_label = None;
+        self.mediasdk_ready = false;
+        self.scene_synced_once = false;
+        self.audio_peaks.clear();
+        self.clear_live_state();
+        self.error_banner = Some(if self.is_recording {
+            self.clear_recording_state();
+            "Media engine disconnected. The recording may be incomplete. Restart Studio Lite."
+                .into()
+        } else {
+            "Media engine disconnected. Restart Studio Lite.".into()
+        });
+    }
+
+    fn show_preview_frame(&mut self, ctx: &egui::Context, img: Arc<ColorImage>) {
+        let tex_opts =
+            if Some((img.width() as u32, img.height() as u32)) == self.last_stage_phys_size {
+                TextureOptions::NEAREST
+            } else {
+                TextureOptions::LINEAR
+            };
+        let name = if self.preview_tex_slot == 0 {
+            "obs_live_canvas_0"
+        } else {
+            "obs_live_canvas_1"
+        };
+        upload_frame(ctx, &mut self.preview_texture, name, img, tex_opts);
+        if let Some(tr) = &mut self.active_transition
+            && !tr.target_program
+            && tr.started_at.is_none()
+        {
+            tr.started_at = Some(Instant::now());
+        }
+    }
+
+    fn show_program_frame(&mut self, ctx: &egui::Context, img: Arc<ColorImage>) {
+        let name = if self.program_tex_slot == 0 {
+            "obs_program_canvas_0"
+        } else {
+            "obs_program_canvas_1"
+        };
+        upload_frame(
+            ctx,
+            &mut self.program_preview_texture,
+            name,
+            img,
+            TextureOptions::LINEAR,
+        );
+        if let Some(tr) = &mut self.active_transition
+            && tr.target_program
+            && tr.started_at.is_none()
+        {
+            tr.started_at = Some(Instant::now());
+        }
     }
 
     pub(super) fn drain_worker_messages(&mut self, ctx: &egui::Context) {
@@ -696,6 +985,7 @@ impl StudioLiteApp {
                     if self.logged_in {
                         self.qr_texture = None;
                         self.qr_token = None;
+                        self.qr_client_secret.clear();
                         self.qr_scan_status.clear();
                         self.show_account_modal = false;
                         if !self.game_tags_fetched_session {
@@ -729,6 +1019,9 @@ impl StudioLiteApp {
                     self.show_account_modal = true;
                 }
                 WorkerMsg::QrPollState { status, auth } => {
+                    if self.qr_token.is_none() {
+                        continue;
+                    }
                     self.qr_scan_status = status.clone();
                     if status == "confirmed" {
                         if let Some(auth_val) = auth {
@@ -738,6 +1031,7 @@ impl StudioLiteApp {
                         }
                         self.qr_texture = None;
                         self.qr_token = None;
+                        self.qr_client_secret.clear();
                         self.show_account_modal = false;
                         self.error_banner = None;
                         if !self.game_tags_fetched_session {
@@ -748,9 +1042,17 @@ impl StudioLiteApp {
                         }
                     } else if status == "expired" || status == "refuse" {
                         self.qr_token = None;
+                        self.qr_client_secret.clear();
                     }
                 }
                 WorkerMsg::HardwareLoaded(cat) => {
+                    if !self
+                        .bridge
+                        .as_ref()
+                        .is_some_and(|client| client.is_connected())
+                    {
+                        continue;
+                    }
                     self.busy_label = None;
                     self.mediasdk_ready = true;
                     self.catalog = *cat;
@@ -784,8 +1086,10 @@ impl StudioLiteApp {
                     }
                 }
                 WorkerMsg::BoostCardsLoaded(cards) => {
-                    self.boost_cards_fetched_session = true;
-                    self.boost_cards = cards;
+                    if self.logged_in {
+                        self.boost_cards_fetched_session = true;
+                        self.boost_cards = cards;
+                    }
                 }
                 WorkerMsg::BoostCardConsumed { task_id, end_time } => {
                     self.busy_label = None;
@@ -804,87 +1108,37 @@ impl StudioLiteApp {
                         self.boosted_users = count.max(0);
                     }
                 }
-                WorkerMsg::PreviewFrameReady {
-                    scene_gen,
-                    image: img,
-                } => {
-                    if scene_gen != self.preview_scene_gen {
-                        continue;
-                    }
-                    if self.scene_synced_once {
-                        self.preview_frames_after_sync =
-                            self.preview_frames_after_sync.saturating_add(1);
-                    }
-                    let tex_opts = if Some((img.width() as u32, img.height() as u32))
-                        == self.last_stage_phys_size
-                    {
-                        TextureOptions::NEAREST
-                    } else {
-                        TextureOptions::LINEAR
-                    };
-                    if let Some(tex) = &mut self.preview_texture {
-                        tex.set(img, tex_opts);
-                    } else {
-                        let name = if self.preview_tex_slot == 0 {
-                            "obs_live_canvas_0"
-                        } else {
-                            "obs_live_canvas_1"
-                        };
-                        self.preview_texture = Some(ctx.load_texture(name, img, tex_opts));
-                    }
-                    if let Some(tr) = &mut self.active_transition
-                        && !tr.target_program
-                        && tr.started_at.is_none()
-                    {
-                        tr.started_at = Some(Instant::now());
-                    }
-                }
-                WorkerMsg::ProgramPreviewFrameReady {
-                    scene_gen,
-                    image: img,
-                } => {
-                    if scene_gen != self.program_scene_gen {
-                        continue;
-                    }
-                    if let Some(tex) = &mut self.program_preview_texture {
-                        tex.set(img, TextureOptions::LINEAR);
-                    } else {
-                        let name = if self.program_tex_slot == 0 {
-                            "obs_program_canvas_0"
-                        } else {
-                            "obs_program_canvas_1"
-                        };
-                        self.program_preview_texture =
-                            Some(ctx.load_texture(name, img, TextureOptions::LINEAR));
-                    }
-                    if let Some(tr) = &mut self.active_transition
-                        && tr.target_program
-                        && tr.started_at.is_none()
-                    {
-                        tr.started_at = Some(Instant::now());
-                    }
-                }
                 WorkerMsg::BrowserContentBoundsReady(bounds_list) => {
                     if self.active_drag.is_some() {
                         continue;
                     }
-                    let mut updated_layers = Vec::new();
+                    let program = self.program_scene_idx_safe();
+                    let preview = self.profile.active_scene_idx;
+                    let mut changed = false;
                     for b in &bounds_list {
-                        if let Some(layer) = self
-                            .active_scene_mut()
-                            .layers
-                            .iter_mut()
-                            .find(|l| l.id == b.layer_id && l.kind == LayerKind::Browser)
-                            && apply_browser_auto_fit_bounds(layer, b)
-                        {
-                            updated_layers.push(layer.clone());
+                        for idx in [program, preview] {
+                            let Some(layer) = self.profile.scenes[idx]
+                                .layers
+                                .iter_mut()
+                                .find(|l| l.id == b.layer_id && l.kind == LayerKind::Browser)
+                            else {
+                                continue;
+                            };
+                            if apply_browser_auto_fit_bounds(layer, b) {
+                                changed = true;
+                                if idx == program {
+                                    let updated = layer.clone();
+                                    self.push_single_layer_transform(&updated);
+                                    self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
+                                }
+                                if idx == preview {
+                                    self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+                                }
+                            }
+                            break;
                         }
                     }
-                    if !updated_layers.is_empty() {
-                        self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
-                        for updated in updated_layers {
-                            self.push_single_layer_transform(&updated);
-                        }
+                    if changed {
                         self.save_profile();
                     }
                 }
@@ -992,6 +1246,9 @@ impl StudioLiteApp {
                     stream_id,
                     output_path,
                 } => {
+                    if !self.mediasdk_ready {
+                        continue;
+                    }
                     self.busy_label = None;
                     self.is_recording = true;
                     self.active_record_stream_id = stream_id;
@@ -999,21 +1256,23 @@ impl StudioLiteApp {
                     self.record_started_at = Some(Instant::now());
                 }
                 WorkerMsg::RecordingStopped(saved_path) => {
+                    if !self.is_recording {
+                        continue;
+                    }
                     self.busy_label = None;
-                    self.is_recording = false;
-                    self.active_record_stream_id.clear();
-                    self.record_started_at = None;
-                    if !saved_path.is_empty() {
-                        self.record_output_path = saved_path;
+                    self.clear_recording_state();
+                    match saved_path {
+                        Ok(path) => self.record_output_path = path,
+                        Err(err) => {
+                            self.error_banner = Some(format!("Recording failed: {err}"));
+                        }
                     }
                 }
                 WorkerMsg::ImageFilePicked {
                     for_edit_layer_id,
                     path,
                 } => {
-                    if let Ok(mut guard) = self.local_image_cache.lock() {
-                        guard.invalidate_path(&path);
-                    }
+                    self.preview_worker.invalidate_image(&path);
                     if let Some(edit_id) = for_edit_layer_id {
                         let mut updated_layer = None;
                         for l in &mut self.active_scene_mut().layers {
@@ -1034,8 +1293,40 @@ impl StudioLiteApp {
                         self.add_source_image_path = path;
                     }
                 }
-                WorkerMsg::SceneSynced(synced_layers) => {
-                    self.mediasdk_ready = true;
+                WorkerMsg::WindowsProbed { generation, found } => {
+                    self.window_probe_inflight = false;
+                    if found
+                        && generation == self.program_scene_gen
+                        && !self.scene_dirty
+                        && !self.waiting_windows.is_empty()
+                    {
+                        self.trigger_scene_sync();
+                    }
+                }
+                WorkerMsg::SceneSynced(result) => {
+                    self.sync_inflight.store(false, Ordering::SeqCst);
+                    if !self.mediasdk_ready {
+                        continue;
+                    }
+                    if self.scene_sync_pending {
+                        self.trigger_scene_sync();
+                        continue;
+                    }
+                    let SyncedScene {
+                        layers: synced_layers,
+                        waiting,
+                        surface,
+                    } = match result {
+                        Ok(layers) => layers,
+                        Err(err) => {
+                            self.scene_synced_once = false;
+                            self.error_banner = Some(err);
+                            continue;
+                        }
+                    };
+                    self.preview_surface = surface;
+                    self.waiting_windows = waiting.into();
+                    self.last_window_check = Instant::now();
                     self.scene_synced_once = true;
                     self.last_preview_tick = Instant::now()
                         .checked_sub(Duration::from_secs(1))
@@ -1043,10 +1334,7 @@ impl StudioLiteApp {
                     if !synced_layers.is_empty() {
                         let cw = self.profile.width as f32;
                         let ch = self.profile.height as f32;
-                        let scene_idx = self
-                            .profile
-                            .active_scene_idx
-                            .min(self.profile.scenes.len().saturating_sub(1));
+                        let scene_idx = self.program_scene_idx_safe();
                         let baseline_matches_ids = self
                             .history_baseline
                             .scenes
@@ -1077,13 +1365,24 @@ impl StudioLiteApp {
                             self.save_profile();
                         }
                     }
+                    self.preview_windows.clear();
+                    self.preview_windows
+                        .extend(synced_layers.into_iter().filter_map(|layer| {
+                            layer.preview_hwnd.map(|hwnd| {
+                                (layer.id, (hwnd, crate::win_preview::window_owner(hwnd)))
+                            })
+                        }));
                 }
                 WorkerMsg::LiveStarted { room_id, stream_id } => {
+                    if !self.mediasdk_ready || self.live_stop_flag.is_none() {
+                        continue;
+                    }
                     self.busy_label = None;
                     self.is_live = true;
                     self.active_room_id = room_id.clone();
                     self.active_stream_id = stream_id;
                     self.live_started_at = Some(Instant::now());
+                    self.diagnostics.reset();
                     self.telemetry_delay_ms = 0;
                     self.stream_sync_status = None;
                     self.health_ticks = 0;
@@ -1091,43 +1390,34 @@ impl StudioLiteApp {
                     self.health_drop_delta = 0;
                     self.avatar_failed.clear();
                     self.live_feed.reset_for_new_room();
+                    self.host_notices.begin_room(&room_id);
                     self.reset_wishes();
                     self.start_live_im_feed(room_id);
                     self.fetch_boost_cards(false);
                 }
                 WorkerMsg::LiveStopped => {
                     self.busy_label = None;
-                    self.is_live = false;
-                    self.live_stop_flag = None;
-                    self.live_started_at = None;
-                    self.active_room_id.clear();
-                    self.active_stream_id.clear();
-                    self.telemetry_bitrate_kbps = 0.0;
-                    self.telemetry_fps = 0.0;
-                    self.telemetry_delay_ms = 0;
-                    self.stream_sync_status = None;
-                    self.stop_live_im_feed();
-                    self.clear_active_boost();
+                    self.clear_live_state();
                 }
                 WorkerMsg::LiveDropped(reason) => {
                     self.busy_label = None;
-                    self.is_live = false;
-                    self.live_stop_flag = None;
-                    self.live_started_at = None;
-                    self.active_room_id.clear();
-                    self.active_stream_id.clear();
-                    self.telemetry_bitrate_kbps = 0.0;
-                    self.telemetry_fps = 0.0;
-                    self.telemetry_delay_ms = 0;
-                    self.stream_sync_status = None;
-                    self.stop_live_im_feed();
-                    self.clear_active_boost();
-                    self.error_banner = Some(reason);
+                    self.clear_live_state();
+                    self.error_banner = Some(friendly_user_error(&reason));
+                }
+                WorkerMsg::LiveSample(sample) => {
+                    if self.is_live {
+                        self.diagnostics.push(sample);
+                    }
                 }
                 WorkerMsg::StreamSyncState(msg) => {
-                    self.stream_sync_status = msg;
+                    if self.is_live {
+                        self.stream_sync_status = msg;
+                    }
                 }
                 WorkerMsg::ChatSent { content, ok, error } => {
+                    if !self.is_live {
+                        continue;
+                    }
                     self.live_chat_sending = false;
                     if ok {
                         self.live_feed.push_host_chat(
@@ -1141,7 +1431,9 @@ impl StudioLiteApp {
                 }
                 WorkerMsg::GiftCacheMiss(url) => {
                     // A disk miss before BridgeReady isn't a failed network request.
-                    self.avatar_pending.remove(&url);
+                    if !self.avatar_pending.remove(&url) {
+                        continue;
+                    }
                     if self.bridge.is_some() {
                         self.wish_image_ready(&url);
                     } else {
@@ -1149,7 +1441,9 @@ impl StudioLiteApp {
                     }
                 }
                 WorkerMsg::AvatarLoaded { url, image } => {
-                    self.avatar_pending.remove(&url);
+                    if !self.avatar_pending.remove(&url) {
+                        continue;
+                    }
                     if let Some(img) = image {
                         self.avatar_failed.remove(&url);
                         if self.avatar_textures.len() >= 128
@@ -1194,6 +1488,9 @@ impl StudioLiteApp {
                     gpu_percent,
                     adapt,
                 } => {
+                    if !self.is_live {
+                        continue;
+                    }
                     self.telemetry_bitrate_kbps = send_bitrate_kbps;
                     self.telemetry_fps = enc_fps;
                     self.telemetry_delay_ms = delay_ms;
@@ -1224,6 +1521,11 @@ impl StudioLiteApp {
                     self.engine_check_inflight = false;
                     match result {
                         Ok(info) => {
+                            let info = if self.engine_standalone || info.is_browser_repair() {
+                                info
+                            } else {
+                                info.for_install()
+                            };
                             let ver = info.latest.version.clone();
                             let rel = info.latest.clone();
                             let avail = info.update_available;
@@ -1233,13 +1535,21 @@ impl StudioLiteApp {
                                     "Unsupported engine v{ver} (supported: {})",
                                     SUPPORTED_RUNTIME_VERSIONS.join(", ")
                                 )
+                            } else if info.is_browser_repair() {
+                                "Repair Browser Source to enable native video capture.".into()
+                            } else if !self.engine_standalone {
+                                format!("Compatible engine: v{ver}")
                             } else if avail {
                                 format!("Update available: v{ver}")
                             } else {
                                 format!("Up to date (v{ver})")
                             };
+                            let bootstrap = auto_install
+                                && !self.engine_standalone
+                                && supported
+                                && !info.is_browser_repair();
                             self.engine_update_info = Some(info);
-                            if auto_install && !self.engine_standalone && supported {
+                            if bootstrap {
                                 self.start_engine_cdn_install(rel, ctx);
                             }
                         }
@@ -1290,6 +1600,16 @@ impl StudioLiteApp {
                         }
                         Err(err) => {
                             self.engine_status_text = err;
+                            // A cancelled repair leaves the old, usable engine intact.
+                            if self
+                                .engine_update_info
+                                .as_ref()
+                                .is_some_and(|info| info.is_browser_repair())
+                                && self.bridge.is_none()
+                            {
+                                self.busy_label = Some("Restarting engine...".into());
+                                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+                            }
                         }
                     }
                 }
@@ -1337,8 +1657,12 @@ impl StudioLiteApp {
         }
 
         if let Some(client) = &self.bridge {
+            let bridge_lost = !client.is_connected();
+            let mut sdk_lost = false;
             for (evt, data) in client.drain_events() {
-                if evt == "audio.defaultDeviceChanged" {
+                if evt == "mediasdk.disconnected" {
+                    sdk_lost = true;
+                } else if evt == "audio.defaultDeviceChanged" {
                     if let Some(id) = data["defaultMicId"].as_str()
                         && !id.is_empty()
                     {
@@ -1371,10 +1695,18 @@ impl StudioLiteApp {
                             });
                         }
                     }
-                } else if evt == "im.events" {
-                    let host_uid = self.uid.clone();
-                    let prev_len = self.live_feed.items.len();
-                    let added = self.live_feed.ingest_im_events(&data, &host_uid);
+                } else if evt == "im.hostNotice" {
+                    self.host_notices.receive(&data);
+                } else if evt == "im.events" && self.is_live {
+                    let added = self.live_feed.ingest_im_events(&data, &self.uid);
+                    // Otomatis tandai terhubung saat kita benar-benar menerima event IM,
+                    // meski bridge tidak pernah mengirim im.status "connected" secara eksplisit.
+                    if added > 0 {
+                        self.live_feed.connected = true;
+                        if self.live_feed.transport.is_empty() {
+                            self.live_feed.transport = "ws".into();
+                        }
+                    }
                     self.receive_wishes(&data);
                     // Visual & audio alerts only fire when at least one visible Alert Box source
                     // exists in the active scene with that event kind enabled.
@@ -1390,27 +1722,17 @@ impl StudioLiteApp {
                     }
                     let any_alert_source = allow_follow || allow_gift || allow_share;
                     if added > 0 && any_alert_source {
-                        let start_idx = self
-                            .live_feed
-                            .items
-                            .len()
-                            .saturating_sub(added)
-                            .max(prev_len.min(self.live_feed.items.len()));
-                        let new_alerts: Vec<LiveFeedItem> = self
-                            .live_feed
-                            .items
-                            .iter()
-                            .skip(start_idx)
-                            .filter(|it| match it.kind {
+                        for index in appended_feed_items(&self.live_feed, added) {
+                            let item = &self.live_feed.items[index];
+                            let enabled = match item.kind {
                                 LiveFeedKind::Follow => allow_follow,
                                 LiveFeedKind::Gift => allow_gift,
                                 LiveFeedKind::Share => allow_share,
                                 _ => false,
-                            })
-                            .cloned()
-                            .collect();
-                        for it in new_alerts {
-                            self.enqueue_alert_item(it);
+                            };
+                            if enabled {
+                                self.enqueue_alert_item(item.clone());
+                            }
                         }
                     }
                     if added > 0
@@ -1436,28 +1758,44 @@ impl StudioLiteApp {
                             );
                         }
                     }
-                } else if evt == "bridge.warn" && data["stage"] == "createVisual" {
-                    if let Some(layer) = self
-                        .profile
-                        .scenes
-                        .iter()
-                        .flat_map(|s| &s.layers)
-                        .find(|l| Some(l.id.as_str()) == data["layerId"].as_str())
+                } else if evt == "bridge.warn"
+                    && matches!(
+                        data["stage"].as_str(),
+                        Some("createVisual" | "browserSource")
+                    )
+                {
+                    if let Some(id) = data["layerId"].as_str()
+                        && let Some(layer) = self
+                            .profile
+                            .scenes
+                            .iter()
+                            .flat_map(|s| &s.layers)
+                            .find(|l| l.id == id)
                     {
-                        let hint = if layer.kind == LayerKind::Camera {
-                            data["message"]
-                                .as_str()
-                                .unwrap_or("Camera unavailable")
-                                .trim_start_matches("Error: ")
-                        } else {
-                            "Open Properties and select the source again."
-                        };
+                        self.browser_loading_layers.remove(id);
+                        let hint = data["message"]
+                            .as_str()
+                            .unwrap_or("Open Properties and select the source again.")
+                            .trim_start_matches("Error: ");
                         self.error_banner = Some(format!("Cannot capture {}: {hint}", layer.name));
+                    }
+                } else if evt == "browser.bounds" {
+                    if let Some(id) = data["layerId"].as_str()
+                        && let Ok([left, top, right, bottom]) =
+                            <[f32; 4] as serde::Deserialize>::deserialize(&data["bounds"])
+                    {
+                        self.browser_bounds.insert(
+                            id.to_owned(),
+                            Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom)),
+                        );
                     }
                 } else if evt == "browser.status" {
                     let layer_id = data["layerId"].as_str().unwrap_or("").trim();
                     let st = data["state"].as_str().unwrap_or("");
                     if !layer_id.is_empty() {
+                        if matches!(st, "loading" | "closed" | "error") {
+                            self.browser_bounds.remove(layer_id);
+                        }
                         if st == "loading" {
                             self.browser_loading_layers
                                 .insert(layer_id.to_string(), Instant::now());
@@ -1465,7 +1803,7 @@ impl StudioLiteApp {
                             self.browser_loading_layers.remove(layer_id);
                         }
                     }
-                } else if evt == "im.status" {
+                } else if evt == "im.status" && self.is_live {
                     let st = data["state"].as_str().unwrap_or("");
                     self.live_feed.connected = st == "connected";
                     if let Some(tr) = data["transport"].as_str() {
@@ -1478,10 +1816,7 @@ impl StudioLiteApp {
                     if !layer_id.is_empty() && sw >= 16.0 && sh >= 16.0 {
                         let cw = self.profile.width as f32;
                         let ch = self.profile.height as f32;
-                        let scene_idx = self
-                            .profile
-                            .active_scene_idx
-                            .min(self.profile.scenes.len().saturating_sub(1));
+                        let scene_idx = self.program_scene_idx_safe();
                         let mut changed_layer: Option<(ObsLayer, bool)> = None;
                         if let Some(scene) = self.profile.scenes.get_mut(scene_idx)
                             && let Some(layer) = scene.layers.iter_mut().find(|l| l.id == layer_id)
@@ -1501,6 +1836,24 @@ impl StudioLiteApp {
                     }
                 }
             }
+            // Drain final host control notices before releasing a broken bridge.
+            if bridge_lost || sdk_lost {
+                self.output_disconnected(bridge_lost);
+            }
+        }
+
+        // Sync and auto-fit messages can invalidate a frame during this UI pass.
+        let (preview, program) = self
+            .preview_worker
+            .take_frames(self.preview_scene_gen, self.program_scene_gen);
+        if let Some(image) = preview {
+            if self.scene_synced_once {
+                self.preview_frames_after_sync = self.preview_frames_after_sync.saturating_add(1);
+            }
+            self.show_preview_frame(ctx, image);
+        }
+        if let Some(image) = program {
+            self.show_program_frame(ctx, image);
         }
     }
 
@@ -1515,16 +1868,6 @@ impl StudioLiteApp {
                     json!({ "roomId": room_id }),
                     Duration::from_secs(10),
                 );
-            });
-        }
-    }
-
-    pub(super) fn stop_live_im_feed(&mut self) {
-        self.live_feed.connected = false;
-        self.live_feed.transport.clear();
-        if let Some(client) = self.bridge.clone() {
-            thread::spawn(move || {
-                let _ = client.call("im.stop", json!({}), Duration::from_secs(5));
             });
         }
     }
@@ -1573,6 +1916,20 @@ impl StudioLiteApp {
         });
     }
 
+    fn selection_uv(&self, layer: &ObsLayer) -> Rect {
+        if layer.kind != LayerKind::Browser {
+            return FULL_VIEWPORT;
+        }
+        if let Some(drag) = &self.active_drag
+            && drag.layer_id == layer.id
+        {
+            return drag.hit_uv;
+        }
+        self.browser_bounds
+            .get(&layer.id)
+            .map_or(FULL_VIEWPORT, |&b| browser_hit_uv(layer, b))
+    }
+
     pub(super) fn ui_central_obs_stage(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(
@@ -1610,6 +1967,14 @@ impl StudioLiteApp {
                             });
                         });
                     ui.add_space(6.0);
+                }
+
+                if self.mediasdk_ready && let Some(window) = self.waiting_windows.first() {
+                    let name = window["name"].as_str().unwrap_or("window");
+                    ui.add(egui::Label::new(RichText::new(format!(
+                        "Waiting for {name} — open the game or app to reconnect, or select a window in Properties."
+                    )).color(STATE_AMBER).size(12.0)).truncate());
+                    ui.add_space(4.0);
                 }
 
                 let total_avail = ui.available_rect_before_wrap();
@@ -1710,18 +2075,10 @@ impl StudioLiteApp {
                 if self.profile.preview_enabled
                     && !self.preview_paused_by_eco
                     && !self.studio_mode
-                    && let Some(tr) = &mut self.active_transition
+                    && let Some(tr) = &self.active_transition
                     && !tr.target_program
                 {
-                    if tr.started_at.is_none()
-                        && tr.created_at.elapsed() >= Duration::from_millis(90)
-                    {
-                        tr.started_at = Some(Instant::now());
-                    }
-                    let dur = (tr.duration_ms.max(50) as f32) / 1000.0;
-                    let raw_t = tr
-                        .started_at
-                        .map_or(0.0, |t0| (t0.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0));
+                    let raw_t = tr.progress(Instant::now());
                     if raw_t < 1.0 {
                         let comp = compute_transition_composite(
                             stage_rect,
@@ -1742,7 +2099,7 @@ impl StudioLiteApp {
                             to_tex,
                             comp,
                         );
-                        ui.ctx().request_repaint();
+                        tr.request_next_frame(ui.ctx());
                         normal_transition_drawn = true;
                     } else {
                         clear_normal_transition = true;
@@ -1898,18 +2255,10 @@ impl StudioLiteApp {
                         .all(|l| !l.visible || !l.kind.is_visual_renderable());
                     let mut prog_transition_drawn = false;
                     let mut clear_prog_transition = false;
-                    if let Some(tr) = &mut self.active_transition
+                    if let Some(tr) = &self.active_transition
                         && tr.target_program
                     {
-                        if tr.started_at.is_none()
-                            && tr.created_at.elapsed() >= Duration::from_millis(90)
-                        {
-                            tr.started_at = Some(Instant::now());
-                        }
-                        let dur = (tr.duration_ms.max(50) as f32) / 1000.0;
-                        let raw_t = tr
-                            .started_at
-                            .map_or(0.0, |t0| (t0.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0));
+                        let raw_t = tr.progress(Instant::now());
                         if raw_t < 1.0 {
                             let comp = compute_transition_composite(
                                 prog_stage,
@@ -1930,7 +2279,7 @@ impl StudioLiteApp {
                                 to_tex,
                                 comp,
                             );
-                            ui.ctx().request_repaint();
+                            tr.request_next_frame(ui.ctx());
                             prog_transition_drawn = true;
                         } else {
                             clear_prog_transition = true;
@@ -1941,10 +2290,7 @@ impl StudioLiteApp {
                     }
                     if !prog_transition_drawn
                         && !prog_stage_empty
-                        && let Some(tex) = self
-                            .program_preview_texture
-                            .as_ref()
-                            .or(self.preview_texture.as_ref())
+                        && let Some(tex) = self.program_preview_texture.as_ref()
                     {
                         painter.image(
                             tex.id(),
@@ -2006,6 +2352,9 @@ impl StudioLiteApp {
 
                 let scale_x = stage_rect.width() / cw.max(1.0);
                 let scale_y = stage_rect.height() / ch.max(1.0);
+                let on_screen = |bounds: Rect| canvas_to_screen_rect(
+                    stage_rect, cw, ch, bounds.left(), bounds.top(), bounds.width(), bounds.height(),
+                );
 
                 if !stage_empty
                     && (vp_resp.clicked() || vp_resp.secondary_clicked())
@@ -2016,16 +2365,9 @@ impl StudioLiteApp {
                         if !layer.visible {
                             continue;
                         }
-                        let lr = canvas_to_screen_rect(
-                            stage_rect,
-                            cw,
-                            ch,
-                            layer.x,
-                            layer.y,
-                            layer.width,
-                            layer.height,
-                        );
-                        if lr.contains(pos) {
+                        let uv = self.selection_uv(layer);
+ let lr = on_screen(selection_rect(layer, uv));
+                        if uv.is_positive() && lr.contains(pos) {
                             picked = Some(layer.id.clone());
                             break;
                         }
@@ -2035,7 +2377,7 @@ impl StudioLiteApp {
 
                 if !stage_empty
                     && vp_resp.drag_started()
-                    && let Some(pos) = vp_resp.interact_pointer_pos()
+                    && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or_else(|| vp_resp.interact_pointer_pos())
                 {
                     let mut started_drag = None;
                     if let Some(sel_id) = &self.selected_layer_id
@@ -2045,19 +2387,12 @@ impl StudioLiteApp {
                             .iter()
                             .find(|l| &l.id == sel_id && l.visible)
                     {
-                        let lr = canvas_to_screen_rect(
-                            stage_rect,
-                            cw,
-                            ch,
-                            sel_layer.x,
-                            sel_layer.y,
-                            sel_layer.width,
-                            sel_layer.height,
-                        );
-                        if let Some(handle) = hit_test_handles(lr, pos, 9.0)
+                        let uv = self.selection_uv(sel_layer);
+ let lr = on_screen(selection_rect(sel_layer, uv));
+                        if uv.is_positive() && let Some(handle) = hit_test_handles(lr, pos, 9.0)
                             && sel_layer.allows_drag(handle)
                         {
-                            started_drag = Some((sel_layer.id.clone(), handle));
+                            started_drag = Some((sel_layer.id.clone(), handle, uv));
                         }
                     }
 
@@ -2066,23 +2401,16 @@ impl StudioLiteApp {
                             if !layer.visible || layer.locked {
                                 continue;
                             }
-                            let lr = canvas_to_screen_rect(
-                                stage_rect,
-                                cw,
-                                ch,
-                                layer.x,
-                                layer.y,
-                                layer.width,
-                                layer.height,
-                            );
-                            if let Some(handle) = hit_test_handles(lr, pos, 9.0) {
-                                started_drag = Some((layer.id.clone(), handle));
+                            let uv = self.selection_uv(layer);
+ let lr = on_screen(selection_rect(layer, uv));
+                            if uv.is_positive() && let Some(handle) = hit_test_handles(lr, pos, 9.0) {
+                                started_drag = Some((layer.id.clone(), handle, uv));
                                 break;
                             }
                         }
                     }
 
-                    if let Some((layer_id, handle)) = started_drag {
+                    if let Some((layer_id, handle, hit_uv)) = started_drag {
                         let raw_layer = self
                             .active_scene()
                             .layers
@@ -2091,13 +2419,8 @@ impl StudioLiteApp {
                             .cloned();
                         if let Some(raw_layer) = raw_layer {
                             self.pending_auto_frame_layers.remove(&layer_id);
-                            self.selected_layer_id = Some(layer_id.clone());
-                            self.active_drag = Some(ActiveCanvasDrag {
-                                layer_id,
-                                handle,
-                                last_bridge_push: Instant::now(),
-                                raw_layer,
-                            });
+                            self.selected_layer_id = Some(layer_id);
+                            self.active_drag = Some(ActiveCanvasDrag::start(raw_layer, handle, hit_uv));
                         }
                     }
                 }
@@ -2121,7 +2444,6 @@ impl StudioLiteApp {
 
                         let mut updated_clone = None;
                         let mut guides = SnapGuides::default();
-                        let raw = &mut drag_state.raw_layer;
                         if let Some(l) = self
                             .profile
                             .scenes
@@ -2129,7 +2451,7 @@ impl StudioLiteApp {
                             .and_then(|s| s.layers.iter_mut().find(|l| l.id == target_id))
                             && l.allows_drag(handle)
                         {
-                            guides = apply_drag_step(raw, l, handle, delta_canvas, cw, ch, 12.0);
+                            guides = drag_selection(drag_state, l, delta_canvas, cw, ch);
                             updated_clone = Some(l.clone());
                         }
                         self.snap_guides = guides;
@@ -2160,17 +2482,11 @@ impl StudioLiteApp {
                     if !layer.visible {
                         continue;
                     }
-                    let lr = canvas_to_screen_rect(
-                        stage_rect,
-                        cw,
-                        ch,
-                        layer.x,
-                        layer.y,
-                        layer.width,
-                        layer.height,
-                    );
-                    let is_selected = self.selected_layer_id.as_deref() == Some(layer.id.as_str());
-                    if is_selected {
+                    if self.selected_layer_id.as_deref() == Some(layer.id.as_str()) {
+                        let uv = self.selection_uv(layer);
+                        if !uv.is_positive() { continue; }
+                        let bounds = selection_rect(layer, uv);
+                        let lr = on_screen(bounds);
                         let box_col = if layer.locked {
                             STATE_AMBER
                         } else {
@@ -2199,8 +2515,8 @@ impl StudioLiteApp {
                         let tag = format!(
                             "{}  {:.0}x{:.0}",
                             layer_display_name(&layer.name),
-                            layer.width,
-                            layer.height
+                            bounds.width(),
+                            bounds.height()
                         );
                         let galley =
                             painter.layout_no_wrap(tag, FontId::proportional(11.0), TEXT_PRIMARY);
@@ -2579,6 +2895,147 @@ impl StudioLiteApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_selection_tracks_alerts_without_cropping_the_next_one() {
+        let mut layer = ObsLayer {
+            kind: LayerKind::Browser,
+            width: 800.0,
+            height: 600.0,
+            source_width: 1600.0,
+            source_height: 1200.0,
+            x: 100.0,
+            y: 40.0,
+            ..Default::default()
+        };
+        let alert = Rect::from_min_max(Pos2::new(0.25, 0.0), Pos2::new(0.75, 0.25));
+        let uv = browser_hit_uv(&layer, alert);
+        let box_rect = selection_rect(&layer, uv);
+        assert_eq!(
+            box_rect,
+            Rect::from_min_max(Pos2::new(300.0, 40.0), Pos2::new(700.0, 190.0))
+        );
+        assert_eq!(
+            hit_test_handles(box_rect, Pos2::new(350.0, 350.0), 9.0),
+            None
+        );
+        assert_eq!(
+            hit_test_handles(box_rect, box_rect.center(), 9.0),
+            Some(DragHandle::MoveInside)
+        );
+        let mut drag = ActiveCanvasDrag::start(layer.clone(), DragHandle::BottomRight, uv);
+        drag_selection(&mut drag, &mut layer, Vec2::new(80.0, 30.0), 1280.0, 720.0);
+        let resized = selection_rect(&layer, uv);
+        assert_eq!(resized.min, box_rect.min);
+        assert_eq!(resized.max, Pos2::new(780.0, 220.0));
+        assert_eq!(
+            (layer.source_width, layer.source_height, layer.crop_bottom),
+            (1600.0, 1200.0, 0.0)
+        );
+        let mut drag = ActiveCanvasDrag::start(layer.clone(), DragHandle::MoveInside, uv);
+        drag_selection(
+            &mut drag,
+            &mut layer,
+            Vec2::new(-297.0, 55.0),
+            1280.0,
+            720.0,
+        );
+        assert_eq!(selection_rect(&layer, uv).min, Pos2::new(0.0, 95.0));
+        let small = Rect::from_min_max(Pos2::new(0.5, 0.5), Pos2::new(0.75, 0.625));
+        let next = selection_rect(&layer, browser_hit_uv(&layer, small));
+        assert_eq!(next.min, Pos2::new(240.0, 455.0));
+        assert_eq!(next.size(), Vec2::new(240.0, 90.0));
+        assert!(!browser_hit_uv(&layer, Rect::from_min_max(Pos2::ZERO, Pos2::ZERO)).is_positive());
+        assert_eq!(browser_hit_uv(&layer, FULL_VIEWPORT), FULL_VIEWPORT);
+    }
+
+    #[test]
+    fn browser_selection_respects_manual_crop_and_flipped_video() {
+        let layer = ObsLayer {
+            kind: LayerKind::Browser,
+            source_width: 800.0,
+            source_height: 600.0,
+            crop_left: 200.0,
+            crop_right: 200.0,
+            crop_bottom: 300.0,
+            flip_h: true,
+            flip_v: true,
+            ..Default::default()
+        };
+        let alert = Rect::from_min_max(Pos2::new(0.125, 0.0), Pos2::new(0.5, 0.125));
+        assert_eq!(
+            browser_hit_uv(&layer, alert),
+            Rect::from_min_max(Pos2::new(0.5, 0.75), Pos2::new(1.0, 1.0))
+        );
+        let outside = Rect::from_min_max(Pos2::new(0.0, 0.625), Pos2::new(1.0, 1.0));
+        assert!(!browser_hit_uv(&layer, outside).is_positive());
+    }
+
+    #[test]
+    fn cold_scene_waits_for_upload_but_an_unavailable_source_does_not_stick() {
+        let start = Instant::now();
+        let mut fade = ActiveTransitionAnim {
+            kind: SceneTransitionKind::Fade,
+            duration_ms: 500,
+            direction: 0,
+            color: [0; 4],
+            target_program: true,
+            from_texture: None,
+            created_at: start,
+            started_at: None,
+        };
+        let ready = start + Duration::from_secs(2);
+        assert_eq!(fade.progress(ready), 0.0);
+        assert_eq!(fade.progress(start + Duration::from_secs(10)), 1.0);
+        fade.started_at = Some(ready);
+        assert_eq!(fade.progress(ready + Duration::from_millis(250)), 0.5);
+    }
+
+    #[test]
+    fn consecutive_frames_reuse_storage_but_orientation_changes_resize_it() {
+        let ctx = egui::Context::default();
+        let mut slot = None;
+        for (size, expected_pos) in [
+            ([16, 9], None),
+            ([16, 9], Some([0, 0])),
+            ([9, 16], None),
+            ([9, 16], Some([0, 0])),
+        ] {
+            upload_frame(
+                &ctx,
+                &mut slot,
+                "preview",
+                Arc::new(ColorImage::new(size, Color32::BLUE)),
+                TextureOptions::LINEAR,
+            );
+            let texture = slot.as_ref().unwrap();
+            assert_eq!(texture.size(), size);
+            let delta = ctx.tex_manager().write().take_delta();
+            let (_, update) = delta
+                .set
+                .iter()
+                .find(|(id, _)| *id == texture.id())
+                .unwrap();
+            assert_eq!(update.pos, expected_pos);
+        }
+    }
+
+    #[test]
+    fn alert_batch_survives_feed_eviction_without_replaying_previous_alerts() {
+        let mut feed = LiveFeedState::default();
+        for _ in 0..crate::obs_model::MAX_LIVE_FEED_ITEMS {
+            feed.push_host_chat("Host", "", "chat");
+        }
+        for (id, kind) in [("a", "follow"), ("b", "gift"), ("c", "share")] {
+            let added = feed.ingest_im_events(
+                &json!({"events": [{"kind": kind, "msgId": id}, {"kind": "ignored"}]}),
+                "",
+            );
+            let mut batch = appended_feed_items(&feed, added);
+            assert_eq!(feed.items[batch.next().unwrap()].id, id);
+            assert_eq!(batch.next(), None);
+        }
+    }
 
     #[test]
     fn friendly_user_error_redacts_internal_pipes_and_os_error_codes() {
