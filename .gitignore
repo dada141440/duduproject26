@@ -1,4 +1,11 @@
 /target/
+/.claude/
+/.vscode/
+/.idea/
+*.log
+check-log.txt
+clippy-log.txt
+test-log.txt
 /.runtime/
 /.userdata/
 /node_modules/
@@ -9,7 +16,6 @@
 /bridge/proto/mediasdk_proto.json
 /TikTok Studio Lite.lnk
 /TikTok LIVE Studio Lite.lnk
-*.log
 /parfaitlog/
-__pycache__/
+/__pycache__/
 *.pyc
