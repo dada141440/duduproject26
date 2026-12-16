@@ -478,6 +478,7 @@ impl StudioLiteApp {
         let mut rename_start = None;
         let mut rename_done = None;
         let mut duplicate_idx = None;
+        let mut export_scene_id: Option<String> = None;
         let mut remove_idx = None;
         let mut move_dir: Option<(usize, isize)> = None;
         let scene_count = self.profile.scenes.len();
@@ -559,6 +560,10 @@ impl StudioLiteApp {
                             duplicate_idx = Some(idx);
                             ui.close_menu();
                         }
+                        if ui.button("Export Scene...").clicked() {
+                            export_scene_id = Some(scene.id.clone());
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if ui
                             .add_enabled(idx > 0, egui::Button::new("Move Up"))
@@ -606,6 +611,9 @@ impl StudioLiteApp {
         }
         if let Some(idx) = duplicate_idx {
             self.duplicate_scene(idx);
+        }
+        if let Some(sid) = export_scene_id {
+            self.open_scene_export_modal(Some(sid));
         }
         if let Some((idx, delta)) = move_dir {
             self.move_scene(idx, (idx as isize + delta) as usize);
@@ -680,6 +688,7 @@ impl StudioLiteApp {
             self.move_scene(cur_idx, cur_idx + 1);
         }
         footer_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if ui.available_width() < 50.0 {
                 return;
             }
@@ -695,10 +704,29 @@ impl StudioLiteApp {
             .min_size(Vec2::new(50.0, 22.0));
             if ui
                 .add(obs_btn)
-                .on_hover_text("Import scenes (OBS Studio, Streamlabs, Studio Lite)")
+                .on_hover_text("Import scenes (OBS Studio, Streamlabs, Studio Lite .ttls / .json)")
                 .clicked()
             {
                 self.open_scene_import();
+            }
+            if ui.available_width() >= 52.0 {
+                let exp_btn = egui::Button::new(
+                    RichText::new("Export")
+                        .color(TEXT_SECONDARY)
+                        .size(10.5)
+                        .strong(),
+                )
+                .fill(BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
+                .corner_radius(CornerRadius::same(4))
+                .min_size(Vec2::new(50.0, 22.0));
+                if ui
+                    .add(exp_btn)
+                    .on_hover_text("Export scenes to portable bundle (.ttls) or JSON (.json)")
+                    .clicked()
+                {
+                    self.open_scene_export_modal(None);
+                }
             }
         });
     }
@@ -859,8 +887,28 @@ impl StudioLiteApp {
                             .browser_loading_layers
                             .get(&layer.id)
                             .is_some_and(|t| t.elapsed() < Duration::from_secs(8));
-                    let name_max_x = if browser_is_loading {
-                        (eye_rect.min.x - 58.0).max(x + 12.0)
+                    let mobile_cast_status_tag =
+                        if layer.kind == LayerKind::MobileCast && layer.visible {
+                            match self
+                                .mobile_cast_states
+                                .get(&layer.id)
+                                .map(|s| s.state.as_str())
+                            {
+                                Some("streaming") => None,
+                                Some("error") => Some("Error"),
+                                Some("connected" | "waiting_video") => Some("Connecting..."),
+                                _ => Some("Waiting..."),
+                            }
+                        } else {
+                            None
+                        };
+                    let row_status_tag = if browser_is_loading {
+                        Some("Loading...")
+                    } else {
+                        mobile_cast_status_tag
+                    };
+                    let name_max_x = if row_status_tag.is_some() {
+                        (eye_rect.min.x - 64.0).max(x + 12.0)
                     } else {
                         (eye_rect.min.x - 4.0).max(x + 12.0)
                     };
@@ -885,14 +933,16 @@ impl StudioLiteApp {
                         galley,
                         name_col,
                     );
-                    if browser_is_loading {
-                        let load_col = if is_sel {
+                    if let Some(tag) = row_status_tag {
+                        let load_col = if tag == "Error" {
+                            STATE_RED
+                        } else if is_sel {
                             Color32::from_rgba_unmultiplied(255, 255, 255, 200)
                         } else {
                             TEXT_MUTED
                         };
                         let load_galley = ui.painter().layout_no_wrap(
-                            "Loading...".to_string(),
+                            tag.to_string(),
                             FontId::proportional(10.0),
                             load_col,
                         );

@@ -3,27 +3,29 @@ use crate::obs_icons::{
 };
 use crate::obs_model::{
     AudioCandidate, AudioChannelKind, AudioFilterClipboard, AudioMixerLayout, BoostCard,
-    BrowserContentBounds, CanvasZoomMode, DEFAULT_AUDIO_DEVICE_ID, DragHandle, FeedCssPreset,
-    GameTag, HardwareCatalog, HotkeyAction, HotkeyBinding, HotkeyMap, LayerKind, LinkHealth,
-    LiveFeedFilter, LiveFeedItem, LiveFeedKind, LiveFeedState, ObsAudioChannel, ObsCollectionFile,
-    ObsLayer, ObsProfile, ObsScene, RuntimeCadence, RuntimePowerInput, SceneTransitionKind,
-    SnapGuides, SourceCandidate, StreamSyncAction, StreamSyncMonitor, SyncedLayerInfo,
-    TransitionComposite, TransitionLayerDraw, UndoHistory, VisualFilterConfig, VisualFilterKind,
-    app_target_from_audio_payload, app_target_from_source_payload, apply_browser_auto_fit_bounds,
-    apply_drag_step, apply_runtime_layer_resize, apply_synced_layer_sizes, boost_use_blocker,
-    browser_auto_fit_enabled, browser_frame_latest_path, build_create_room_params,
-    canvas_to_screen_rect, compile_feed_theme_css, compute_runtime_cadence,
-    compute_transition_composite, compute_zoomed_stage_rect, decode_base64_bytes,
-    default_browser_source_dimensions, default_initial_audio_channels, detect_alert_sound_kind,
-    discover_obs_scene_collections, display_slot_to_layer_index, duplicate_layer,
-    effective_preview_target_size, egui_key_to_token, filter_game_tags, flatten_scene_layers,
-    format_boost_duration, format_boost_expiry, format_compact_count, go_live_blocker,
-    handle_positions, hit_test_handles, is_live_stream_genuinely_stressed, layer_display_name,
-    linear_gain_to_db_label, link_health, match_game_tag, migrate_audio_defaults, move_item,
-    nudge_layer, parse_boost_cards, parse_game_tags, parse_hardware_catalog, parse_json_i64,
-    parse_json_id, parse_scene_collection_with_assets, parse_synced_layers,
+    BrowserContentBounds, CanvasZoomMode, DEFAULT_AUDIO_DEVICE_ID, DEFAULT_MIC_ANS_OPTION,
+    DragHandle, FeedCssPreset, GameTag, HardwareCatalog, HotkeyAction, HotkeyBinding, HotkeyMap,
+    LayerKind, LinkHealth, LiveFeedFilter, LiveFeedItem, LiveFeedKind, LiveFeedState,
+    ObsAudioChannel, ObsCollectionFile, ObsLayer, ObsProfile, ObsScene, RuntimeCadence,
+    RuntimePowerInput, SceneExportFormat, SceneExportOptions, SceneExportSummary,
+    SceneTransitionKind, SnapGuides, SourceCandidate, StreamSyncAction, StreamSyncMonitor,
+    SyncedLayerInfo, TransitionComposite, TransitionLayerDraw, UndoHistory, VisualFilterConfig,
+    VisualFilterKind, app_target_from_audio_payload, app_target_from_source_payload,
+    apply_browser_auto_fit_bounds, apply_drag_step, apply_runtime_layer_resize,
+    apply_synced_layer_sizes, boost_use_blocker, browser_auto_fit_enabled,
+    browser_frame_latest_path, build_create_room_params, canvas_to_screen_rect,
+    compile_feed_theme_css, compute_runtime_cadence, compute_transition_composite,
+    compute_zoomed_stage_rect, decode_base64_bytes, default_browser_source_dimensions,
+    default_initial_audio_channels, detect_alert_sound_kind, discover_obs_scene_collections,
+    display_slot_to_layer_index, duplicate_layer, effective_preview_target_size, egui_key_to_token,
+    filter_game_tags, flatten_scene_layers, format_boost_duration, format_boost_expiry,
+    format_compact_count, go_live_blocker, handle_positions, hit_test_handles,
+    is_live_stream_genuinely_stressed, layer_display_name, linear_gain_to_db_label, link_health,
+    match_game_tag, migrate_audio_defaults, monitor_device_looks_virtual, move_item, nudge_layer,
+    parse_boost_cards, parse_game_tags, parse_hardware_catalog, parse_json_i64, parse_json_id,
+    parse_scene_collection_with_assets, parse_synced_layers,
     reset_layer_crop_preserving_visual_position, resolve_audio_channel_device_label,
-    resolve_streamlabs_manifest_name,
+    resolve_monitor_device_label, resolve_streamlabs_manifest_name, summarize_scene_export,
 };
 use crate::obs_widgets::{
     AddSourceChoice, AudioMenuAction, OBS_BLUE_ACCENT, OBS_BLUE_SELECTED, audio_dots_menu_items,
@@ -36,8 +38,8 @@ use crate::source_render::{
     render_transparent_alert_png,
 };
 use crate::win_preview::{
-    OfficialBrandIcon, OwnedWin32WindowIcons, POPOUT_COLORKEY_RGB, PreviewImageCache,
-    WinMultimediaTimerGuard, apply_window_transparency_titled, augment_catalog_with_win32_windows,
+    OfficialBrandIcon, OwnedWin32WindowIcons, PreviewImageCache, WinMultimediaTimerGuard,
+    apply_window_transparency_titled, augment_catalog_with_win32_windows,
     compose_local_obs_preview, decode_avatar_bytes_to_color_image,
     decode_image_bytes_to_color_image, disable_current_process_eco_qos,
     load_image_file_to_color_image, load_official_tiktok_icon, optimize_media_child_processes,
@@ -67,9 +69,10 @@ use studio_core::bridge_client::{
     validate_runtime_version,
 };
 use studio_core::engine_updater::{
-    EngineDownloadProgress, EngineReleaseInfo, EngineUpdateCheck, check_latest_tiktok_engine,
+    EngineDownloadProgress, EngineReleaseInfo, EngineUpdateCheck, MobileCastFirewallStatus,
+    check_latest_tiktok_engine, check_mobile_cast_firewall_status,
     ensure_windows_start_menu_shortcut, install_mobile_casting_from_cdn,
-    install_or_update_engine_from_cdn, is_mobile_casting_installed,
+    install_or_update_engine_from_cdn, is_mobile_casting_installed, repair_mobile_cast_firewall,
     run_mobile_cast_usb_driver_once, suppress_mobile_cast_auto_uac, uninstall_mobile_casting,
 };
 use studio_core::runtime_guard::check_no_conflicting_tiktok_studio;
@@ -187,16 +190,36 @@ impl eframe::App for StudioLiteApp {
             let vp = i.viewport();
             (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
         });
+        if minimized && !self.is_live && !self.is_recording {
+            self._win_timer_guard = None;
+        } else if self._win_timer_guard.is_none() {
+            self._win_timer_guard = Some(WinMultimediaTimerGuard::acquire_1ms());
+        }
+        let fullscreen_game_foreground = if !focused && !minimized {
+            match self.last_fullscreen_probe {
+                Some((at, cached)) if at.elapsed() < Duration::from_millis(500) => cached,
+                _ => {
+                    let probed = crate::win_preview::foreground_fullscreen_other_process();
+                    self.last_fullscreen_probe = Some((Instant::now(), probed));
+                    probed
+                }
+            }
+        } else {
+            self.last_fullscreen_probe = None;
+            false
+        };
         let has_visible_layers = self.active_scene().layers.iter().any(|l| l.visible)
             || (self.studio_mode
                 && self.profile.scenes[self.program_scene_idx_safe()]
                     .layers
                     .iter()
                     .any(|l| l.visible));
+        let live_feed_popped_out = self.live_feed_popped_out && self.profile.show_live_feed;
         let cadence = compute_runtime_cadence(RuntimePowerInput {
             minimized,
             focused,
             low_power_preview: self.profile.low_power_preview,
+            live_feed_popped_out,
             portrait: self.profile.height > self.profile.width,
             under_load: self.preview_worker.memory_constrained()
                 || (self.is_live && Instant::now() < self.preview_load_until),
@@ -206,9 +229,7 @@ impl eframe::App for StudioLiteApp {
             is_live: self.is_live,
             is_recording: self.is_recording,
             eco_mode: self.profile.eco_mode,
-            fullscreen_game_foreground: !focused
-                && !minimized
-                && crate::win_preview::foreground_fullscreen_other_process(),
+            fullscreen_game_foreground,
             busy_or_polling: self.qr_token.is_some()
                 || self.busy_label.is_some()
                 || self.live_chat_sending
@@ -222,7 +243,26 @@ impl eframe::App for StudioLiteApp {
         // Only the editor needs browser hit-test readbacks. The native capture
         // and encoder clocks are independent of this hint.
         if let Some(client) = &self.bridge {
-            let interval = if cadence.preview_interval_ms.is_none() {
+            let active_idx = self.profile.active_scene_idx;
+            let prog_idx = self.program_scene_idx_safe();
+            let mut has_visible_browser = false;
+            let mut has_auto_fit_browser = false;
+            for idx in [active_idx, prog_idx] {
+                if let Some(sc) = self.profile.scenes.get(idx) {
+                    for l in &sc.layers {
+                        if l.visible && l.kind == LayerKind::Browser {
+                            has_visible_browser = true;
+                            if crate::obs_model::browser_auto_fit_enabled(l) {
+                                has_auto_fit_browser = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let interval = if cadence.preview_interval_ms.is_none()
+                || !has_visible_browser
+                || (!focused && !has_auto_fit_browser)
+            {
                 0_u64
             } else if !focused {
                 1000
@@ -274,6 +314,11 @@ impl eframe::App for StudioLiteApp {
             ctx.request_repaint_after(Duration::from_millis(ms));
         }
         if minimized {
+            // Keep a popped-out Live Feed window alive and interactive while the main stage sleeps;
+            // omitting `show_viewport_immediate` would cause eframe to destroy the secondary viewport.
+            if self.live_feed_popped_out && self.profile.show_live_feed {
+                self.ui_live_feed_dock(ctx);
+            }
             // Do not recalculate a tiny physical stage or animate the hidden UI.
             // Windows sends a viewport event on restore, even without focus.
             self.history_tick(ctx);
@@ -320,7 +365,7 @@ impl eframe::App for StudioLiteApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.save_profile();
+        self.flush_profile_save();
         self.shutdown_outputs_and_bridge();
         if self.hub.restart
             && let Err(err) =

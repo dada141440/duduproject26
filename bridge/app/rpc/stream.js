@@ -302,17 +302,22 @@ module.exports = function createStreamRpcHandlers(ctx) {
 
     const { videoEncoders, audioEncoders } = await enumerateMediaEncoders();
 
+    const hwHints = {
+      cpuCount: os && typeof os.cpus === 'function' ? (os.cpus() || []).length : 0,
+      totalMemBytes: os && typeof os.totalmem === 'function' ? os.totalmem() : 0,
+    };
     const built = buildRecordStreamConfig({
       streamId: `rec_${Date.now()}`,
       outputPath,
       width: Number(params.width) || state.canvasWidth || 1920,
       height: Number(params.height) || state.canvasHeight || 1080,
       bitrateKbps: Number(params.bitrateKbps) || 8000,
-      audioBitrateKbps: Number(params.audioBitrateKbps) || 160,
+      audioBitrateKbps: Number(params.audioBitrateKbps) || 256,
       preferredVideoCodec: params.videoCodec || '',
-      preferredAudioCodec: params.audioCodec || 'FDK_AAC',
+      preferredAudioCodec: params.audioCodec || '',
       availableVideoEncoders: videoEncoders,
       availableAudioEncoders: audioEncoders,
+      hwHints,
     });
 
     await waitForActiveVisualTextures(300, 700).catch(() => {});
@@ -400,15 +405,20 @@ module.exports = function createStreamRpcHandlers(ctx) {
         `MediaSDK encoder plugins missing (audioEncoders=${audioEncoders.length}, videoEncoders=${videoEncoders.length})`
       );
     }
+    const hwHints = {
+      cpuCount: os && typeof os.cpus === 'function' ? (os.cpus() || []).length : 0,
+      totalMemBytes: os && typeof os.totalmem === 'function' ? os.totalmem() : 0,
+    };
     const resolvedAudioCodec = resolveAudioEncoder(
       audioEncoders,
       params.audioCodecName,
-      params.audioBitrateKbps || 160
+      params.audioBitrateKbps || 256
     );
     const resolvedVideoCodec = resolveVideoEncoder(
       videoEncoders,
       params.videoCodecName,
-      params.bitrateKbps || 6000
+      params.bitrateKbps || 6000,
+      hwHints
     );
     return {
       audioEncoders,
@@ -483,16 +493,17 @@ module.exports = function createStreamRpcHandlers(ctx) {
             isLyrax: false,
           }).catch(() => null);
           if (createdSilent && createdSilent.audioId) {
+            const capResp = await callMediaSdk('ls_audio.StartAudioCapture', {
+              audioId: createdSilent.audioId,
+            }).catch(() => null);
             state.audioChannelMap.set('__auto_silent_track1__', {
               audioId: createdSilent.audioId,
+              audioCaptureId: capResp && capResp.audioCaptureId ? String(capResp.audioCaptureId) : '',
               kind: inputType === 2 ? 'speaker' : 'mic',
               deviceId: String(fallbackDev.id),
               isLyrax: false,
             });
             state.activeAudioIds = Array.from(state.audioChannelMap.values()).map((v) => v.audioId);
-            await callMediaSdk('ls_audio.StartAudioCapture', {
-              audioId: createdSilent.audioId,
-            }).catch(() => {});
           }
         }
       } catch {}
@@ -520,7 +531,11 @@ module.exports = function createStreamRpcHandlers(ctx) {
     const requestedAudioBitrate =
       Number(params.audioBitrateKbps) ||
       Number(rawCfg.audioCodec && rawCfg.audioCodec.bitrate) ||
-      160;
+      256;
+    const hwHints = {
+      cpuCount: os && typeof os.cpus === 'function' ? (os.cpus() || []).length : 0,
+      totalMemBytes: os && typeof os.totalmem === 'function' ? os.totalmem() : 0,
+    };
 
     const resolvedAudio = resolveAudioEncoder(
       audioEncoders,
@@ -530,7 +545,8 @@ module.exports = function createStreamRpcHandlers(ctx) {
     const resolvedVideo = resolveVideoEncoder(
       videoEncoders,
       requestedVideoName,
-      requestedVideoBitrate
+      requestedVideoBitrate,
+      hwHints
     );
 
     const streamCfg = normalizeStartStreamConfig(
@@ -578,7 +594,11 @@ module.exports = function createStreamRpcHandlers(ctx) {
     await checkAllDynamicVisualsForSizeChanges({ forceRefresh: true }).catch(() => {});
     requireMediaSdk();
     if (state.activeStreamId !== streamId) throw new Error('Stream start was cancelled.');
-    const waitTimeoutMs = Math.max(3000, Number(params.confirmTimeoutMs) || 12000);
+    const requestedConfirmMs = Number(params.confirmTimeoutMs);
+    const waitTimeoutMs =
+      Number.isFinite(requestedConfirmMs) && requestedConfirmMs > 0
+        ? Math.max(50, Math.round(requestedConfirmMs))
+        : 20000;
 
     let cleanupWait = () => {};
     let startPollLoop = () => {};
@@ -586,6 +606,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
       let settled = false;
       let notStreamingPolls = 0;
       let pollTimer = null;
+      let transportConnected = false;
 
       const finishOk = (reason) => {
         if (settled) return;
@@ -602,19 +623,20 @@ module.exports = function createStreamRpcHandlers(ctx) {
       };
 
       const timeoutTimer = setTimeout(() => {
-        finishErr(
-          new Error(
-            state.lastStreamError ||
-              'No outgoing video confirmed. Check the capture source and encoder, then try again.'
-          )
-        );
+        const fallbackMsg = transportConnected
+          ? 'No outgoing video confirmed. Check the capture source and encoder, then try again.'
+          : 'Could not connect to TikTok LIVE server. Check your internet connection and try again.';
+        finishErr(new Error(state.lastStreamError || fallbackMsg));
       }, waitTimeoutMs);
 
       const onStreamEvt = (evt, classified) => {
         if (evt && evt.streamId && String(evt.streamId) !== streamId) return;
+        if (classified.status === 'connected') {
+          transportConnected = true;
+        }
         // A successful handshake does not mean the encoder has sent a video frame.
         if (classified.status === 'error') {
-          finishErr(new Error(classified.errorMessage || 'MediaSDK stream start failed'));
+          finishErr(new Error(classified.errorMessage || 'Stream start failed.'));
         }
       };
 

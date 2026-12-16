@@ -194,7 +194,11 @@ impl StudioLiteApp {
                 device_id: cand.id,
                 device_payload: cand.payload,
                 target,
-                ans_option: 0,
+                ans_option: if cand.kind == AudioChannelKind::Mic {
+                    DEFAULT_MIC_ANS_OPTION
+                } else {
+                    0
+                },
                 agc_option: 1,
                 ..ObsAudioChannel::default()
             });
@@ -225,6 +229,12 @@ impl StudioLiteApp {
         let catalog_snap = self.catalog.clone();
 
         // Clean OBS Audio Device Properties layout (Ref Image 4)
+        let sys_mic_level = self
+            .system_mic_levels
+            .get(&edit_aid)
+            .copied()
+            .or(self.default_system_mic_level);
+
         show_studio_modal(
             ctx,
             "obs_edit_audio_modal",
@@ -321,6 +331,67 @@ impl StudioLiteApp {
                     }
                 });
 
+                if ch.kind == AudioChannelKind::Mic {
+                    ui.add_space(6.0);
+                    let ans_label = match ch.ans_option {
+                        1 => "Low",
+                        2 => "Medium",
+                        3 => "High",
+                        5 => "Auto",
+                        _ => "Off",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [lbl_w, 24.0],
+                            egui::Label::new(
+                                RichText::new("Anti-Noise").color(TEXT_SECONDARY).size(12.0),
+                            ),
+                        );
+                        egui::ComboBox::from_id_salt("edit_audio_ans_combo")
+                            .selected_text(ans_label)
+                            .width(ctrl_w)
+                            .show_ui(ui, |ui| {
+                                for (val, txt) in [
+                                    (0, "Off"),
+                                    (5, "Auto"),
+                                    (1, "Low"),
+                                    (2, "Medium"),
+                                    (3, "High"),
+                                ] {
+                                    if ui.selectable_value(&mut ch.ans_option, val, txt).changed() {
+                                        full_resync = true;
+                                        fast_update = Some(ch.clone());
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_space(6.0);
+                    if ui
+                        .checkbox(&mut ch.mono, "Downmix to Mono (center left-only mic)")
+                        .on_hover_text(
+                            "Recommended for single-channel / XLR / Voicemeeter microphones so audio plays equally in left and right ears.",
+                        )
+                        .changed()
+                    {
+                        fast_update = Some(ch.clone());
+                    }
+                    if let Some((pct, sys_muted)) = sys_mic_level
+                        && (sys_muted || pct < 20)
+                    {
+                        let warn_msg = if sys_muted {
+                            "Windows microphone is muted".to_string()
+                        } else {
+                            format!("Windows microphone volume is low ({pct}%)")
+                        };
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(warn_msg)
+                                .color(Color32::from_rgb(245, 195, 105))
+                                .size(11.5),
+                        );
+                    }
+                }
+
                 modal_footer_sep(ui, inner_w);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if modal_primary_button(ui, "OK", true).clicked() {
@@ -331,6 +402,9 @@ impl StudioLiteApp {
         );
 
         if full_resync {
+            if let Some(ch) = fast_update {
+                self.push_single_audio_channel(&ch);
+            }
             self.mark_scene_dirty();
         } else if let Some(ch) = fast_update {
             self.push_single_audio_channel(&ch);

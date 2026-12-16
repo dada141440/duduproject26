@@ -656,3 +656,291 @@ pub fn uninstall_mobile_casting(project_root: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Summary of Windows Defender Firewall inbound rules for the staged `MediaSDK_Server.exe`
+/// inspected through `INetFwPolicy2` (`HNetCfg.FwPolicy2`).
+///
+/// AirPlay (`mDNSResponderDLL.dll` + `acast.dll`) runs inside `MediaSDK_Server.exe`. Unlike WMI's
+/// `Get-NetFirewallApplicationFilter` (which misses per-session/merged rules when non-elevated),
+/// `HNetCfg.FwPolicy2` reads the real active policy and `CurrentProfileTypes` bitmask
+/// (`1 = Domain`, `2 = Private`, `4 = Public`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MobileCastFirewallStatus {
+    pub mediasdk_exe_exists: bool,
+    /// Active Windows Firewall profile bitmask (`1 | 2 | 4`) where inbound filtering is enabled
+    /// and default inbound action is Block.
+    pub required_profile_mask: u8,
+    /// Profile bitmask (`1 | 2 | 4`) covered by enabled inbound TCP + UDP Allow rules.
+    pub allowed_profile_mask: u8,
+    /// `true` if any active profile has an enabled inbound Block rule for `MediaSDK_Server.exe`.
+    pub has_block_rule: bool,
+    pub checked: bool,
+}
+
+impl MobileCastFirewallStatus {
+    pub fn active_profiles_allowed(&self) -> bool {
+        (self.allowed_profile_mask & self.required_profile_mask) == self.required_profile_mask
+    }
+
+    pub fn needs_repair(&self) -> bool {
+        self.checked
+            && self.mediasdk_exe_exists
+            && (self.has_block_rule || !self.active_profiles_allowed())
+    }
+}
+
+pub fn parse_firewall_check_output(stdout: &str) -> Option<(u8, u8, bool)> {
+    let line = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with("req="))?;
+    let mut req_mask = None;
+    let mut allow_mask = None;
+    let mut blocked = None;
+    for part in line.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            let val = v.trim();
+            match k.trim() {
+                "req" => {
+                    let parsed = val.parse::<u8>().ok().filter(|&m| m <= 7)?;
+                    req_mask = Some(parsed);
+                }
+                "allow" => {
+                    let parsed = val.parse::<u8>().ok().filter(|&m| m <= 7)?;
+                    allow_mask = Some(parsed);
+                }
+                "block" => {
+                    let flag = match val {
+                        "1" | "true" | "True" => true,
+                        "0" | "false" | "False" => false,
+                        _ => return None,
+                    };
+                    blocked = Some(flag);
+                }
+                _ => {}
+            }
+        }
+    }
+    Some((req_mask?, allow_mask?, blocked?))
+}
+
+pub fn encode_powershell_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len().saturating_mul(2));
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn staged_mediasdk_server_path(project_root: &Path) -> PathBuf {
+    project_root
+        .join(".runtime")
+        .join("resources")
+        .join("app")
+        .join("electron")
+        .join("sdk")
+        .join("lib")
+        .join("MediaSDK_Server.exe")
+}
+
+/// Read-only, non-elevated Windows Firewall inspection for the staged `MediaSDK_Server.exe`
+/// via `HNetCfg.FwPolicy2` (`INetFwPolicy2`).
+pub fn check_mobile_cast_firewall_status(project_root: &Path) -> MobileCastFirewallStatus {
+    let exe = staged_mediasdk_server_path(project_root);
+    if !exe.is_file() {
+        return MobileCastFirewallStatus {
+            mediasdk_exe_exists: false,
+            checked: true,
+            ..Default::default()
+        };
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let raw = canonical.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let esc = clean.replace('\'', "''");
+        let ps = format!(
+            "$ProgressPreference = 'SilentlyContinue'; \
+             $target = '{esc}'; \
+             $fw = New-Object -ComObject HNetCfg.FwPolicy2; \
+             $active = ([int]$fw.CurrentProfileTypes -band 7); \
+             $tcp = 0; $udp = 0; $blk = 0; \
+             foreach ($r in $fw.Rules) {{ \
+               if (-not $r.Enabled -or [int]$r.Direction -ne 1) {{ continue }} \
+               $raw = $r.ApplicationName; \
+               if (-not $raw) {{ continue }} \
+               $app = [Environment]::ExpandEnvironmentVariables($raw).Trim('\"'); \
+               if ($app -ine $target) {{ continue }} \
+               $pm = ([int]$r.Profiles -band 7); \
+               $pr = [int]$r.Protocol; \
+               $isTcp = ($pr -eq 6 -or $pr -eq 256); \
+               $isUdp = ($pr -eq 17 -or $pr -eq 256); \
+               if ([int]$r.Action -eq 0) {{ \
+                 if ($isTcp -or $isUdp) {{ $blk = ($blk -bor $pm) }} \
+               }} elseif ([int]$r.Action -eq 1) {{ \
+                 $portsOk = (-not $r.LocalPorts -or $r.LocalPorts -eq '*'); \
+                 if ($portsOk -and $isTcp) {{ $tcp = ($tcp -bor $pm) }} \
+                 if ($portsOk -and $isUdp) {{ $udp = ($udp -bor $pm) }} \
+               }} \
+             }} \
+             $req = 0; \
+             foreach ($b in @(1, 2, 4)) {{ \
+               if (($active -band $b) -ne 0) {{ \
+                 $en = $true; try {{ $en = [bool]$fw.FirewallEnabled($b) }} catch {{}} \
+                 $defAllow = $false; try {{ $defAllow = ([int]$fw.DefaultInboundAction($b) -eq 1) }} catch {{}} \
+                 if ($en -and -not $defAllow) {{ $req = ($req -bor $b) }} \
+               }} \
+             }} \
+             $checkMask = if ($active -ne 0) {{ $active }} else {{ 7 }}; \
+             $hasBlk = [int](($blk -band $checkMask) -ne 0); \
+             $allow = ($tcp -band $udp); \
+             Write-Output ('req=' + $req + ';allow=' + $allow + ';block=' + $hasBlk)"
+        );
+        let encoded = encode_powershell_utf16le_base64(&ps);
+        let mut cmd = Command::new(windows_powershell_exe());
+        crate::hide_console_window(&mut cmd);
+        let out = cmd
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+            .stdin(Stdio::null())
+            .output();
+        if let Ok(output) = out
+            && output.status.success()
+        {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some((required_profile_mask, allowed_profile_mask, has_block_rule)) =
+                parse_firewall_check_output(&text)
+            {
+                return MobileCastFirewallStatus {
+                    mediasdk_exe_exists: true,
+                    required_profile_mask,
+                    allowed_profile_mask,
+                    has_block_rule,
+                    checked: true,
+                };
+            }
+        }
+        MobileCastFirewallStatus {
+            mediasdk_exe_exists: true,
+            checked: false,
+            ..Default::default()
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        MobileCastFirewallStatus {
+            mediasdk_exe_exists: true,
+            checked: false,
+            ..Default::default()
+        }
+    }
+}
+
+/// On-demand elevated repair that removes inbound `Block` rules and adds all-profile
+/// (`Domain`, `Private`, `Public`) inbound TCP+UDP allow rules via `HNetCfg.FwPolicy2` for the
+/// Authenticode-verified staged `MediaSDK_Server.exe`.
+/// Must ONLY be invoked on an explicit user click (never automatically on startup).
+pub fn repair_mobile_cast_firewall(project_root: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = staged_mediasdk_server_path(project_root);
+        if !exe.is_file() {
+            return Err("Staged MediaSDK_Server.exe not found.".into());
+        }
+        let info = crate::authenticode::verify_file_authenticode(&exe)
+            .map_err(|e| format!("MediaSDK_Server.exe failed signature verification: {e}"))?;
+        if !crate::authenticode::is_trusted_engine_signer(&info.subject) {
+            return Err(format!(
+                "Refused firewall allow rule for untrusted publisher: '{}'",
+                info.subject
+            ));
+        }
+        let canonical = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let raw = canonical.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let esc = clean.replace('\'', "''");
+        let inner = format!(
+            "$ProgressPreference = 'SilentlyContinue'; \
+             $ErrorActionPreference = 'Stop'; \
+             $target = '{esc}'; \
+             $netsh = Join-Path $env:SystemRoot 'System32\\netsh.exe'; \
+             if (Test-Path -LiteralPath $netsh) {{ \
+               & $netsh advfirewall firewall delete rule name=all dir=in program=\"$target\" *> $null; \
+             }} \
+             $fw = New-Object -ComObject HNetCfg.FwPolicy2; \
+             $toRemove = @(); \
+             foreach ($r in $fw.Rules) {{ \
+               if ([int]$r.Direction -ne 1) {{ continue }} \
+               $rawApp = $r.ApplicationName; \
+               if (-not $rawApp) {{ continue }} \
+               $app = [Environment]::ExpandEnvironmentVariables($rawApp).Trim('\"'); \
+               if ($app -ieq $target -and ([int]$r.Action -eq 0 -or $r.Name -like 'TikTok LIVE Studio Lite (MediaSDK_Server*')) {{ \
+                 $toRemove += $r.Name; \
+               }} \
+             }} \
+             foreach ($n in $toRemove) {{ \
+               try {{ $fw.Rules.Remove($n) }} catch {{}} \
+             }} \
+             foreach ($pair in @(@('TCP', 6), @('UDP', 17))) {{ \
+               $rule = New-Object -ComObject HNetCfg.FwRule; \
+               $rule.Name = 'TikTok LIVE Studio Lite (MediaSDK_Server ' + $pair[0] + ')'; \
+               $rule.ApplicationName = $target; \
+               $rule.Protocol = [int]$pair[1]; \
+               $rule.Direction = 1; \
+               $rule.Action = 1; \
+               $rule.Profiles = 0x7fffffff; \
+               $rule.Enabled = $true; \
+               $fw.Rules.Add($rule); \
+             }}"
+        );
+        let inner_encoded = encode_powershell_utf16le_base64(&inner);
+        let ps_exe = windows_powershell_exe();
+        let ps_exe_esc = ps_exe.to_string_lossy().replace('\'', "''");
+        let launcher = format!(
+            "$ProgressPreference = 'SilentlyContinue'; \
+             $p = Start-Process -FilePath '{ps_exe_esc}' \
+               -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand','{inner_encoded}') \
+               -Verb RunAs -Wait -PassThru; \
+             if (-not $p -or $p.ExitCode -ne 0) {{ exit 1 }}"
+        );
+        let mut cmd = Command::new(&ps_exe);
+        crate::hide_console_window(&mut cmd);
+        let status = cmd
+            .args(["-NoProfile", "-NonInteractive", "-Command", &launcher])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("Failed launching elevated firewall update: {e}"))?;
+        if !status.success() {
+            return Err("Firewall permission cancelled.".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = project_root;
+        Err("Windows Firewall configuration is only supported on Windows.".into())
+    }
+}

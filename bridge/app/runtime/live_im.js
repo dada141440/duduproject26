@@ -61,7 +61,8 @@ function connectImWebSocket(wsUrl, extraHeaders, handlers) {
   let closed = false;
   let recvBuf = Buffer.alloc(0);
   let fragChunks = [];
-  const MAX_WS_PAYLOAD = 16 * 1024 * 1024;
+  let fragBytes = 0;
+  const MAX_WS_PAYLOAD = 4 * 1024 * 1024;
 
   const sock = isSecure
     ? tls.connect({ host, port, servername: host })
@@ -136,9 +137,16 @@ function connectImWebSocket(wsUrl, extraHeaders, handlers) {
       } else {
         payload = Buffer.from(payload);
       }
-      recvBuf = recvBuf.subarray(totalLen);
+      if (recvBuf.length === totalLen) {
+        recvBuf = Buffer.alloc(0);
+      } else {
+        const rem = recvBuf.subarray(totalLen);
+        recvBuf = rem.length <= 4096 && totalLen >= 16384 ? Buffer.from(rem) : rem;
+      }
 
       if (opcode === 0x8) {
+        fragChunks = [];
+        fragBytes = 0;
         finishClose(null);
         return;
       }
@@ -155,15 +163,25 @@ function connectImWebSocket(wsUrl, extraHeaders, handlers) {
       if (opcode === 0x1 || opcode === 0x2) {
         if (fin) {
           fragChunks = [];
+          fragBytes = 0;
           if (handlers.onMessage) handlers.onMessage(payload);
         } else {
           fragChunks = [payload];
+          fragBytes = payload.length;
         }
       } else if (opcode === 0x0) {
+        fragBytes += payload.length;
+        if (fragBytes > MAX_WS_PAYLOAD) {
+          fragChunks = [];
+          fragBytes = 0;
+          finishClose(new Error('WebSocket fragmented message exceeded max payload size'));
+          return;
+        }
         fragChunks.push(payload);
         if (fin) {
-          const full = Buffer.concat(fragChunks);
+          const full = Buffer.concat(fragChunks, fragBytes);
           fragChunks = [];
+          fragBytes = 0;
           if (handlers.onMessage) handlers.onMessage(full);
         }
       }

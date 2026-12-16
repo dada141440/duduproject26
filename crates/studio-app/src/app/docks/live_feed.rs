@@ -1,14 +1,11 @@
 use super::*;
+use crate::obs_model::canonical_avatar_key;
 
 use crate::obs_model::{FeedEventColors, LiveFeedStyle};
 use std::borrow::Cow;
 
 fn rgb([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
-}
-
-fn rgba([r, g, b, a]: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 fn event_colors<'a>(style: &'a LiveFeedStyle, item: &LiveFeedItem) -> &'a FeedEventColors {
@@ -228,32 +225,78 @@ fn paint_avatar(
     }
 }
 
+fn scale_alpha(alpha: u8, bg_alpha: u8) -> u8 {
+    ((alpha as u32 * bg_alpha as u32 + 127) / 255) as u8
+}
+
+fn text_contrast_shadow(fg: Color32, backing_alpha: u8) -> Option<Color32> {
+    if backing_alpha >= 210 {
+        return None;
+    }
+    let lum = (fg.r() as u32 * 299 + fg.g() as u32 * 587 + fg.b() as u32 * 114) / 1000;
+    let shadow_alpha = 255_u32.saturating_sub(backing_alpha as u32).clamp(150, 235) as u8;
+    if lum < 128 {
+        Some(Color32::from_rgba_unmultiplied(255, 255, 255, shadow_alpha))
+    } else {
+        Some(Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha))
+    }
+}
+
 fn paint_live_feed_row(
     ui: &mut egui::Ui,
     item: &LiveFeedItem,
     style: &LiveFeedStyle,
     avatar_tex: Option<&TextureHandle>,
+    bg_alpha: u8,
 ) {
     let row_w = ui.available_width();
     let theme = &style.card;
-    let body_fg = rgba(theme.card_text);
+    let body_fg = Color32::from_rgba_unmultiplied(
+        theme.card_text[0],
+        theme.card_text[1],
+        theme.card_text[2],
+        if bg_alpha < 255 {
+            255
+        } else {
+            theme.card_text[3]
+        },
+    );
     if item.kind == LiveFeedKind::System {
-        ui.add(
-            egui::Label::new(
-                RichText::new(&item.text)
-                    .color(body_fg)
-                    .size(theme.font_size),
-            )
-            .wrap(),
+        let mut sys_job = egui::text::LayoutJob::default();
+        sys_job.wrap.max_width = row_w.max(1.0);
+        sys_job.append(
+            &item.text,
+            0.0,
+            egui::TextFormat::simple(FontId::proportional(theme.font_size), body_fg),
         );
+        let sys_galley = ui.painter().layout_job(sys_job);
+        let (sys_rect, _) = ui.allocate_exact_size(
+            Vec2::new(row_w, sys_galley.size().y.max(14.0)),
+            Sense::hover(),
+        );
+        if ui.is_rect_visible(sys_rect) {
+            if let Some(shadow_col) = text_contrast_shadow(body_fg, bg_alpha) {
+                ui.painter().galley_with_override_text_color(
+                    sys_rect.min + Vec2::new(1.0, 1.0),
+                    Arc::clone(&sys_galley),
+                    shadow_col,
+                );
+            }
+            ui.painter().galley(sys_rect.min, sys_galley, body_fg);
+        }
         return;
     }
     let pal = event_colors(style, item);
-    let username_fg = style.username.map(rgba).unwrap_or(if style.ribbon {
-        Color32::WHITE
-    } else {
-        body_fg
-    });
+    let username_fg = style
+        .username
+        .map(|[r, g, b, a]| {
+            Color32::from_rgba_unmultiplied(r, g, b, if bg_alpha < 255 { 255 } else { a })
+        })
+        .unwrap_or(if style.ribbon {
+            Color32::WHITE
+        } else {
+            body_fg
+        });
     let av_size = style.avatar_size;
     let gap = if theme.avatar_brackets { 16.0 } else { 8.0 };
     let card_w = (row_w - av_size - gap).max(1.0);
@@ -324,18 +367,34 @@ fn paint_live_feed_row(
         Vec2::new(card_w, body_h),
     );
     let radius = CornerRadius::same(theme.corner_radius);
-    if theme.card_bg[3] != 0 {
-        painter.rect_filled(body_rect, radius, rgba(theme.card_bg));
+    let card_bg_alpha = scale_alpha(theme.card_bg[3], bg_alpha);
+    if card_bg_alpha != 0 {
+        painter.rect_filled(
+            body_rect,
+            radius,
+            Color32::from_rgba_unmultiplied(
+                theme.card_bg[0],
+                theme.card_bg[1],
+                theme.card_bg[2],
+                card_bg_alpha,
+            ),
+        );
     }
-    if border > 0.0 {
+    if border > 0.0 && bg_alpha > 0 {
+        let [fr, fg, fb] = pal.frame_outer;
         painter.rect_stroke(
             body_rect,
             radius,
-            Stroke::new(border, rgb(pal.frame_outer)),
+            Stroke::new(
+                border,
+                Color32::from_rgba_unmultiplied(fr, fg, fb, bg_alpha),
+            ),
             StrokeKind::Inside,
         );
     }
-    if theme.corner_bars {
+    if theme.corner_bars && bg_alpha > 0 {
+        let [cr, cg, cb] = pal.frame_corner_dark;
+        let corner_col = Color32::from_rgba_unmultiplied(cr, cg, cb, bg_alpha);
         let width = (card_w * 0.14).min(28.0);
         for x in [body_rect.left() + 2.5, body_rect.right() - width - 2.5] {
             painter.rect_filled(
@@ -344,19 +403,33 @@ fn paint_live_feed_row(
                     Vec2::new(width, 2.4),
                 ),
                 CornerRadius::ZERO,
-                rgb(pal.frame_corner_dark),
+                corner_col,
             );
         }
     }
     if let Some(color) = theme.inner_border {
-        painter.rect_stroke(
-            body_rect.shrink(inset),
-            CornerRadius::same(theme.corner_radius.saturating_sub(inset as u8)),
-            Stroke::new(1.0_f32, rgba(color)),
-            StrokeKind::Inside,
+        let inner_alpha = scale_alpha(color[3], bg_alpha);
+        if inner_alpha > 0 {
+            painter.rect_stroke(
+                body_rect.shrink(inset),
+                CornerRadius::same(theme.corner_radius.saturating_sub(inset as u8)),
+                Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(color[0], color[1], color[2], inner_alpha),
+                ),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    let text_pos = body_rect.min + Vec2::new(padding, text_top);
+    if let Some(shadow_col) = text_contrast_shadow(body_fg, bg_alpha.max(card_bg_alpha)) {
+        painter.galley_with_override_text_color(
+            text_pos + Vec2::new(1.0, 1.0),
+            Arc::clone(&text),
+            shadow_col,
         );
     }
-    painter.galley(body_rect.min + Vec2::new(padding, text_top), text, body_fg);
+    painter.galley(text_pos, text, body_fg);
     if !style.ribbon {
         return;
     }
@@ -471,25 +544,31 @@ fn paint_live_feed_row(
         Stroke::NONE,
     ));
     // Dark fold crease triangle under ribbon left corner
-    painter.add(egui::Shape::convex_polygon(
-        vec![
-            Pos2::new(ribbon_rect.min.x, ribbon_rect.max.y),
-            Pos2::new(ribbon_rect.min.x + 5.5, ribbon_rect.max.y),
-            Pos2::new(ribbon_rect.min.x + 5.5, ribbon_rect.max.y + 4.5),
-        ],
-        Color32::from_rgba_unmultiplied(8, 10, 14, 210),
-        Stroke::NONE,
-    ));
+    let crease_alpha = scale_alpha(210, bg_alpha);
+    if crease_alpha > 0 {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(ribbon_rect.min.x, ribbon_rect.max.y),
+                Pos2::new(ribbon_rect.min.x + 5.5, ribbon_rect.max.y),
+                Pos2::new(ribbon_rect.min.x + 5.5, ribbon_rect.max.y + 4.5),
+            ],
+            Color32::from_rgba_unmultiplied(8, 10, 14, crease_alpha),
+            Stroke::NONE,
+        ));
+    }
 
     // Drop shadow beneath ribbon onto card body
-    painter.rect_filled(
-        Rect::from_min_size(
-            Pos2::new(ribbon_rect.min.x + 1.0, ribbon_rect.max.y),
-            Vec2::new(ribbon_rect.width(), 2.2),
-        ),
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 85),
-    );
+    let ribbon_shadow_alpha = scale_alpha(85, bg_alpha);
+    if ribbon_shadow_alpha > 0 {
+        painter.rect_filled(
+            Rect::from_min_size(
+                Pos2::new(ribbon_rect.min.x + 1.0, ribbon_rect.max.y),
+                Vec2::new(ribbon_rect.width(), 2.2),
+            ),
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(0, 0, 0, ribbon_shadow_alpha),
+        );
+    }
 
     // 2-band shaded ribbon body (upper specular band + lower rich base)
     let split_y = ribbon_rect.min.y + ribbon_h * 0.48;
@@ -620,7 +699,7 @@ Use px, hex, rgb() or rgba(). Native styling only, not browser CSS.",
                     .corner_radius(4)
                     .show(ui, |ui| {
                         ui.set_width(width - 16.0);
-                        paint_live_feed_row(ui, &self.example, style, None);
+                        paint_live_feed_row(ui, &self.example, style, None, 255);
                     });
             }
             Err(msg) => {
@@ -708,9 +787,33 @@ impl StudioLiteApp {
                     self.live_feed_popped_out = false;
                     self.feed_css_editor = None;
                     self.live_feed_settings_open = false;
+                    self.live_feed_applied_topmost = None;
+                    self.live_feed_last_topmost_check = None;
                     self.live_feed_applied_transparency = None;
                     self.live_feed_popout_icon_applied = false;
+                    self.live_feed_popout_detached = false;
                     return;
+                }
+                if !self.live_feed_popout_detached {
+                    self.live_feed_popout_detached =
+                        crate::win_preview::detach_window_owner_titled(POPOUT_TITLE);
+                    self.live_feed_applied_topmost = None;
+                    self.live_feed_applied_transparency = None;
+                }
+                let need_topmost_sync = self.live_feed_applied_topmost
+                    != Some(self.live_feed_always_on_top)
+                    || (self.live_feed_always_on_top
+                        && self
+                            .live_feed_last_topmost_check
+                            .is_none_or(|at| at.elapsed() >= Duration::from_millis(600)));
+                if need_topmost_sync
+                    && crate::win_preview::apply_window_topmost_titled(
+                        POPOUT_TITLE,
+                        self.live_feed_always_on_top,
+                    )
+                {
+                    self.live_feed_applied_topmost = Some(self.live_feed_always_on_top);
+                    self.live_feed_last_topmost_check = Some(Instant::now());
                 }
                 if !self.live_feed_popout_icon_applied
                     && let Some(icons) = &self.win32_window_icons
@@ -719,10 +822,7 @@ impl StudioLiteApp {
                 }
                 let desired_trans = (
                     self.profile.live_feed_settings.popout_transparent,
-                    self.profile
-                        .live_feed_settings
-                        .popout_opacity_pct
-                        .clamp(25, 100),
+                    self.profile.live_feed_settings.popout_opacity_pct.min(100),
                     self.profile.live_feed_settings.popout_clear_bg,
                 );
                 if self.live_feed_applied_transparency != Some(desired_trans)
@@ -735,14 +835,21 @@ impl StudioLiteApp {
                 {
                     self.live_feed_applied_transparency = Some(desired_trans);
                 }
-                let panel_bg = if desired_trans.0 && desired_trans.2 {
-                    Color32::from_rgb(
-                        POPOUT_COLORKEY_RGB[0],
-                        POPOUT_COLORKEY_RGB[1],
-                        POPOUT_COLORKEY_RGB[2],
-                    )
-                } else {
+                let bg_alpha = self
+                    .profile
+                    .live_feed_settings
+                    .effective_popout_bg_alpha(true);
+                let panel_bg = if !desired_trans.0 {
                     BG_DOCK
+                } else if bg_alpha == 0 {
+                    Color32::TRANSPARENT
+                } else {
+                    let base = if self.profile.live_feed_settings.light_cards {
+                        Color32::from_rgb(244, 246, 249)
+                    } else {
+                        BG_DOCK
+                    };
+                    Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), bg_alpha)
                 };
                 egui::CentralPanel::default()
                     .frame(
@@ -944,7 +1051,7 @@ impl StudioLiteApp {
                         .corner_radius(CornerRadius::same(4));
                         if ui
                             .add(glass_btn)
-                            .on_hover_text("Make pop-out Live Feed window transparent")
+                            .on_hover_text("Transparent background")
                             .clicked()
                         {
                             self.profile.live_feed_settings.popout_transparent = !glass_on;
@@ -952,7 +1059,7 @@ impl StudioLiteApp {
                                 && self.profile.live_feed_settings.popout_opacity_pct >= 100
                                 && !self.profile.live_feed_settings.popout_clear_bg
                             {
-                                self.profile.live_feed_settings.popout_opacity_pct = 75;
+                                self.profile.live_feed_settings.popout_opacity_pct = 45;
                             }
                             settings_changed = true;
                         }
@@ -1013,40 +1120,55 @@ impl StudioLiteApp {
             });
 
             if is_popout && self.profile.live_feed_settings.popout_transparent {
+                let ctrl_alpha = self
+                    .profile
+                    .live_feed_settings
+                    .effective_popout_bg_alpha(true)
+                    .max(175);
                 ui.add_space(4.0);
                 egui::Frame::new()
-                    .fill(BG_SURFACE)
+                    .fill(Color32::from_rgba_unmultiplied(
+                        BG_SURFACE.r(),
+                        BG_SURFACE.g(),
+                        BG_SURFACE.b(),
+                        ctrl_alpha,
+                    ))
                     .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Opacity").color(TEXT_SECONDARY).size(10.5));
-                            let mut pct = self
-                                .profile
-                                .live_feed_settings
-                                .popout_opacity_pct
-                                .clamp(25, 100);
+                            ui.label(RichText::new("Background").color(TEXT_SECONDARY).size(10.5));
+                            let mut pct = if self.profile.live_feed_settings.popout_clear_bg {
+                                0
+                            } else {
+                                self.profile.live_feed_settings.popout_opacity_pct.min(100)
+                            };
                             if ui
                                 .add(
-                                    egui::Slider::new(&mut pct, 25..=100)
+                                    egui::Slider::new(&mut pct, 0..=100)
                                         .suffix("%")
                                         .show_value(true),
                                 )
                                 .changed()
                             {
                                 self.profile.live_feed_settings.popout_opacity_pct = pct;
+                                self.profile.live_feed_settings.popout_clear_bg = pct == 0;
                                 settings_changed = true;
                             }
                             if ui
                                 .checkbox(
                                     &mut self.profile.live_feed_settings.popout_clear_bg,
-                                    RichText::new("Clear BG").size(10.5),
+                                    RichText::new("Clear").size(10.5),
                                 )
-                                .on_hover_text("Show only Live Feed messages over other windows")
                                 .changed()
                             {
+                                if !self.profile.live_feed_settings.popout_clear_bg
+                                    && self.profile.live_feed_settings.popout_opacity_pct == 0
+                                {
+                                    self.profile.live_feed_settings.popout_opacity_pct = 45;
+                                }
                                 settings_changed = true;
                             }
                         });
@@ -1058,19 +1180,27 @@ impl StudioLiteApp {
             // Scrollable live feed body (reserves bottom 40px for Host chat input bar)
             let feed_h = (ui.available_height() - 40.0).max(90.0);
             let feed_settings = &self.profile.live_feed_settings;
-            let clear_feed_bg =
-                is_popout && feed_settings.popout_transparent && feed_settings.popout_clear_bg;
-            let feed_fill = if clear_feed_bg {
-                Color32::from_rgb(
-                    POPOUT_COLORKEY_RGB[0],
-                    POPOUT_COLORKEY_RGB[1],
-                    POPOUT_COLORKEY_RGB[2],
-                )
+            let bg_alpha = feed_settings.effective_popout_bg_alpha(is_popout);
+            let glass_feed = is_popout && feed_settings.popout_transparent;
+            let feed_fill = if glass_feed {
+                Color32::TRANSPARENT
             } else {
                 feed_background(feed_settings.light_cards)
             };
-            let feed_stroke = if clear_feed_bg {
-                Stroke::NONE
+            let feed_stroke = if glass_feed {
+                if bg_alpha == 0 {
+                    Stroke::NONE
+                } else {
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(
+                            BORDER_SUBTLE.r(),
+                            BORDER_SUBTLE.g(),
+                            BORDER_SUBTLE.b(),
+                            bg_alpha,
+                        ),
+                    )
+                }
             } else {
                 Stroke::new(1.0_f32, BORDER_SUBTLE)
             };
@@ -1095,7 +1225,12 @@ impl StudioLiteApp {
                             } else {
                                 "Go live to see comments, follows, gifts, and shares."
                             };
-                            ui.label(RichText::new(empty_txt).color(TEXT_MUTED).size(11.5));
+                            let empty_col = if bg_alpha < 200 {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_MUTED
+                            };
+                            ui.label(RichText::new(empty_txt).color(empty_col).size(11.5));
                         });
                     } else {
                         egui::ScrollArea::vertical()
@@ -1108,25 +1243,31 @@ impl StudioLiteApp {
                                     if !feed_settings.matches(item.kind) {
                                         continue;
                                     }
+                                    let canon_key = canonical_avatar_key(&item.avatar_url);
                                     let avatar_tex = if item.avatar_url.is_empty() {
                                         None
-                                    } else if let Some(tex) =
-                                        self.avatar_textures.get(&item.avatar_url)
+                                    } else if let Some(tex) = self
+                                        .avatar_textures
+                                        .get(&item.avatar_url)
+                                        .or_else(|| self.avatar_textures.get(canon_key))
                                     {
                                         Some(tex)
                                     } else {
                                         let retry_blocked = self
                                             .avatar_failed
                                             .get(&item.avatar_url)
+                                            .or_else(|| self.avatar_failed.get(canon_key))
                                             .is_some_and(|(at, tries)| {
                                                 *tries >= 3
-                                                    || at.elapsed() < Duration::from_secs(15)
+                                                    || at.elapsed() < Duration::from_secs(12)
                                             });
                                         if !self.avatar_pending.contains(&item.avatar_url)
+                                            && !self.avatar_pending.contains(canon_key)
                                             && !retry_blocked
-                                            && !avatars_to_fetch
-                                                .iter()
-                                                .any(|(u, _)| u == &item.avatar_url)
+                                            && !avatars_to_fetch.iter().any(|(u, _)| {
+                                                u == &item.avatar_url
+                                                    || canonical_avatar_key(u) == canon_key
+                                            })
                                         {
                                             avatars_to_fetch.push((
                                                 item.avatar_url.clone(),
@@ -1135,7 +1276,13 @@ impl StudioLiteApp {
                                         }
                                         None
                                     };
-                                    paint_live_feed_row(ui, item, &self.feed_style, avatar_tex);
+                                    paint_live_feed_row(
+                                        ui,
+                                        item,
+                                        &self.feed_style,
+                                        avatar_tex,
+                                        bg_alpha,
+                                    );
                                 }
                             });
                     }
@@ -1144,49 +1291,63 @@ impl StudioLiteApp {
             ui.add_space(6.0);
 
             // Bottom Host Chat Input Bar (POST /webcast/room/chat/)
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let input_w = (inner_w - 60.0).max(120.0);
-                let resp = ui.add_enabled(
-                    self.is_live && !self.live_chat_sending,
-                    egui::TextEdit::singleline(&mut self.live_chat_draft)
-                        .desired_width(input_w)
-                        .margin(Margin::symmetric(8, 5))
-                        .hint_text(if self.is_live {
-                            "Say something..."
-                        } else {
-                            "Go live to chat"
-                        }),
-                );
-                let can_send = self.is_live
-                    && !self.live_chat_sending
-                    && !self.live_chat_draft.trim().is_empty();
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && can_send {
-                    send_now = true;
+            ui.scope(|ui| {
+                if glass_feed {
+                    ui.visuals_mut().extreme_bg_color =
+                        Color32::from_rgba_unmultiplied(15, 19, 28, bg_alpha.max(125));
                 }
-                let send_btn = egui::Button::new(
-                    RichText::new("Send")
-                        .size(11.5)
-                        .strong()
-                        .color(if can_send { Color32::WHITE } else { TEXT_MUTED }),
-                )
-                .fill(if can_send {
-                    OBS_BLUE_SELECTED
-                } else {
-                    BG_SURFACE
-                })
-                .stroke(Stroke::new(
-                    1.0_f32,
-                    if can_send {
-                        OBS_BLUE_ACCENT
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let input_w = (inner_w - 60.0).max(120.0);
+                    let resp = ui.add_enabled(
+                        self.is_live && !self.live_chat_sending,
+                        egui::TextEdit::singleline(&mut self.live_chat_draft)
+                            .desired_width(input_w)
+                            .margin(Margin::symmetric(8, 5))
+                            .hint_text(if self.is_live {
+                                "Say something..."
+                            } else {
+                                "Go live to chat"
+                            }),
+                    );
+                    let can_send = self.is_live
+                        && !self.live_chat_sending
+                        && !self.live_chat_draft.trim().is_empty();
+                    if resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && can_send
+                    {
+                        send_now = true;
+                    }
+                    let send_btn = egui::Button::new(
+                        RichText::new("Send")
+                            .size(11.5)
+                            .strong()
+                            .color(if can_send { Color32::WHITE } else { TEXT_MUTED }),
+                    )
+                    .fill(if can_send {
+                        OBS_BLUE_SELECTED
                     } else {
-                        BORDER_SUBTLE
-                    },
-                ))
-                .corner_radius(CornerRadius::same(5));
-                if ui.add_enabled(can_send, send_btn).clicked() {
-                    send_now = true;
-                }
+                        Color32::from_rgba_unmultiplied(
+                            BG_SURFACE.r(),
+                            BG_SURFACE.g(),
+                            BG_SURFACE.b(),
+                            if glass_feed { bg_alpha.max(150) } else { 255 },
+                        )
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if can_send {
+                            OBS_BLUE_ACCENT
+                        } else {
+                            BORDER_SUBTLE
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add_enabled(can_send, send_btn).clicked() {
+                        send_now = true;
+                    }
+                });
             });
         }
 
@@ -1394,18 +1555,24 @@ impl StudioLiteApp {
             && let Some(client) = self.bridge.clone()
         {
             for (url, fallbacks) in avatars_to_fetch {
-                if self.avatar_pending.insert(url.clone())
+                let canon = canonical_avatar_key(&url);
+                let pending_key = if canon.is_empty() {
+                    url.clone()
+                } else {
+                    canon.to_string()
+                };
+                if self.avatar_pending.insert(pending_key.clone())
                     && self
                         .avatar_worker_tx
                         .try_send(ImageRequest {
                             client: Some(Arc::clone(&client)),
-                            url: url.clone(),
+                            url,
                             fallbacks,
                             gift_cache: None,
                         })
                         .is_err()
                 {
-                    self.avatar_pending.remove(&url);
+                    self.avatar_pending.remove(&pending_key);
                 }
             }
         }
@@ -1420,6 +1587,10 @@ impl StudioLiteApp {
         }
         if toggle_pin {
             self.live_feed_always_on_top = !self.live_feed_always_on_top;
+            self.profile.live_feed_settings.popout_always_on_top = self.live_feed_always_on_top;
+            self.live_feed_applied_topmost = None;
+            self.live_feed_last_topmost_check = None;
+            self.save_profile();
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 if self.live_feed_always_on_top {
                     egui::WindowLevel::AlwaysOnTop
@@ -1427,9 +1598,143 @@ impl StudioLiteApp {
                     egui::WindowLevel::Normal
                 },
             ));
+            let _ = crate::win_preview::apply_window_topmost_titled(
+                "Live Feed - TikTok LIVE Studio Lite",
+                self.live_feed_always_on_top,
+            );
         }
         if toggle_popout {
             self.toggle_feed_popout();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transparent_popout_row_keeps_chat_text_and_avatar_fully_opaque() {
+        let ctx = egui::Context::default();
+        let avatar_img = ColorImage::from_rgba_unmultiplied([8, 8], &[220u8; 8 * 8 * 4]);
+        let tex = ctx.load_texture("test_viewer_avatar", avatar_img, TextureOptions::LINEAR);
+        let hud_style = LiveFeedStyle::compile(LiveFeedStyle::HUD_CSS, false).unwrap();
+        let item = LiveFeedItem {
+            id: "m1".into(),
+            kind: LiveFeedKind::Chat,
+            user_id: "u1".into(),
+            username: "Raka".into(),
+            display_id: "raka_id".into(),
+            text: "Suara dan gambar jernih banget!".into(),
+            gift_id: String::new(),
+            gift_name: String::new(),
+            group_id: String::new(),
+            count: 1,
+            diamonds: 0,
+            repeat_end: true,
+            avatar_url: "https://p16-sign-va.tiktokcdn.com/avatar.jpeg".into(),
+            avatar_fallback_urls: Vec::new(),
+            is_follower: true,
+            badge_level: 12,
+            fan_tier: "II".into(),
+        };
+
+        let out_clear = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+                .show(ctx, |ui| {
+                    paint_live_feed_row(ui, &item, &hud_style, Some(&tex), 0);
+                });
+        });
+
+        let mut saw_opaque_avatar = false;
+        let mut saw_opaque_foreground_text = false;
+        let mut saw_shadow_text = false;
+        let mut saw_card_body_bg = false;
+
+        fn inspect_shape(
+            shape: &egui::Shape,
+            tex_id: egui::TextureId,
+            saw_opaque_avatar: &mut bool,
+            saw_opaque_foreground_text: &mut bool,
+            saw_shadow_text: &mut bool,
+            saw_card_body_bg: &mut bool,
+        ) {
+            match shape {
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        inspect_shape(
+                            s,
+                            tex_id,
+                            saw_opaque_avatar,
+                            saw_opaque_foreground_text,
+                            saw_shadow_text,
+                            saw_card_body_bg,
+                        );
+                    }
+                }
+                egui::Shape::Mesh(mesh) if mesh.texture_id == tex_id => {
+                    assert!(
+                        mesh.vertices.iter().all(|v| v.color == Color32::WHITE),
+                        "avatar texture vertices must stay 100% opaque Color32::WHITE"
+                    );
+                    *saw_opaque_avatar = true;
+                }
+                egui::Shape::Rect(r) if r.fill_texture_id() == tex_id => {
+                    assert_eq!(
+                        r.fill,
+                        Color32::WHITE,
+                        "avatar textured rect must stay 100% opaque Color32::WHITE"
+                    );
+                    *saw_opaque_avatar = true;
+                }
+                egui::Shape::Text(t) => {
+                    if let Some(ov) = t.override_text_color {
+                        assert!(ov.a() >= 150, "contrast shadow must be clearly visible");
+                        *saw_shadow_text = true;
+                    } else {
+                        assert!(
+                            t.galley
+                                .job
+                                .sections
+                                .iter()
+                                .all(|s| s.format.color.a() == 255),
+                            "chat and username text sections must stay at alpha=255"
+                        );
+                        *saw_opaque_foreground_text = true;
+                    }
+                }
+                egui::Shape::Rect(r) => {
+                    if r.rect.width() > 150.0 && r.rect.height() > 24.0 && r.fill.a() > 0 {
+                        *saw_card_body_bg = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for clipped in &out_clear.shapes {
+            inspect_shape(
+                &clipped.shape,
+                tex.id(),
+                &mut saw_opaque_avatar,
+                &mut saw_opaque_foreground_text,
+                &mut saw_shadow_text,
+                &mut saw_card_body_bg,
+            );
+        }
+        assert!(saw_opaque_avatar);
+        assert!(saw_opaque_foreground_text);
+        assert!(saw_shadow_text);
+        assert!(
+            !saw_card_body_bg,
+            "card body background must be completely transparent at bg_alpha=0"
+        );
+
+        assert_eq!(scale_alpha(255, 0), 0);
+        assert_eq!(scale_alpha(255, 128), 128);
+        assert_eq!(scale_alpha(255, 255), 255);
+        assert!(text_contrast_shadow(Color32::WHITE, 255).is_none());
+        assert!(text_contrast_shadow(Color32::WHITE, 80).is_some());
     }
 }

@@ -2926,6 +2926,7 @@ version = "1.6.3"
 dependencies = [
  "eframe",
  "flate2",
+ "png",
  "studio-core",
  "tauri-winres",
 ]

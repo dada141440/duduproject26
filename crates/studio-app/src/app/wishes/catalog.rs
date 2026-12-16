@@ -248,27 +248,36 @@ impl StudioLiteApp {
         });
     }
     pub(super) fn request_gift_icon(&mut self, url: String) {
+        let canon = crate::obs_model::canonical_avatar_key(&url);
         if !self.hub.wishes_active
             || !self.profile.download_gift_images
             || url.is_empty()
             || (self.bridge.is_none() && self.wish_session.cache_misses.contains(&url))
+            || self.avatar_raw_images.contains_key(canon)
             || self.avatar_raw_images.contains_key(&url)
+            || self.avatar_pending.contains(canon)
             || self.avatar_pending.contains(&url)
             || self
                 .avatar_failed
-                .get(&url)
+                .get(canon)
+                .or_else(|| self.avatar_failed.get(&url))
                 .is_some_and(|(t, n)| *n >= 3 || t.elapsed() < Duration::from_secs(15))
         {
             return;
         }
+        let store_key = if canon.is_empty() {
+            url.clone()
+        } else {
+            canon.to_string()
+        };
         let request = ImageRequest {
             client: self.bridge.clone(),
-            url: url.clone(),
+            url,
             fallbacks: Vec::new(),
             gift_cache: Some(self.userdata_dir().join("gift_icons")),
         };
         if self.avatar_worker_tx.try_send(request).is_ok() {
-            self.avatar_pending.insert(url);
+            self.avatar_pending.insert(store_key);
         }
     }
 }

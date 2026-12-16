@@ -60,12 +60,20 @@ pub struct ObsProfile {
     pub audio_default_migrated: bool,
     #[serde(default)]
     pub mic_mono_migrated: bool,
+    #[serde(default)]
+    pub mic_ans_default_migrated: bool,
+    #[serde(default)]
+    pub mobile_cast_monitor_migrated: bool,
+    #[serde(default)]
+    pub universal_tier_migrated: bool,
+    #[serde(default)]
+    pub monitor_device_id: String,
     pub room_title: String,
     pub is_game_topic: bool,
     pub game_tag_id: String,
     #[serde(default)]
     pub game_tag_name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub cached_game_tags: Vec<GameTag>,
     pub is_portrait: bool,
     pub width: i32,
@@ -127,22 +135,28 @@ impl ObsProfile {
         if self.fps <= 0 {
             self.fps = 60;
         }
-        for layer in self.scenes.iter_mut().flat_map(|scene| &mut scene.layers) {
-            // Jaga agar layer tidak mati saat ganti ukuran canvas.
-            if layer.width <= 0.0 {
-                layer.width = 320.0;
+        let normalize_layers = |scenes: &mut [ObsScene]| {
+            for layer in scenes.iter_mut().flat_map(|scene| &mut scene.layers) {
+                // Jaga agar layer tidak mati saat ganti ukuran canvas.
+                if layer.width <= 0.0 {
+                    layer.width = 320.0;
+                }
+                if layer.height <= 0.0 {
+                    layer.height = 240.0;
+                }
+                // Sociabuzz selalu di-auto-fit agar crop lama tidak sembunyikan alert.
+                if layer.kind == LayerKind::Browser
+                    && is_sociabuzz_url(layer.payload["url"].as_str().unwrap_or(&layer.source_key))
+                {
+                    layer.payload["autoFitBounds"] = Value::Bool(true);
+                    layer.payload["autoFitExplicit"] = json!(true);
+                    reset_layer_crop_preserving_visual_position(layer);
+                }
             }
-            if layer.height <= 0.0 {
-                layer.height = 240.0;
-            }
-            // Sociabuzz selalu di-auto-fit agar crop lama tidak sembunyikan alert.
-            if layer.kind == LayerKind::Browser
-                && is_sociabuzz_url(layer.payload["url"].as_str().unwrap_or(&layer.source_key))
-            {
-                layer.payload["autoFitBounds"] = Value::Bool(true);
-                layer.payload["autoFitExplicit"] = json!(true);
-                reset_layer_crop_preserving_visual_position(layer);
-            }
+        };
+        normalize_layers(&mut self.scenes);
+        if let Some(other) = &mut self.other_layout {
+            normalize_layers(&mut other.scenes);
         }
     }
 
@@ -171,25 +185,29 @@ impl ObsProfile {
         &mut self,
         width: i32,
         height: i32,
-        duplicate: fn(&ObsScene) -> ObsScene,
+        new_scene_id: impl FnOnce() -> String,
     ) {
+        let target_portrait = height > width;
+        // Landscape (16:9) and Portrait (9:16) maintain completely independent scene collections.
+        // Never duplicate or copy scenes/sources from one orientation into the other.
         let mut incoming = self
             .other_layout
             .take()
-            .filter(|layout| !layout.scenes.is_empty() && layout.width > 0 && layout.height > 0)
+            .filter(|layout| {
+                !layout.scenes.is_empty()
+                    && layout.width > 0
+                    && layout.height > 0
+                    && (layout.height > layout.width) == target_portrait
+            })
             .unwrap_or_else(|| SceneLayout {
-                width: self.width,
-                height: self.height,
-                active_scene_idx: self.active_scene_idx,
-                scenes: self
-                    .scenes
-                    .iter()
-                    .map(|scene| {
-                        let mut copy = duplicate(scene);
-                        copy.name.clone_from(&scene.name);
-                        copy
-                    })
-                    .collect(),
+                width,
+                height,
+                active_scene_idx: 0,
+                scenes: vec![ObsScene {
+                    id: new_scene_id(),
+                    name: "Scene 1".into(),
+                    layers: Vec::new(),
+                }],
             });
         std::mem::swap(&mut self.scenes, &mut incoming.scenes);
         std::mem::swap(&mut self.active_scene_idx, &mut incoming.active_scene_idx);
@@ -248,6 +266,10 @@ impl Default for ObsProfile {
             audio_channels: Vec::new(),
             audio_default_migrated: false,
             mic_mono_migrated: false,
+            mic_ans_default_migrated: false,
+            mobile_cast_monitor_migrated: false,
+            universal_tier_migrated: false,
+            monitor_device_id: String::new(),
             room_title: "Live Stream".into(),
             is_game_topic: true,
             game_tag_id: String::new(),
@@ -258,7 +280,7 @@ impl Default for ObsProfile {
             height: 1080,
             fps: 60,
             bitrate_kbps: 6000,
-            audio_bitrate_kbps: 160,
+            audio_bitrate_kbps: 256,
             video_codec_name: "h264".into(),
             auto_adapt_enabled: true,
             preview_enabled: true,
@@ -271,7 +293,7 @@ impl Default for ObsProfile {
             record_format: default_record_format(),
             record_bitrate_kbps: 0,
             eco_mode: false,
-            low_power_preview: true,
+            low_power_preview: false,
             show_live_feed: true,
             hidden_docks: [false; 5],
             dock_layout: DockLayout::default(),
@@ -281,6 +303,91 @@ impl Default for ObsProfile {
             live_feed_settings: LiveFeedSettings::default(),
             hotkeys: HotkeyMap::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardwareTier {
+    /// Dedicated/modern hardware GPU encoder + >= 8 CPU threads + >= ~7 GB RAM:
+    /// 1080p60 @ 8000 kbps video, 256 kbps AAC-LC audio, native 60 FPS preview.
+    High,
+    /// Hardware GPU encoder on < 8 CPU threads or < ~7 GB RAM (entry laptop / iGPU):
+    /// 720p60 @ 4500 kbps video, 192 kbps AAC-LC audio, native 60 FPS preview offline & adaptive live.
+    Balanced,
+    /// Software CPU-only encoder (`ByteVC0`, no hardware GPU encoder):
+    /// 720p30 @ 3200 kbps video, 160 kbps AAC-LC audio, Low Power Preview enabled by default.
+    LowSpec,
+}
+
+const HIGH_TIER_MIN_RAM_BYTES: u64 = 7_200_000_000;
+
+pub fn classify_hardware_tier(
+    has_hw_encoder: bool,
+    cpu_threads: usize,
+    total_ram_bytes: u64,
+) -> HardwareTier {
+    if !has_hw_encoder {
+        return HardwareTier::LowSpec;
+    }
+    if cpu_threads >= 8 && (total_ram_bytes == 0 || total_ram_bytes >= HIGH_TIER_MIN_RAM_BYTES) {
+        HardwareTier::High
+    } else {
+        HardwareTier::Balanced
+    }
+}
+
+impl ObsProfile {
+    pub fn apply_universal_hardware_tier(
+        &mut self,
+        tier: HardwareTier,
+        is_fresh_install: bool,
+    ) -> bool {
+        if self.universal_tier_migrated {
+            return false;
+        }
+        self.universal_tier_migrated = true;
+        if is_fresh_install {
+            let (long_side, short_side, fps, v_kbps, a_kbps, low_power) = match tier {
+                HardwareTier::High => (1920, 1080, 60, 8000, 256, false),
+                HardwareTier::Balanced => (1280, 720, 60, 4500, 192, false),
+                HardwareTier::LowSpec => (1280, 720, 30, 3200, 160, true),
+            };
+            let (target_w, target_h) = if self.is_portrait {
+                (short_side, long_side)
+            } else {
+                (long_side, short_side)
+            };
+            self.resize_canvas(target_w, target_h);
+            self.fps = fps;
+            self.bitrate_kbps = v_kbps;
+            self.audio_bitrate_kbps = a_kbps;
+            self.low_power_preview = low_power;
+        } else {
+            match tier {
+                HardwareTier::High => {
+                    self.low_power_preview = false;
+                    if self.bitrate_kbps == 6000
+                        && self.fps >= 60
+                        && self.width.max(self.height) >= 1920
+                    {
+                        self.bitrate_kbps = 8000;
+                    }
+                    if self.audio_bitrate_kbps == 160 {
+                        self.audio_bitrate_kbps = 256;
+                    }
+                }
+                HardwareTier::Balanced => {
+                    self.low_power_preview = false;
+                    if self.audio_bitrate_kbps == 160 {
+                        self.audio_bitrate_kbps = 192;
+                    }
+                }
+                HardwareTier::LowSpec => {
+                    self.low_power_preview = true;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -302,6 +409,8 @@ pub struct RuntimePowerInput {
     /// Editor-only signal. Never change the encoder or profile from this policy.
     pub under_load: bool,
     pub low_power_preview: bool,
+    /// True when the detached Live Feed pop-out window is currently open.
+    pub live_feed_popped_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,7 +466,9 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     }
 
     if input.minimized {
-        let repaint = if input.is_live || input.is_recording || input.busy_or_polling {
+        let repaint = if input.live_feed_popped_out {
+            Some(150)
+        } else if input.is_live || input.is_recording || input.busy_or_polling {
             Some(1000)
         } else {
             None
@@ -377,24 +488,25 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     }
 
     let preview_active = input.has_visible_layers && !drop_preview_buffers;
+    let active_ui = input.focused || input.live_feed_popped_out;
 
     let saving = input.low_power_preview && (input.is_live || input.is_recording);
     let preview_interval_ms = if !preview_active {
         None
     } else if input.eco_mode {
-        Some(if input.focused { 200 } else { 600 })
+        Some(if active_ui { 200 } else { 600 })
     } else if saving {
         // Keep time between frames consistent across orientations. Cut pixels
         // before sacrificing motion, leaving the SDK encoder on its own clock.
-        Some(match (input.focused, input.under_load) {
+        Some(match (active_ui, input.under_load) {
             (true, false) => 33,
             (true, true) => 50,
             (false, false) => 67,
             (false, true) => 100,
         })
-    } else if !input.focused {
-        Some(if input.under_load { 100 } else { 67 })
-    } else if input.is_live || input.is_recording || input.under_load {
+    } else if !active_ui {
+        Some(if input.under_load { 100 } else { 33 })
+    } else if input.under_load {
         Some(33)
     } else {
         Some(16)
@@ -403,10 +515,10 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     let peaks_interval_ms = if !input.has_audio_channels {
         None
     } else if input.eco_mode {
-        Some(if input.focused { 250 } else { 500 })
-    } else if saving && !input.focused {
+        Some(if active_ui { 250 } else { 500 })
+    } else if saving && !active_ui {
         Some(250)
-    } else if !input.focused {
+    } else if !active_ui {
         Some(180)
     } else {
         Some(100)
@@ -434,20 +546,19 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     }
 
     // Preserve detail for editing. Off-focus copies only need monitor-size previews.
-    let max_preview_dim = match (input.eco_mode, input.focused, input.under_load) {
+    let max_preview_dim = match (input.eco_mode, active_ui, input.under_load) {
         (true, _, _) | (_, false, true) => 640,
-        (_, false, false) => 960,
-        (_, true, true) => 1280,
+        (_, false, false) | (_, true, true) => 1280,
         _ => MAX_PREVIEW_DIM,
     };
     let max_preview_dim = if saving && input.portrait {
-        max_preview_dim.min(if input.focused && !input.under_load {
+        max_preview_dim.min(if active_ui && !input.under_load {
             720
         } else {
             480
         })
     } else if saving {
-        max_preview_dim.min(match (input.focused, input.under_load) {
+        max_preview_dim.min(match (active_ui, input.under_load) {
             (true, false) => 960,
             (true, true) | (false, false) => 640,
             (false, true) => 480,
@@ -465,7 +576,7 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         drop_preview_buffers,
         preview_paused_by_eco,
         allow_mediasdk_snapshot,
-        fast_preview_scale: input.eco_mode || !input.focused,
+        fast_preview_scale: input.eco_mode || !active_ui,
         max_preview_dim,
     }
 }

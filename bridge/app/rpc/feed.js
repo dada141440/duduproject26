@@ -21,19 +21,27 @@ module.exports = function createFeedRpcHandlers(ctx) {
   let avatarWarnCount = 0;
   let decoderIdleTimer = null;
 
+  function canonicalAvatarKey(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    const q = s.indexOf('?');
+    return q === -1 ? s : s.slice(0, q);
+  }
+
   function rememberAvatar(url, data) {
     // Raw fallback images can be much larger than a 64px PNG. Limit both
-    // encoded bytes and entries, including aliases for the fallback URL.
+    // encoded bytes and entries, storing by canonical query-stripped URL so
+    // rotating signed CDN tokens reuse one slot without doubling entries.
     const limit = 2 * 1024 * 1024;
     if (data.length > limit) return;
     const cache = state.avatarCache;
-    cache.set(url, data);
+    const key = canonicalAvatarKey(url) || url;
+    cache.set(key, data);
     let size = 0;
     for (const value of cache.values()) size += value.length;
     while (cache.size > 96 || size > limit) {
-      const key = cache.keys().next().value;
-      size -= cache.get(key).length;
-      cache.delete(key);
+      const oldest = cache.keys().next().value;
+      size -= cache.get(oldest).length;
+      cache.delete(oldest);
     }
   }
 
@@ -227,7 +235,7 @@ module.exports = function createFeedRpcHandlers(ctx) {
       state.avatarCache = new Map();
     }
     for (const u of candidateUrls) {
-      const cached = state.avatarCache.get(u);
+      const cached = state.avatarCache.get(u) || state.avatarCache.get(canonicalAvatarKey(u));
       if (cached) {
         return { ok: true, pngBase64: cached };
       }

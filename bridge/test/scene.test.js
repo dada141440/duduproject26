@@ -127,15 +127,113 @@ test('ByteLink sends screen casting modes and wired mic settings through the nat
     assert.equal(param.format, root.lookupEnum('ls_basicenum.VIDEO_PIXEL_FORMAT').values.PIXEL_FORMAT_NV12);
     assert.equal(param.bufferType, root.lookupEnum('ls_bytelink.AV_BUFFER_TYPE').values.AV_BUFFER_MEMORY);
     assert.equal(param.latency, 100);
+    assert.equal(Object.hasOwn(param, 'audioSubTrack'), false);
     assert.equal(Object.hasOwn(param, 'fps'), false);
     assert.equal(param.audioSetting.volume, 0);
     assert.equal(param.audioSetting.mute, true);
+    assert.equal(param.audioSetting.monitorType, 3);
+    assert.equal(param.audioSetting.balanceing, 0.5);
     const options = param.optionConfigs.map(o => [o.castmateOptionType, JSON.parse(o.optionConfig)]);
     assert.deepEqual(options, protocol === 2 ? [[15, {}], [2, { set_audio_source: 3, mic_scale: 40 }]] : [[15, {}]]);
   }
+  const pcOnly = await createMobileCast(sdk, { type: 9 }, { protocol: 3, monitorType: 2 });
+  assert.equal(pcOnly.audioSetting.monitorType, 2);
   const muted = await createMobileCast(sdk, {}, { protocol: 2, micScale: 50 });
   assert.equal(JSON.parse(muted.optionConfigs[1].optionConfig).mic_scale, 0);
   await assert.rejects(createMobileCast(sdk, {}, { protocol: 4 }), /screen casting mode/);
+});
+
+test('parseCastMateEventPayload maps CastMate lifecycle events and device metadata safely', () => {
+  const { parseCastMateEventPayload } = require('../app/protocol_core.js');
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 1, protocol: 3, eventCode: 0 }), {
+    state: 'streaming', protocol: 3, eventCode: 0,
+  });
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 2, protocol: 1, eventCode: 0 }), {
+    state: 'connected', protocol: 1, eventCode: 0,
+  });
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 3, protocol: 1, eventCode: 0 }), {
+    state: 'waiting', protocol: 1, eventCode: 0,
+  });
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 4, protocol: 3, eventCode: 0 }), {
+    state: 'connected', protocol: 3, eventCode: 0,
+  });
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 5, protocol: 3, eventCode: 0 }), {
+    state: 'waiting', protocol: 3, eventCode: 0,
+  });
+  assert.deepEqual(parseCastMateEventPayload({
+    castmateEvent: 6,
+    protocol: 1,
+    eventCode: 308,
+    msg: '{"dev_model":"iPhone 13","os_version":"27.0.1"}',
+  }), {
+    state: 'connected', protocol: 1, eventCode: 308, deviceModel: 'iPhone 13',
+  });
+  assert.equal(parseCastMateEventPayload({
+    castmateEvent: 6,
+    protocol: 1,
+    eventCode: 308,
+    msg: '{not-valid-json',
+  }), null);
+  // 13030019 (qcast 3s Protocol Video TimeOut) keeps USB session alive -> waiting_video, not fatal error
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 7, protocol: 3, eventCode: 13030019 }), {
+    state: 'waiting_video',
+    protocol: 3,
+    eventCode: 13030019,
+    reason: 'wake_phone',
+    message: 'Unlock iPhone to start video',
+  });
+  // User not yet trusted on iPhone -> waiting_video prompt
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 7, protocol: 3, eventCode: 13030053 }), {
+    state: 'waiting_video',
+    protocol: 3,
+    eventCode: 13030053,
+    reason: 'trust_phone',
+    message: 'Tap Trust on iPhone',
+  });
+  // Harmless Android USB init events are ignored
+  assert.equal(parseCastMateEventPayload({ castmateEvent: 7, protocol: 2, eventCode: 12000001 }), null);
+  assert.equal(parseCastMateEventPayload({ castmateEvent: 7, protocol: 2, eventCode: 12000002 }), null);
+  // Fast unplug resets to waiting
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 7, protocol: 3, eventCode: 13030051 }), {
+    state: 'waiting',
+    protocol: 3,
+    eventCode: 13030051,
+  });
+  // Missing USB driver surfaces actionable message without raw numeric code
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 7, protocol: 3, eventCode: 13030008 }), {
+    state: 'error',
+    protocol: 3,
+    eventCode: 13030008,
+    reason: 'usb_driver',
+    message: 'Install USB driver in Extension Hub, then reconnect phone.',
+  });
+  assert.deepEqual(parseCastMateEventPayload({ castmateEvent: 7, protocol: 1, eventCode: 1004 }), {
+    state: 'error',
+    protocol: 1,
+    eventCode: 1004,
+    reason: 'cast_failed',
+    message: 'Reconnect phone to retry.',
+  });
+
+  const mcBase = {
+    kind: 'mobile_cast',
+    sourceKey: 'mobile_cast:3:TTLiveStudioIOS',
+    payload: { protocol: 3, castName: 'TTLiveStudioIOS', openMic: false, micScale: 0 },
+  };
+  assert.notEqual(
+    buildSceneLayerSignature(mcBase),
+    buildSceneLayerSignature({
+      ...mcBase,
+      payload: { ...mcBase.payload, reconnectNonce: 1 },
+    })
+  );
+  assert.notEqual(
+    buildSceneLayerSignature(mcBase),
+    buildSceneLayerSignature({
+      ...mcBase,
+      payload: { ...mcBase.payload, openMic: true, micScale: 50 },
+    })
+  );
 });
 
 test('mobile rotation uses the live frame size without moving a custom phone overlay', () => {
@@ -1279,4 +1377,215 @@ test('media edge crop changes SDK clip without rescaling or reopening playback',
   assert.deepEqual(transform(crop).clip, { x: 160, y: 40, z: 0, w: 0 });
   assert.deepEqual(transform(crop).translate, { x: 90, y: 35 });
   assert.equal(buildSceneLayerSignature(crop), buildSceneLayerSignature(base));
+});
+
+test('createMobileCast waits for USB mux settle window after wired teardown without delaying wireless AirPlay', async () => {
+  const recentDestroy = Date.now() - 840;
+  const t0 = Date.now();
+  await createMobileCast(async (method) => {
+    assert.equal(method, 'ls_bytelink.Create');
+    return { visualId: 'v_usb', sourceId: 's_usb' };
+  }, {}, { protocol: 3, castName: 'TTLiveStudioIOS' }, recentDestroy);
+  const waitedMs = Date.now() - t0;
+  assert.ok(waitedMs >= 80, `expected USB mux settle wait, got ${waitedMs}ms`);
+
+  const tWireless = Date.now();
+  await createMobileCast(async (method) => {
+    if (method === 'ls_bytelink.BonjourCheck') return { bonjourCheck: true };
+    return { visualId: 'v_airplay', sourceId: 's_airplay' };
+  }, {}, { protocol: 1, castName: 'TTLiveStudioIOS' }, Date.now());
+  assert.ok(Date.now() - tWireless < 80);
+});
+
+test('syncObsScene clones live Mobile Cast across deferred layout switches without resetting USB session', async () => {
+  const sdkCalls = [];
+  const emitted = [];
+  const oldCastLayer = {
+    id: 'cast_portrait_1',
+    name: 'Mobile Cast 2',
+    kind: 'mobile_cast',
+    sourceKey: 'mobile_cast:3:TTLiveStudioIOS',
+    payload: { protocol: 3, castName: 'TTLiveStudioIOS' },
+    x: 97,
+    y: 0,
+    width: 887,
+    height: 1920,
+    sourceWidth: 1170,
+    sourceHeight: 2532,
+    visible: true,
+  };
+  const oldEntry = {
+    visualId: 'vis_cast_old',
+    sourceId: 'src_bytelink_1',
+    kind: 'mobile_cast',
+    backend: 'ls_bytelink',
+    effectiveType: 9,
+    sourceWidth: 1170,
+    sourceHeight: 2532,
+    layer: oldCastLayer,
+    signature: buildSceneLayerSignature(oldCastLayer),
+    filterMap: new Map(),
+  };
+
+  const state = {
+    mediaSdkReady: true,
+    mediaServerPid: 19304,
+    usingLayoutScene: true,
+    activeLayoutMode: 1,
+    activeSceneId: 'obs_program_1_1',
+    activeCanvasId: 'canvas_portrait',
+    activeClientSceneId: 'scene_p',
+    activeTransitionConfig: { kind: 'cut', durationMs: 300 },
+    activeVisualIds: ['vis_cast_old'],
+    activeAudioIds: [],
+    visualLayerMap: new Map([['cast_portrait_1', oldEntry]]),
+    visualRuntimeState: new Map(),
+    audioChannelMap: new Map(),
+    browserWindows: new Map(),
+    pendingTransitionCleanups: new Map(),
+    deferredModeSwitchCanvasId: null,
+    lastBytelinkDestroyAt: 0,
+    lastMobileCastStatus: {
+      protocol: 3,
+      state: 'streaming',
+      eventCode: 0,
+      deviceModel: 'iPhone 13',
+      castName: 'TTLiveStudioIOS',
+    },
+    canvasWidth: 1080,
+    canvasHeight: 1920,
+    canvasFps: 60,
+    sceneSwitchSeq: 1,
+  };
+
+  const cleanupDeferredTransitionScene = async (cid) => {
+    const entry = state.pendingTransitionCleanups.get(String(cid));
+    if (!entry) return;
+    state.pendingTransitionCleanups.delete(String(cid));
+    const activeIds = new Set([...state.visualLayerMap.values()].map((v) => String(v.visualId)));
+    for (const [, vEntry] of entry.visualEntries) {
+      const shared = vEntry.clonedToVisualId && activeIds.has(String(vEntry.clonedToVisualId));
+      if (vEntry.backend === 'ls_bytelink' && !shared) {
+        state.lastBytelinkDestroyAt = Date.now();
+        state.lastMobileCastStatus = null;
+      }
+      sdkCalls.push(['ls_canvas.RemoveLayers', { canvasId: entry.canvasId, layerIds: [vEntry.visualId] }]);
+      sdkCalls.push(['ls_visual.Remove', { visualIds: [vEntry.visualId] }]);
+    }
+  };
+
+  const handlers = require('../app/rpc/scene.js')({
+    analyzeBitmapPixels,
+    app: {},
+    applyLayoutCanvasViewport: async () => {},
+    buildSceneLayerSignature,
+    buildVisualUniAttrForEntry: (_entry, layer, cw, ch, fps) =>
+      composeLayerTransformWithClientCrop(layer, cw, ch, fps, 9),
+    callMediaSdk: async (method, params) => {
+      sdkCalls.push([method, params]);
+      if (method === 'ls_layout.CloneVisual') {
+        assert.equal(params.originVisualId, 'vis_cast_old');
+        return { targetVisualId: 'vis_cast_cloned' };
+      }
+      if (method === 'ls_layout.AddVisuals') {
+        return { failedVisualIds: [] };
+      }
+      return {};
+    },
+    cleanupDeferredTransitionScene,
+    clearGameFallbackTimer() {},
+    clearVisualResyncTimer() {},
+    createVisualForLayer: async () => {
+      throw new Error('ls_bytelink.Create should not be called when CloneVisual succeeds');
+    },
+    destroyBrowserSource() {},
+    destroyEntryVisualFilters: async () => {},
+    electron: {},
+    elevateMediaProcessPriorities() {},
+    ensureCanvasReady: async (w, h, fps, layoutMode) => {
+      state.pendingTransitionCleanups.set('canvas_portrait', {
+        canvasId: 'canvas_portrait',
+        sceneId: 'obs_program_1_1',
+        layoutMode: 1,
+        visualEntries: new Map(state.visualLayerMap),
+      });
+      state.deferredModeSwitchCanvasId = 'canvas_portrait';
+      state.visualLayerMap = new Map();
+      state.activeVisualIds = [];
+      state.activeCanvasId = 'canvas_landscape';
+      state.activeSceneId = 'obs_program_0_2';
+      state.activeLayoutMode = layoutMode;
+      state.canvasWidth = w;
+      state.canvasHeight = h;
+      state.canvasFps = fps;
+    },
+    ensureCanvasTransitionFilter: async () => null,
+    ensureHeadlessSharedTextureSurface: async () => false,
+    enumerateMediaEncoders: async () => ({ audioEncoders: [], videoEncoders: [] }),
+    fallbackStuckGameVisualsToWindowWgc: async () => {},
+    filterEnumeratedAppAudios,
+    flushAllDeferredTransitionScenes: async () => {},
+    fs,
+    initMediaSdk: async () => {},
+    isDefaultAudioDeviceId,
+    isProcessPidAlive: () => true,
+    layoutCanvasId,
+    mergeCaptureWindows,
+    nativeImage: {},
+    normalizeAecOption,
+    normalizeAudioOptions,
+    orderVisualIdsTopToBottom,
+    path,
+    recordAppliedVisualUniAttr() {},
+    refreshVisualClientCrop: async () => {},
+    resolveAppAudioTarget,
+    resolveAndSyncMonitorDevice: async () => {},
+    resolveAudioDeviceForChannel,
+    resolveLiveWindowParam,
+    scheduleWindowFallback() {},
+    sendEvent: (name, payload) => emitted.push([name, payload]),
+    shouldUseMediaSdkSceneTransition,
+    state,
+    syncVisualFiltersForEntry: async () => {},
+    takeMediaSdkSnapshot: async () => null,
+    userDataDir: os.tmpdir(),
+    waitForActiveVisualTextures: async () => {},
+  });
+
+  const newCastLayer = {
+    ...oldCastLayer,
+    id: 'cast_landscape_99',
+    x: 710,
+    y: 0,
+    width: 499,
+    height: 1080,
+  };
+  const res = await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_l',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    previewEnabled: true,
+    layers: [newCastLayer],
+    audioChannels: [],
+  });
+
+  assert.equal(res.synced, true);
+  assert.equal(state.visualLayerMap.get('cast_landscape_99')?.visualId, 'vis_cast_cloned');
+  assert.equal(state.lastBytelinkDestroyAt, 0);
+  assert.equal(state.lastMobileCastStatus?.deviceModel, 'iPhone 13');
+  assert.equal(state.lastMobileCastStatus?.state, 'streaming');
+  assert.ok(
+    emitted.some(
+      ([ev, p]) =>
+        ev === 'mobile_cast.status' &&
+        p.layerId === 'cast_landscape_99' &&
+        p.state === 'streaming' &&
+        p.deviceModel === 'iPhone 13'
+    )
+  );
+  const cloneIdx = sdkCalls.findIndex(([m]) => m === 'ls_layout.CloneVisual');
+  const addIdx = sdkCalls.findIndex(([m]) => m === 'ls_layout.AddVisuals');
+  const removeOldIdx = sdkCalls.findIndex(([m]) => m === 'ls_visual.Remove');
+  assert.ok(cloneIdx >= 0 && addIdx > cloneIdx && removeOldIdx > addIdx);
 });

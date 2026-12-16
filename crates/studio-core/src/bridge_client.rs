@@ -1,12 +1,12 @@
 use crate::runtime_guard::check_no_conflicting_tiktok_studio;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -397,12 +397,235 @@ pub const HEADLESS_ELECTRON_ARGS: &[&str] = &[
     "--disable-gpu-shader-disk-cache",
     "--no-default-browser-check",
     "--metrics-recording-only",
-    "--disable-features=MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess",
+    "--disable-features=MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,DIPS",
     "--disk-cache-size=1048576",
     "--media-cache-size=1048576",
     "--renderer-process-limit=4",
-    "--js-flags=--max-old-space-size=192",
+    "--js-flags=--max-old-space-size=144",
 ];
+
+fn instance_mutex_name(project_root: &Path) -> String {
+    let key = normalize_path_key(project_root);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!(r"Local\TikTokStudioLite_{hash:016x}")
+}
+
+fn owned_instance_mutexes() -> &'static Mutex<HashSet<String>> {
+    static OWNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    OWNED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Process-wide single-instance lock scoped to a specific Studio Lite installation root.
+/// Prevents a second shortcut launch or background self-check from terminating a live `.runtime`.
+pub struct SingleInstanceLock {
+    name: String,
+    #[cfg(target_os = "windows")]
+    _handle: crate::win32_util::OwnedKernelHandle,
+}
+
+impl SingleInstanceLock {
+    pub fn try_acquire(project_root: &Path) -> Option<Self> {
+        let name = instance_mutex_name(project_root);
+        #[cfg(target_os = "windows")]
+        {
+            use crate::win32_util::OwnedKernelHandle;
+            use std::ffi::c_void;
+            use std::os::windows::ffi::OsStrExt;
+
+            const ERROR_ALREADY_EXISTS: u32 = 183;
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CreateMutexW(
+                    lp_mutex_attributes: *const c_void,
+                    b_initial_owner: i32,
+                    lp_name: *const u16,
+                ) -> *mut c_void;
+                fn GetLastError() -> u32;
+            }
+
+            let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `wide` is NUL-terminated UTF-16 on this stack frame; the returned kernel
+            // mutex handle is immediately wrapped in `OwnedKernelHandle` for deterministic close.
+            let (handle, last_err) = unsafe {
+                let raw = CreateMutexW(std::ptr::null(), 1, wide.as_ptr());
+                let err = GetLastError();
+                (OwnedKernelHandle::from_raw(raw), err)
+            };
+            let handle = handle?;
+            if last_err == ERROR_ALREADY_EXISTS {
+                return None;
+            }
+            if let Ok(mut set) = owned_instance_mutexes().lock() {
+                set.insert(name.clone());
+            }
+            Some(Self {
+                name,
+                _handle: handle,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut set = owned_instance_mutexes().lock().ok()?;
+            if !set.insert(name.clone()) {
+                return None;
+            }
+            Some(Self { name })
+        }
+    }
+}
+
+impl Drop for SingleInstanceLock {
+    fn drop(&mut self) {
+        if let Ok(mut set) = owned_instance_mutexes().lock() {
+            set.remove(&self.name);
+        }
+    }
+}
+
+/// Returns `true` when another live `tiktok-studio-lite.exe` process owns `project_root`.
+pub fn is_other_instance_running(project_root: &Path) -> bool {
+    let name = instance_mutex_name(project_root);
+    let owned_here = owned_instance_mutexes()
+        .lock()
+        .is_ok_and(|set| set.contains(&name));
+
+    #[cfg(target_os = "windows")]
+    {
+        use crate::win32_util::OwnedKernelHandle;
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+        #[repr(C)]
+        struct ProcessEntry32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenMutexW(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                lp_name: *const u16,
+            ) -> *mut c_void;
+            fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+            fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut c_void;
+            fn QueryFullProcessImageNameW(
+                h_process: *mut c_void,
+                dw_flags: u32,
+                lp_exe_name: *mut u16,
+                lpdw_size: *mut u32,
+            ) -> i32;
+        }
+
+        if !owned_here {
+            let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: `wide` is NUL-terminated UTF-16; any opened mutex handle is closed immediately.
+            let existing =
+                unsafe { OwnedKernelHandle::from_raw(OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr())) };
+            if existing.is_some() {
+                return true;
+            }
+        }
+
+        let target_exe = normalize_path_key(&project_root.join("tiktok-studio-lite.exe"));
+        if target_exe.is_empty() {
+            return false;
+        }
+        let my_pid = std::process::id();
+        // SAFETY: `CreateToolhelp32Snapshot` returns a fresh snapshot handle wrapped by `OwnedKernelHandle`.
+        let Some(snap) = (unsafe {
+            OwnedKernelHandle::from_raw(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))
+        }) else {
+            return false;
+        };
+        let mut pe = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0u16; 260],
+        };
+        let mut path_buf = [0u16; 1024];
+        // SAFETY: `snap.as_raw()` is valid and `pe.dw_size` is initialized to the exact struct size.
+        if unsafe { Process32FirstW(snap.as_raw(), &mut pe) } != 0 {
+            loop {
+                let pid = pe.th32_process_id;
+                if pid != 0 && pid != my_pid {
+                    // SAFETY: Read-only query handle is owned and closed via `OwnedKernelHandle`.
+                    let proc_handle = unsafe {
+                        OwnedKernelHandle::from_raw(OpenProcess(
+                            PROCESS_QUERY_LIMITED_INFORMATION,
+                            0,
+                            pid,
+                        ))
+                    };
+                    if let Some(h) = proc_handle {
+                        let mut len = path_buf.len() as u32;
+                        // SAFETY: `path_buf` has `len` writable UTF-16 elements for `QueryFullProcessImageNameW`.
+                        let ok = unsafe {
+                            QueryFullProcessImageNameW(
+                                h.as_raw(),
+                                0,
+                                path_buf.as_mut_ptr(),
+                                &mut len,
+                            )
+                        };
+                        if ok != 0 && len > 0 && (len as usize) <= path_buf.len() {
+                            let exe_str = String::from_utf16_lossy(&path_buf[..len as usize]);
+                            if normalize_path_key(Path::new(&exe_str)) == target_exe {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                // SAFETY: `snap.as_raw()` remains live across the loop.
+                if unsafe { Process32NextW(snap.as_raw(), &mut pe) } == 0 {
+                    break;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        !owned_here && false
+    }
+}
 
 pub struct BridgeSpawnConfig {
     pub program: PathBuf,
@@ -533,6 +756,9 @@ pub fn sync_bridge_js_into_runtime(project_root: &Path) -> Result<(), String> {
 /// Terminates any lingering processes launched from `<project_root>\.runtime` using pure Win32
 /// APIs (<2 ms, zero PowerShell/WMI spawn overhead).
 pub fn cleanup_stale_staged_runtime_processes(project_root: &Path) {
+    if is_other_instance_running(project_root) {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         use crate::win32_util::OwnedKernelHandle;
@@ -657,6 +883,9 @@ pub fn cleanup_stale_staged_runtime_processes(project_root: &Path) {
 
 impl BridgeClient {
     pub fn spawn_official_headless(project_root: &Path) -> Result<Self, String> {
+        if is_other_instance_running(project_root) {
+            return Err("TikTok LIVE Studio Lite is already running.".into());
+        }
         cleanup_stale_staged_runtime_processes(project_root);
         check_no_conflicting_tiktok_studio(&[])?;
 
@@ -1284,5 +1513,24 @@ mod tests {
         assert!(validate_runtime_version(detected.as_deref()).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_instance_lock_prevents_second_acquire_and_releases_on_drop() {
+        let root = std::env::temp_dir().join(format!(
+            "ttl_single_instance_{}_{}",
+            std::process::id(),
+            unique_pipe_token().unwrap()
+        ));
+        let lock1 = SingleInstanceLock::try_acquire(&root).expect("first lock must succeed");
+        assert!(
+            SingleInstanceLock::try_acquire(&root).is_none(),
+            "second lock on same root must be rejected"
+        );
+        // Same process owns `lock1`, so `is_other_instance_running` is false for self
+        assert!(!is_other_instance_running(&root));
+        drop(lock1);
+        let _lock2 =
+            SingleInstanceLock::try_acquire(&root).expect("lock must be re-acquirable after drop");
     }
 }

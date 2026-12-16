@@ -35,6 +35,11 @@ impl StudioLiteApp {
         let mut clear_alert_bg_img_props = false;
         let mut alert_feed_modified = false;
         let mut clicked_done_props = false;
+        let mut live_visual_audio_update: Option<(String, f32, bool, u8)> = None;
+        let mut monitor_device_update: Option<String> = None;
+        let mut check_mobile_firewall_props = false;
+        let mut repair_mobile_firewall_props = false;
+        let mut reconnect_mobile_cast_props: Option<String> = None;
         let mut alert_feed_settings = self.profile.live_feed_settings.clone();
         // Avoid rebuilding a live decoder for every keystroke or slider step.
         let mut draft = self.decoder_draft.take().filter(|d| d.id == edit_id);
@@ -77,6 +82,11 @@ impl StudioLiteApp {
             .map(|s| (s.id.clone(), s.name.clone()))
             .collect();
         let cur_scene_id = self.active_scene().id.clone();
+        let monitor_device_snap = self.profile.monitor_device_id.clone();
+        let mobile_cast_state_snap = self.mobile_cast_states.get(&edit_id).cloned();
+        let mobile_firewall_snap = self.mobile_cast_firewall.clone();
+        let mobile_firewall_busy = self.mobile_cast_firewall_inflight;
+        let mobile_firewall_msg = self.mobile_cast_firewall_msg.clone();
         let groups_snap: Vec<(String, String)> = self
             .active_scene()
             .layers
@@ -639,6 +649,12 @@ impl StudioLiteApp {
                             .and_then(Value::as_str)
                             .unwrap_or("TikTok LIVE Studio Lite")
                             .to_string();
+                        if matches!(cur_proto, 0 | 1)
+                            && mobile_firewall_snap.is_none()
+                            && !mobile_firewall_busy
+                        {
+                            check_mobile_firewall_props = true;
+                        }
                         ui.label(
                             RichText::new("Connection Mode")
                                 .color(TEXT_SECONDARY)
@@ -674,6 +690,196 @@ impl StudioLiteApp {
                             layer.payload["castName"] = json!(cur_name);
                             trigger_full_sync = true;
                         }
+                        let (status_txt, status_col) = match mobile_cast_state_snap.as_ref() {
+                            Some(st) if st.state == "streaming" => {
+                                let label = if st.device_model.is_empty() {
+                                    "Status: Streaming".to_string()
+                                } else {
+                                    format!("Status: Streaming ({})", st.device_model)
+                                };
+                                (label, Color32::from_rgb(94, 214, 140))
+                            }
+                            Some(st) if st.state == "connected" => {
+                                let label = if st.device_model.is_empty() {
+                                    "Status: Connected, waiting for video...".to_string()
+                                } else {
+                                    format!("Status: Connected ({})", st.device_model)
+                                };
+                                (label, Color32::from_rgb(130, 195, 255))
+                            }
+                            Some(st) if st.state == "waiting_video" => {
+                                let msg = if st.message.trim().is_empty() {
+                                    "Unlock phone to start video"
+                                } else {
+                                    st.message.trim()
+                                };
+                                (msg.to_string(), Color32::from_rgb(245, 195, 105))
+                            }
+                            Some(st) if st.state == "error" => {
+                                let msg = if st.message.trim().is_empty() {
+                                    "Reconnect phone to retry"
+                                } else {
+                                    st.message.trim()
+                                };
+                                (msg.to_string(), STATE_RED)
+                            }
+                            _ => {
+                                let disp_name = if cur_name.trim().is_empty() {
+                                    receiver_name(cur_proto)
+                                } else {
+                                    cur_name.trim()
+                                };
+                                let label = match cur_proto {
+                                    1 => format!("Waiting for iPhone ('{disp_name}')..."),
+                                    3 => "Waiting for iPhone USB...".into(),
+                                    0 => format!("Waiting for Android ('{disp_name}')..."),
+                                    _ => "Waiting for Android USB...".into(),
+                                };
+                                (label, TEXT_SECONDARY)
+                            }
+                        };
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(status_txt).color(status_col).size(11.5));
+                            if ui.small_button("Reconnect").clicked() {
+                                reconnect_mobile_cast_props = Some(layer.id.clone());
+                            }
+                        });
+
+                        if matches!(cur_proto, 0 | 1)
+                            && let Some(fw) = mobile_firewall_snap.as_ref()
+                            && fw.needs_repair()
+                        {
+                            ui.add_space(4.0);
+                            let fw_warn = if fw.has_block_rule {
+                                "Blocked by Windows Firewall"
+                            } else {
+                                "Firewall access required"
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(fw_warn)
+                                        .color(Color32::from_rgb(245, 195, 105))
+                                        .size(11.5),
+                                );
+                                let btn_lbl = if mobile_firewall_busy {
+                                    "Allowing..."
+                                } else {
+                                    "Allow Firewall"
+                                };
+                                if ui
+                                    .add_enabled(!mobile_firewall_busy, egui::Button::new(btn_lbl))
+                                    .clicked()
+                                {
+                                    repair_mobile_firewall_props = true;
+                                }
+                            });
+                        }
+                        if !mobile_firewall_msg.is_empty() && matches!(cur_proto, 0 | 1) {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&mobile_firewall_msg)
+                                        .color(TEXT_SECONDARY)
+                                        .size(11.0),
+                                )
+                                .wrap(),
+                            );
+                        }
+
+                        let mut cur_mon = layer
+                            .payload
+                            .get("monitorType")
+                            .and_then(Value::as_u64)
+                            .map(|v| v.clamp(1, 3) as u8)
+                            .unwrap_or(3);
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Audio Monitoring")
+                                .color(TEXT_SECONDARY)
+                                .size(12.0),
+                        );
+                        let mon_txt = match cur_mon {
+                            1 => "Stream Only",
+                            2 => "PC Only",
+                            _ => "Stream + PC",
+                        };
+                        let mut mon_changed = false;
+                        egui::ComboBox::from_id_salt("edit_mobile_cast_monitor")
+                            .selected_text(mon_txt)
+                            .width(360.0)
+                            .show_ui(ui, |ui| {
+                                for (val, lbl) in [
+                                    (3_u8, "Stream + PC"),
+                                    (2_u8, "PC Only"),
+                                    (1_u8, "Stream Only"),
+                                ] {
+                                    mon_changed |=
+                                        ui.selectable_value(&mut cur_mon, val, lbl).changed();
+                                }
+                            });
+                        if mon_changed {
+                            layer.payload["monitorType"] = json!(cur_mon);
+                            let vol = layer
+                                .payload
+                                .get("volume")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(1.0) as f32;
+                            let muted = layer
+                                .payload
+                                .get("muted")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            live_visual_audio_update =
+                                Some((layer.id.clone(), vol, muted, cur_mon));
+                        }
+
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Monitoring Output Device")
+                                .color(TEXT_SECONDARY)
+                                .size(12.0),
+                        );
+                        let active_mon_dev = monitor_device_update
+                            .clone()
+                            .unwrap_or_else(|| monitor_device_snap.clone());
+                        let mon_dev_lbl =
+                            resolve_monitor_device_label(&active_mon_dev, &catalog_snapshot);
+                        let cur_is_default = active_mon_dev.trim().is_empty()
+                            || active_mon_dev.trim() == DEFAULT_AUDIO_DEVICE_ID;
+                        egui::ComboBox::from_id_salt("edit_mobile_cast_monitor_device")
+                            .selected_text(&mon_dev_lbl)
+                            .width(360.0)
+                            .show_ui(ui, |ui| {
+                                let def_lbl = resolve_monitor_device_label("", &catalog_snapshot);
+                                if ui.selectable_label(cur_is_default, def_lbl).clicked()
+                                    && !cur_is_default
+                                {
+                                    monitor_device_update = Some(String::new());
+                                }
+                                for spk in &catalog_snapshot.speakers {
+                                    if spk.id == DEFAULT_AUDIO_DEVICE_ID {
+                                        continue;
+                                    }
+                                    let sel = active_mon_dev == spk.id;
+                                    if ui.selectable_label(sel, &spk.label).clicked() && !sel {
+                                        monitor_device_update = Some(spk.id.clone());
+                                    }
+                                }
+                            });
+                        if cur_mon != 1
+                            && monitor_device_looks_virtual(&active_mon_dev, &catalog_snapshot)
+                        {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "Virtual output (Voicemeeter) detected: pick your physical Headphones/Speakers above to avoid stutter and Desktop Audio echo, or use PC Only.",
+                                    )
+                                    .color(Color32::from_rgb(245, 195, 105))
+                                    .size(11.0),
+                                )
+                                .wrap(),
+                            );
+                        }
                     }
                     LayerKind::Image => {
                         ui.label(RichText::new("Image File").color(TEXT_SECONDARY).size(12.0));
@@ -705,6 +911,39 @@ impl StudioLiteApp {
                             ui.label("Volume");
                             ui.add(egui::Slider::new(&mut d.media_volume, 0.0..=2.0));
                             ui.checkbox(&mut d.media_muted, "Mute");
+                        });
+                        let mut media_mon = d
+                            .payload
+                            .get("monitorType")
+                            .and_then(Value::as_u64)
+                            .map(|v| v.clamp(1, 3) as u8)
+                            .unwrap_or(1);
+                        let media_mon_txt = match media_mon {
+                            1 => "Stream Only (Recommended)",
+                            2 => "PC Only",
+                            _ => "Stream + PC",
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label("Audio Monitoring");
+                            let mut changed_mon = false;
+                            egui::ComboBox::from_id_salt("edit_media_monitor")
+                                .selected_text(media_mon_txt)
+                                .show_ui(ui, |ui| {
+                                    for (val, lbl) in [
+                                        (1_u8, "Stream Only (Recommended)"),
+                                        (2_u8, "PC Only"),
+                                        (3_u8, "Stream + PC"),
+                                    ] {
+                                        changed_mon |=
+                                            ui.selectable_value(&mut media_mon, val, lbl).changed();
+                                    }
+                                });
+                            if changed_mon {
+                                if !d.payload.is_object() {
+                                    d.payload = json!({});
+                                }
+                                d.payload["monitorType"] = json!(media_mon);
+                            }
                         });
                         ui.small(
                             "Done applies playback settings. Hidden media closes automatically.",
@@ -1168,6 +1407,37 @@ impl StudioLiteApp {
             ctx.request_repaint();
             play_live_alert_sound(kind, &self.project_root, &self.profile.live_feed_settings);
         }
+        if check_mobile_firewall_props {
+            self.spawn_mobile_cast_firewall_check(false);
+        }
+        if repair_mobile_firewall_props {
+            self.spawn_mobile_cast_firewall_repair();
+        }
+        if let Some(lid) = reconnect_mobile_cast_props {
+            self.reconnect_mobile_cast_layer(&lid);
+        }
+        if let Some(dev_id) = monitor_device_update {
+            self.profile.monitor_device_id = dev_id;
+            self.push_monitor_device();
+            self.save_profile();
+        }
+        if let Some((lid, vol, muted, mon)) = live_visual_audio_update {
+            if let Some(client) = self.bridge.clone() {
+                thread::spawn(move || {
+                    let _ = client.call(
+                        "mediasdk.setVisualAudio",
+                        json!({
+                            "clientId": lid,
+                            "volume": vol,
+                            "muted": muted,
+                            "monitorType": mon,
+                        }),
+                        Duration::from_secs(4),
+                    );
+                });
+            }
+            self.save_profile();
+        }
         if clicked_done_props
             && let Some(d) = draft.as_deref()
             && let Some(layer) = self
@@ -1261,6 +1531,12 @@ fn apply_decoder_settings(layer: &mut ObsLayer, draft: &ObsLayer) -> bool {
             layer.media_restart_on_active = draft.media_restart_on_active;
             layer.media_muted = draft.media_muted;
             layer.media_volume = draft.media_volume;
+            if let Some(mon) = draft.payload.get("monitorType") {
+                if !layer.payload.is_object() {
+                    layer.payload = json!({});
+                }
+                layer.payload["monitorType"] = mon.clone();
+            }
         }
         _ => return false,
     }

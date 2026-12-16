@@ -40,6 +40,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     recordAppliedVisualUniAttr,
     refreshVisualClientCrop,
     resolveAppAudioTarget,
+    resolveAndSyncMonitorDevice,
     resolveAudioDeviceForChannel,
     resolveLiveWindowParam,
     scheduleWindowFallback,
@@ -190,7 +191,15 @@ module.exports = function createSceneRpcHandlers(ctx) {
       state.compactPreview = params.compactPreview === true;
     }
     await ensureCanvasReady(width, height, fps, layoutMode);
+    const flushDeferredModeSwitch = async () => {
+      if (state.deferredModeSwitchCanvasId) {
+        const deferredCid = state.deferredModeSwitchCanvasId;
+        state.deferredModeSwitchCanvasId = null;
+        await cleanupDeferredTransitionScene(deferredCid).catch(() => {});
+      }
+    };
 
+    try {
     state.previewEnabled = previewEnabled;
     // Run STService shared-texture negotiation concurrently with layer creation so adding a
     // Browser Source spawns its offscreen BrowserWindow immediately without waiting on STService.
@@ -235,8 +244,14 @@ module.exports = function createSceneRpcHandlers(ctx) {
           newCanvasId,
         ]);
 
-        // The outgoing and incoming canvases cannot own the same camera or CastMate service.
-        const incomingCast = desiredLayers.some(l => l.kind === 'mobile_cast');
+        // The outgoing and incoming canvases cannot own the same camera, or two incompatible CastMate protocols.
+        // Same-signature Mobile Cast receivers stay in `retainedOldEntries` so the incoming canvas can
+        // `ls_layout.CloneVisual` the live Bytelink source without dropping USB/AirPlay mirroring.
+        const incomingCastLayers = desiredLayers.filter(
+          (l) => String(l.kind || '').trim().toLowerCase() === 'mobile_cast'
+        );
+        const incomingCast = incomingCastLayers.length > 0;
+        const incomingCastSigs = new Set(incomingCastLayers.map((l) => buildSceneLayerSignature(l)));
         const incomingCameraKeys = new Set(
           desiredLayers
             .filter((l) => String(l.kind || '').trim().toLowerCase() === 'camera')
@@ -245,8 +260,16 @@ module.exports = function createSceneRpcHandlers(ctx) {
         const retainedOldEntries = [];
         const releaseOldIds = [];
         for (const [cid, entry] of state.visualLayerMap.entries()) {
-          if ((entry.kind === 'mobile_cast' && incomingCast) ||
+          const incompatibleCast =
+            entry.kind === 'mobile_cast' &&
+            incomingCast &&
+            !(state.usingLayoutScene && incomingCastSigs.has(entry.signature));
+          if (incompatibleCast ||
               (entry.kind === 'camera' && incomingCameraKeys.has(String(entry.layer?.sourceKey || '')))) {
+            if (entry.backend === 'ls_bytelink') {
+              state.lastBytelinkDestroyAt = Date.now();
+              state.lastMobileCastStatus = null;
+            }
             clearVisualResyncTimer(entry.visualId);
             await destroyEntryVisualFilters(entry).catch(() => {});
             releaseOldIds.push(entry.visualId);
@@ -310,10 +333,19 @@ module.exports = function createSceneRpcHandlers(ctx) {
       await applyLayoutCanvasViewport(width, height);
     };
 
+    // Apply configured audio monitoring output device before creating Mobile Cast / Media layers
+    if (params.monitorDeviceId !== undefined && typeof resolveAndSyncMonitorDevice === 'function') {
+      await resolveAndSyncMonitorDevice(params.monitorDeviceId);
+    }
+
     // 1. Remove layers no longer in the active scene (only when updating the same canvas in-place)
     const toRemoveVisuals = [];
     for (const [clientId, entry] of state.visualLayerMap.entries()) {
       if (!desiredIds.has(clientId)) {
+        if (entry.backend === 'ls_bytelink') {
+          state.lastBytelinkDestroyAt = Date.now();
+          state.lastMobileCastStatus = null;
+        }
         clearGameFallbackTimer(clientId);
         clearVisualResyncTimer(entry.visualId);
         await destroyEntryVisualFilters(entry);
@@ -411,6 +443,10 @@ module.exports = function createSceneRpcHandlers(ctx) {
         (String(existing.windowParam?.hwnd) !== String(target.windowParam.hwnd) ||
          String(existing.windowParam?.pid) !== String(target.windowParam.pid));
       if (existing && (existing.signature !== sig || unavailable || reopened)) {
+        if (existing.backend === 'ls_bytelink') {
+          state.lastBytelinkDestroyAt = Date.now();
+          state.lastMobileCastStatus = null;
+        }
         clearGameFallbackTimer(clientId);
         clearVisualResyncTimer(existing.visualId);
         await destroyEntryVisualFilters(existing);
@@ -445,7 +481,89 @@ module.exports = function createSceneRpcHandlers(ctx) {
           if (normKind === 'mobile_cast' && [...state.visualLayerMap.values()].some(e => e.backend === 'ls_bytelink')) {
             throw new Error('Only one Mobile Cast receiver can run at a time. Hide the other phone source first.');
           }
-          const created = await createVisualForLayer(layer, width, height, fps, target ? { target } : liveSources);
+          let created = null;
+          if (normKind === 'mobile_cast' && state.usingLayoutScene) {
+            let reusableCast = null;
+            const searchPools = [];
+            if (pendingSceneSwitchTransition?.outgoing?.visualEntries) {
+              searchPools.push(pendingSceneSwitchTransition.outgoing.visualEntries);
+            }
+            for (const pending of state.pendingTransitionCleanups.values()) {
+              if (pending?.visualEntries) searchPools.push(pending.visualEntries);
+            }
+            for (const pool of searchPools) {
+              for (const [, cand] of pool) {
+                if (cand && cand.backend === 'ls_bytelink' && cand.signature === sig && cand.visualId) {
+                  reusableCast = cand;
+                  break;
+                }
+              }
+              if (reusableCast) break;
+            }
+            if (reusableCast) {
+              const liveLayer =
+                reusableCast.sourceWidth >= 16 && reusableCast.sourceHeight >= 16
+                  ? { ...layer, sourceWidth: reusableCast.sourceWidth, sourceHeight: reusableCast.sourceHeight }
+                  : layer;
+              const cloneAttr = buildVisualUniAttrForEntry(
+                { ...reusableCast, layer: liveLayer },
+                liveLayer,
+                width,
+                height,
+                fps
+              );
+              const cloned = await callMediaSdk('ls_layout.CloneVisual', {
+                originVisualId: reusableCast.visualId,
+                visualUniAttr: cloneAttr,
+              }).catch(() => null);
+              if (cloned?.targetVisualId && cloned.targetVisualId !== '0') {
+                const clonedVid = String(cloned.targetVisualId);
+                reusableCast.clonedToVisualId = clonedVid;
+                const payload = layer.payload && typeof layer.payload === 'object' ? layer.payload : {};
+                const protocol = Number(payload.protocol ?? 1);
+                const castName =
+                  String(payload.castName || '').trim() ||
+                  (protocol % 2 ? 'TTLiveStudioIOS' : 'TTLiveStudioAndroid');
+                const carriedStatus =
+                  state.lastMobileCastStatus && state.lastMobileCastStatus.protocol === protocol
+                    ? { ...state.lastMobileCastStatus, castName }
+                    : {
+                        protocol,
+                        state: 'waiting',
+                        eventCode: 0,
+                        deviceModel: '',
+                        reason: '',
+                        message: '',
+                        castName,
+                      };
+                state.lastMobileCastStatus = carriedStatus;
+                sendEvent('mobile_cast.status', {
+                  layerId: clientId,
+                  ...carriedStatus,
+                });
+                created = {
+                  visualId: clonedVid,
+                  sourceId: reusableCast.sourceId,
+                  effectiveType: 9,
+                  backend: 'ls_bytelink',
+                  method: 'mobile_cast',
+                  windowParam: null,
+                  matchedLive: true,
+                  sourceWidth: Number(reusableCast.sourceWidth) || Number(layer.sourceWidth) || 720,
+                  sourceHeight: Number(reusableCast.sourceHeight) || Number(layer.sourceHeight) || 1280,
+                  uniAttr: cloneAttr,
+                };
+              }
+            }
+            // If CloneVisual was unavailable or signature differed, release any deferred old CastMate
+            // receiver before opening a new one so two receivers never collide on the USB/AirPlay port.
+            if (!created && state.deferredModeSwitchCanvasId) {
+              await flushDeferredModeSwitch();
+            }
+          }
+          if (!created) {
+            created = await createVisualForLayer(layer, width, height, fps, target ? { target } : liveSources);
+          }
           if (created?.visualId && created.visualId !== '0') {
             const entry = {
               visualId: created.visualId,
@@ -645,6 +763,8 @@ module.exports = function createSceneRpcHandlers(ctx) {
         }
       }
     }
+
+    await flushDeferredModeSwitch();
 
     if (params.prepareLive || pendingSceneSwitchTransition) {
       const missingOverlay = desiredLayers.find(l =>
@@ -868,6 +988,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
     }
 
     state.activeAudioIds = Array.from(state.audioChannelMap.values()).map((v) => v.audioId);
+    if (typeof ctx.reconcileVisualAudioMonitors === 'function') {
+      await ctx.reconcileVisualAudioMonitors();
+    }
     const surfaceReady = await stSurfacePromise;
 
     return {
@@ -885,6 +1008,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
       bridgePid: process.pid,
       mediaServerPid: state.mediaServerPid,
     };
+    } finally {
+      await flushDeferredModeSwitch();
+    }
   },
 
   // Fast single-layer transform update for smooth OBS canvas drag/resize

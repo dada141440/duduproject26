@@ -28,6 +28,12 @@ pub fn is_camera_installed(project_root: &Path) -> bool {
     camera_support_ready(&project_root.join(".runtime"))
 }
 
+/// Camera support ships with every engine install: the lean core files plus the webcam
+/// visual filter and `libeffect` libraries that `ls_camera.Create` needs.
+fn classify_engine_or_camera_file(path: &str) -> Option<bool> {
+    classify_engine_file(path).or_else(|| camera_file(path).then_some(false))
+}
+
 fn camera_file(path: &str) -> bool {
     let p = path.trim_start_matches('/').to_ascii_lowercase();
     !p.contains("..")
@@ -104,15 +110,16 @@ mod download;
 mod nsis;
 mod winhttp;
 
+pub use mobile_cast::{
+    MobileCastFirewallStatus, check_mobile_cast_firewall_status, classify_mobile_casting_file,
+    commit_verified_mobile_cast_files, encode_powershell_utf16le_base64,
+    install_mobile_casting_from_cdn, is_mobile_casting_installed, parse_firewall_check_output,
+    repair_mobile_cast_firewall, run_mobile_cast_usb_driver_once, suppress_mobile_cast_auto_uac,
+    uninstall_mobile_casting, verify_mobile_cast_binaries_authenticode,
+    verify_usb_driver_against_marker, windows_powershell_exe,
+};
 #[cfg(test)]
 use mobile_cast::{USB_DRIVER_INTEGRITY_ERR, compute_md5_hex};
-pub use mobile_cast::{
-    classify_mobile_casting_file, commit_verified_mobile_cast_files,
-    install_mobile_casting_from_cdn, is_mobile_casting_installed, run_mobile_cast_usb_driver_once,
-    suppress_mobile_cast_auto_uac, uninstall_mobile_casting,
-    verify_mobile_cast_binaries_authenticode, verify_usb_driver_against_marker,
-    windows_powershell_exe,
-};
 pub use nsis::{
     coalesce_range_batches, extract_and_verify_nsis_entry, find_nsis_firstheader,
     parse_nsis_engine_manifest, parse_nsis_manifest_with_filter,
@@ -903,11 +910,8 @@ pub fn prepare_engine_from_cdn<'a>(
     });
 
     check_cancelled(cancel)?;
-    // An explicit engine update should also refresh camera support if it was installed.
-    let with_camera = is_camera_installed(project_root);
-    let (manifest, hashes) = download::load_manifest(&release.url, cancel, |p| {
-        classify_engine_file(p).or_else(|| (with_camera && camera_file(p)).then_some(false))
-    })?;
+    let (manifest, hashes) =
+        download::load_manifest(&release.url, cancel, classify_engine_or_camera_file)?;
     let files_total = manifest.files.len();
     if !manifest.files.iter().any(|f| f.temp_only) {
         return Err(
@@ -1232,7 +1236,16 @@ mod tests {
         for path in [CAMERA_FILTER, CAMERA_EFFECT] {
             assert_eq!(classify_engine_file(path), None);
             assert!(camera_file(path));
+            // Every engine install bundles camera support without an Extension Hub step.
+            assert_eq!(classify_engine_or_camera_file(path), Some(false));
         }
+        assert_eq!(classify_engine_or_camera_file("lynx.dll"), None);
+        assert_eq!(
+            classify_engine_or_camera_file(
+                "resources/app/electron/sdk/lib/MediaSDK_V2/plugins/bytelink_visual_source.dll"
+            ),
+            None
+        );
         for suffix in [
             "acast.dll",
             "QCast.dll",
@@ -1894,5 +1907,93 @@ mod tests {
             extract_and_verify_nsis_entry(&corrupt_comp, 0, corrupt_comp.len() as u64, "bad.dll")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn mobile_cast_firewall_parser_and_utf16le_encoder_work() {
+        assert_eq!(
+            parse_firewall_check_output("noise\nreq=4;allow=4;block=0\n"),
+            Some((4, 4, false))
+        );
+        assert_eq!(
+            parse_firewall_check_output("req=6;allow=7;block=1"),
+            Some((6, 7, true))
+        );
+        assert_eq!(parse_firewall_check_output("garbage"), None);
+        assert_eq!(parse_firewall_check_output("req=8;allow=4;block=0"), None);
+        assert_eq!(parse_firewall_check_output("req=4;allow=4;block=2"), None);
+
+        // Active Public network (`req = 4`) allowed on Public (`allow = 4`) needs NO repair
+        // even if Private (`2`) has no separate rule.
+        let public_active_ok = MobileCastFirewallStatus {
+            mediasdk_exe_exists: true,
+            required_profile_mask: 4,
+            allowed_profile_mask: 4,
+            has_block_rule: false,
+            checked: true,
+        };
+        assert!(!public_active_ok.needs_repair());
+
+        // Active Private network (`req = 2`) when only Public (`allow = 4`) is allowed needs repair.
+        let missing_active_priv = MobileCastFirewallStatus {
+            required_profile_mask: 2,
+            allowed_profile_mask: 4,
+            ..public_active_ok.clone()
+        };
+        assert!(missing_active_priv.needs_repair());
+
+        // All-profiles rule (`allow = 7`) covers multi-profile active mask (`req = 6`).
+        let all_profiles_ok = MobileCastFirewallStatus {
+            required_profile_mask: 6,
+            allowed_profile_mask: 7,
+            ..public_active_ok.clone()
+        };
+        assert!(!all_profiles_ok.needs_repair());
+
+        let blocked = MobileCastFirewallStatus {
+            has_block_rule: true,
+            ..public_active_ok.clone()
+        };
+        assert!(blocked.needs_repair());
+
+        let unchecked = MobileCastFirewallStatus {
+            checked: false,
+            ..missing_active_priv
+        };
+        assert!(!unchecked.needs_repair());
+
+        // "Hi" in UTF-16LE is [0x48, 0x00, 0x69, 0x00] -> base64 "SABpAA=="
+        assert_eq!(encode_powershell_utf16le_base64("Hi"), "SABpAA==");
+
+        let missing_dir = std::env::temp_dir().join(format!(
+            "ttl_fw_missing_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let st_missing = check_mobile_cast_firewall_status(&missing_dir);
+        assert!(!st_missing.mediasdk_exe_exists);
+        assert!(st_missing.checked);
+        assert!(!st_missing.needs_repair());
+
+        #[cfg(target_os = "windows")]
+        {
+            let sdk_lib = missing_dir
+                .join(".runtime")
+                .join("resources")
+                .join("app")
+                .join("electron")
+                .join("sdk")
+                .join("lib");
+            std::fs::create_dir_all(&sdk_lib).unwrap();
+            std::fs::write(sdk_lib.join("MediaSDK_Server.exe"), b"MZdummy").unwrap();
+            let st_unallowed = check_mobile_cast_firewall_status(&missing_dir);
+            let _ = std::fs::remove_dir_all(&missing_dir);
+            assert!(st_unallowed.mediasdk_exe_exists);
+            assert!(st_unallowed.checked);
+            assert_eq!(st_unallowed.allowed_profile_mask, 0);
+            assert!(!st_unallowed.has_block_rule);
+        }
     }
 }

@@ -728,7 +728,32 @@ function collectOrderedImageUrls(...imageObjs) {
     }
   }
   candidates.sort((a, b) => b.score - a.score || a.order - b.order);
-  return candidates.slice(0, 6).map((c) => c.url);
+  const ordered = candidates.slice(0, 6).map((c) => c.url);
+  // Windows Chromium cannot decode image/heic natively; if an iOS viewer's url_list only carries
+  // .heic/.heif CDN URLs, append .jpeg/.webp sibling fallbacks so public tplv edges still resolve.
+  if (candidates.length > 0 && candidates[0].score === 0) {
+    for (const c of candidates) {
+      if (ordered.length >= 6) break;
+      try {
+        const parsed = new URL(c.url);
+        if (/\.(heic|heif)$/i.test(parsed.pathname)) {
+          for (const ext of ['.jpeg', '.webp']) {
+            if (ordered.length >= 6) break;
+            const alt = new URL(c.url);
+            alt.pathname = parsed.pathname.replace(/\.(heic|heif)$/i, ext);
+            const altStr = alt.toString();
+            if (!seen.has(altStr)) {
+              seen.add(altStr);
+              ordered.push(altStr);
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed URLs during fallback expansion.
+      }
+    }
+  }
+  return ordered;
 }
 
 function selectPreferredImageUrl(...imageObjs) {

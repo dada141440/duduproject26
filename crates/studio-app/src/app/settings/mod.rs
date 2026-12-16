@@ -94,6 +94,7 @@ impl StudioLiteApp {
         self.ui_modal_advanced_audio_properties(ctx);
         self.ui_modal_manage_broadcast(ctx);
         self.ui_modal_obs_import(ctx);
+        self.ui_modal_export_scenes(ctx);
         self.ui_modal_boost_cards(ctx);
         self.ui_modal_confirm(ctx);
         self.ui_modal_obs_settings(ctx);
@@ -121,7 +122,7 @@ impl StudioLiteApp {
             |ui, _inner_w| {
                 ui.label(
                     RichText::new(
-                        "Install the core streaming engine from TikTok. Add camera support and mobile casting later in Extension Hub.",
+                        "Install the core streaming engine from TikTok. Add mobile casting later in Extension Hub.",
                     )
                     .color(TEXT_SECONDARY)
                     .size(12.0),
@@ -305,7 +306,7 @@ impl StudioLiteApp {
                     );
                 }
 
-                ui.small("Lite exports restore the current orientation. Switch orientation and import again for the other layout.");
+                ui.small("Supports Studio Lite (.ttls bundle / .json), OBS Studio (.json), and Streamlabs (.json / .overlay). Dual-orientation Lite exports restore both layouts automatically.");
                 let can_import = !self.obs_import_selected_path.trim().is_empty()
                     && Path::new(self.obs_import_selected_path.trim()).is_file();
                 modal_footer_sep(ui, inner_w);
@@ -346,6 +347,252 @@ impl StudioLiteApp {
         }
         if should_close || !open {
             self.show_obs_import_modal = false;
+        }
+    }
+
+    pub(in crate::app) fn ui_modal_export_scenes(&mut self, ctx: &egui::Context) {
+        if !self.show_scene_export_modal {
+            return;
+        }
+        let mut open = self.show_scene_export_modal;
+        let mut should_close = false;
+        let mut trigger_export: Option<SceneExportOptions> = None;
+
+        // Prune any stale IDs if scenes changed while the modal was closed.
+        let valid_ids: HashSet<String> = self.profile.scenes.iter().map(|s| s.id.clone()).collect();
+        self.scene_export_selected_ids
+            .retain(|id| valid_ids.contains(id));
+
+        let selected_ordered: Vec<String> = self
+            .profile
+            .scenes
+            .iter()
+            .filter(|s| self.scene_export_selected_ids.contains(&s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        let has_other_layout = self
+            .profile
+            .other_layout
+            .as_ref()
+            .is_some_and(|l| !l.scenes.is_empty());
+        let other_orient_label = if self.profile.is_portrait {
+            "Landscape"
+        } else {
+            "Portrait"
+        };
+        let other_count = self
+            .profile
+            .other_layout
+            .as_ref()
+            .map_or(0, |l| l.scenes.len());
+
+        let current_opts = SceneExportOptions {
+            format: self.scene_export_format,
+            selected_scene_ids: selected_ordered.clone(),
+            include_other_layout: has_other_layout && self.scene_export_include_other_layout,
+            strip_browser_urls: self.scene_export_strip_browser_urls,
+        };
+        let summary = if selected_ordered.is_empty() {
+            SceneExportSummary::default()
+        } else {
+            summarize_scene_export(&self.profile, &current_opts)
+        };
+
+        show_studio_modal(
+            ctx,
+            "obs_scene_export_modal",
+            "Export Scenes",
+            Some(ObsIcon::Scene),
+            480.0,
+            &mut open,
+            |ui, inner_w| {
+                ui.label(
+                    RichText::new("Export Format")
+                        .color(TEXT_SECONDARY)
+                        .size(11.5),
+                );
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.scene_export_format,
+                        SceneExportFormat::PortableBundle,
+                        "Portable Bundle (.ttls — includes images, media & LUTs)",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.scene_export_format,
+                        SceneExportFormat::Json,
+                        "Scene JSON (.json — lightweight, file paths only)",
+                    );
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Scenes to Export")
+                            .color(TEXT_SECONDARY)
+                            .size(11.5),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui.small_button("Active Only").clicked() {
+                            self.scene_export_selected_ids.clear();
+                            if let Some(sc) = self.profile.scenes.get(self.profile.active_scene_idx)
+                            {
+                                self.scene_export_selected_ids.insert(sc.id.clone());
+                            }
+                        }
+                        if ui.small_button("Select All").clicked() {
+                            for sc in &self.profile.scenes {
+                                self.scene_export_selected_ids.insert(sc.id.clone());
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(BG_STAGE)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(5))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("export_scenes_checklist")
+                            .max_height(150.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, sc) in self.profile.scenes.iter().enumerate() {
+                                    let mut checked =
+                                        self.scene_export_selected_ids.contains(&sc.id);
+                                    let src_cnt = sc
+                                        .layers
+                                        .iter()
+                                        .filter(|l| l.kind != LayerKind::Group)
+                                        .count();
+                                    let active_tag = if idx == self.profile.active_scene_idx {
+                                        " (Active)"
+                                    } else {
+                                        ""
+                                    };
+                                    let label = format!(
+                                        "{}{} — {} source(s)",
+                                        sc.name, active_tag, src_cnt
+                                    );
+                                    if ui.checkbox(&mut checked, label).changed() {
+                                        if checked {
+                                            self.scene_export_selected_ids.insert(sc.id.clone());
+                                        } else {
+                                            self.scene_export_selected_ids.remove(&sc.id);
+                                        }
+                                    }
+                                }
+                            });
+                    });
+
+                if !summary.auto_included_nested.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Auto-included nested scene(s): {}",
+                            summary.auto_included_nested.join(", ")
+                        ))
+                        .color(TEXT_MUTED)
+                        .size(11.0),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.add_enabled_ui(has_other_layout, |ui| {
+                    let lbl = if has_other_layout {
+                        format!("Include {other_orient_label} layout ({other_count} scene(s))")
+                    } else {
+                        format!("No {other_orient_label} layout saved")
+                    };
+                    ui.checkbox(&mut self.scene_export_include_other_layout, lbl);
+                });
+
+                let strip_lbl = if summary.browser_url_count > 0 {
+                    format!(
+                        "Strip Browser Source URLs ({} found — hides SociaBuzz / Saweria alert keys)",
+                        summary.browser_url_count
+                    )
+                } else {
+                    "Strip Browser Source URLs (for sharing publicly)".to_string()
+                };
+                ui.checkbox(&mut self.scene_export_strip_browser_urls, strip_lbl);
+
+                ui.add_space(8.0);
+                let size_mb = summary.local_asset_bytes as f64 / (1024.0 * 1024.0);
+                let asset_text = if self.scene_export_format == SceneExportFormat::PortableBundle {
+                    format!(
+                        " · {} file(s) bundled ({size_mb:.1} MB)",
+                        summary.local_asset_count
+                    )
+                } else {
+                    format!(
+                        " · {} local file path(s) referenced",
+                        summary.local_asset_count
+                    )
+                };
+                let total_scenes = summary.scene_count + summary.other_layout_scenes;
+                ui.label(
+                    RichText::new(format!(
+                        "Summary: {total_scenes} scene(s) · {} source(s){asset_text}",
+                        summary.layer_count
+                    ))
+                    .color(TEXT_SECONDARY)
+                    .size(11.5),
+                );
+                if summary.missing_asset_count > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Warning: {} referenced local file(s) were not found on disk and will be skipped.",
+                            summary.missing_asset_count
+                        ))
+                        .color(Color32::from_rgb(251, 191, 36))
+                        .size(11.0),
+                    );
+                }
+
+                if let Some(status) = &self.scene_export_status {
+                    ui.add_space(6.0);
+                    let is_ok = status.starts_with("Exported ");
+                    ui.label(
+                        RichText::new(status)
+                            .color(if is_ok {
+                                Color32::from_rgb(74, 222, 128)
+                            } else {
+                                Color32::from_rgb(248, 113, 113)
+                            })
+                            .size(11.5),
+                    );
+                }
+
+                let can_export = !selected_ordered.is_empty() && !self.scene_export_busy;
+                let btn_lbl = if self.scene_export_busy {
+                    "Exporting..."
+                } else {
+                    "Export..."
+                };
+                modal_footer_sep(ui, inner_w);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if modal_primary_button(ui, btn_lbl, can_export).clicked() && can_export {
+                        trigger_export = Some(current_opts.clone());
+                    }
+                    if modal_secondary_button(ui, "Cancel").clicked() {
+                        should_close = true;
+                    }
+                });
+            },
+        );
+
+        if let Some(opts) = trigger_export {
+            self.export_scenes_with_options(opts);
+        }
+        if should_close || !open {
+            self.show_scene_export_modal = false;
         }
     }
 

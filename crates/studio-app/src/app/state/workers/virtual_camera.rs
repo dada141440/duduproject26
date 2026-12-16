@@ -171,7 +171,7 @@ impl VirtualCamera {
                 let start = Instant::now();
                 loop {
                     let tick = Instant::now();
-                    let Some(current) = *input.lock().unwrap() else {
+                    let Some(current) = *input.lock().unwrap_or_else(|e| e.into_inner()) else {
                         return Ok(());
                     };
                     let img = reader
@@ -182,7 +182,7 @@ impl VirtualCamera {
                     }
                     nv12(&img, &mut data);
                     crate::win_preview::recycle_frame_buffer(img.pixels);
-                    if *input.lock().unwrap() == Some(current) {
+                    if *input.lock().unwrap_or_else(|e| e.into_inner()) == Some(current) {
                         queue.write(&data, start.elapsed().as_nanos() as u64);
                     }
                     thread::park_timeout(
@@ -206,7 +206,7 @@ impl VirtualCamera {
                 .unwrap_or_else(|_| Err("Virtual Camera worker stopped unexpectedly.".into()))
                 .and(Err("Virtual Camera stopped.".into()));
         }
-        *self.target.lock().unwrap() = surface;
+        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = surface;
         surface
             .map(|_| ())
             .ok_or_else(|| "Virtual Camera stopped because Program disconnected.".into())
@@ -214,9 +214,12 @@ impl VirtualCamera {
 }
 impl Drop for VirtualCamera {
     fn drop(&mut self) {
-        *self.target.lock().unwrap() = None;
+        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(job) = self.job.take() {
             job.thread().unpark();
+            // Wait for the worker thread to release the shared-memory queue before returning,
+            // preventing ERROR_ALREADY_EXISTS on rapid Off -> On toggles.
+            let _ = job.join();
         }
     }
 }

@@ -147,9 +147,13 @@ impl StudioLiteApp {
     pub(super) fn toggle_feed_popout(&mut self) {
         self.feed_css_editor = None;
         self.live_feed_popped_out = !self.live_feed_popped_out;
+        self.live_feed_always_on_top = self.profile.live_feed_settings.popout_always_on_top;
         self.live_feed_settings_open = false;
+        self.live_feed_applied_topmost = None;
+        self.live_feed_last_topmost_check = None;
         self.live_feed_applied_transparency = None;
         self.live_feed_popout_icon_applied = false;
+        self.live_feed_popout_detached = false;
     }
 
     fn edit_menu(&mut self, ui: &mut egui::Ui) {
@@ -298,7 +302,7 @@ impl StudioLiteApp {
             self.execute_hotkey_action(HotkeyAction::RenameScene);
         }
         if menu_command(ui, "Export Scenes...", true, None) {
-            self.export_scenes();
+            self.open_scene_export_modal(None);
         }
         if menu_command(ui, "Import Scenes...", true, None) {
             self.open_scene_import();

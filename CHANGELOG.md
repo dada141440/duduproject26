@@ -2,44 +2,47 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
-## [1.6.3] - 2026-12-15
+## [1.6.3] - 2026-12-16
 
-### Installation
+### Live Feed & Pop-Out Overlay
 
+- **Always-on-top & independent pop-out**: Pop-out Live Feed now defaults to floating above games and other apps (**Pin**), detaches from the main owner window so minimizing Studio Lite never hides Live Feed, and keeps smooth 60 FPS preview pacing active.
+- **Background-only Glass transparency**: **Glass** mode uses Win32 DWM per-pixel alpha compositing (**Background** `0%–100%` and **Clear**) so only the window and card backgrounds become transparent while viewer chat text, usernames, badges, and profile photos stay 100% crisp and opaque with high-contrast text shadows.
+- **Flicker-free viewer profile photos**: Canonical query-stripped CDN caching, per-viewer avatar memory across events, iOS `.heic`/`.heif` fallback URLs, and 512-slot pinned LRU GPU caching eliminate blinking between real TikTok profile photos and letter monograms.
+
+### Audio, Video & Mobile Casting
+
+- **Eliminated double Mobile Cast audio**: Automatically switches Mobile Cast and Media Source effective monitoring from stream+device to device-only whenever an active Desktop Audio channel captures the same output endpoint.
+- **Auto-follow phone rotation & BT.709 color**: Mobile Cast tracks live `Portrait <-> Landscape` phone rotation events (`sourceID` & `visualID`) to re-fit and center on the canvas automatically, with explicit `BT.709` color configuration.
+- **Studio-grade audio & default anti-noise**: Prioritizes full-bandwidth `FFMPEG_AAC` (`256 kbps` AAC-LC) over SBR-forced `FDK_AAC`, enables microphone noise suppression by default (`Lyrax AINR` / `Speex` DSP), and warns in Mic Properties when the Windows microphone input is muted or below `20%`.
+- **Universal HD & Low-Spec hardware tiers**: Automatically classifies hardware into `High`, `Balanced`, and `LowSpec` tiers (`NVENC p4 VBR` with 2 B-frames on dedicated GPUs; `ByteVC0 ultrafast`/`superfast` and adaptive preview caps on CPU-only PCs).
+
+### Installation & Single-Instance Safety
+
+- **Single-instance guard**: Launching Studio Lite while an instance is already open now restores and focuses the active window instead of restarting `.runtime` processes, and `--self-check` automatically runs in non-destructive offline mode when a session is active.
 - During reinstall, move a leftover MediaSDK game capture plugin to a separate backup folder when it is the only file in the old runtime. Keep saved profiles in place.
 - If Setup finds other files or cannot move the plugin, suggest an unused folder. Review the location and click Install Now again to confirm.
 
-### Program and overlays
+### Program, Overlays & Scene Backups
 
 - Show the MediaSDK composition during streaming and recording. Check overlay visibility and layer order before LIVE, after confirmation and periodically during LIVE. Try to reattach missing layers.
 - Update Alert Box on Program while editing another scene in Studio Mode.
 - Retry rejected sources individually, release stale canvases when switching orientation and rebuild an empty standalone canvas once while offline.
+- Export scenes (portable `.zip` bundle with local assets or JSON collection) across both configured orientations, and import each orientation separately.
 
-### Scene backups
-
-- Export both configured layouts to JSON. Import each orientation separately.
-
-### Source editing
+### Source Editing & Virtual Camera
 
 - Move and resize a selected Browser between alerts, even when the page is fully transparent.
 - Hold Ctrl while resizing to preserve proportions. Alt-drag a Media Source handle to crop it. Reset Crop restores the full image.
 - Copy sources independently, choose initial visibility, filter devices and cancel property edits.
+- Send Program video to the Windows OBS Virtual Camera driver on request (experimental).
 
-### Virtual Camera
+### Preview & Resource Optimization
 
-- Send Program video to the Windows OBS Virtual Camera driver on request. This output is experimental.
-
-### Preview
-
-- Draw the visible Windows cursor in local display, window and game previews when Show Cursor is enabled. Detect small changes across the entire frame.
-- Use the same live preview cadence for both orientations. Retry transient shared texture failures up to three times and discard stale browser bounds when the scene changes.
-- Enable Low Power Preview by default. Reduce editor work in portrait, in the background and under load while keeping encoder settings unchanged.
-- Reuse confirmed SDK textures, combine pending requests and retry at native size if compact preview fails. Limit JPEG fallback requests.
-- Pause browser selection readbacks when preview sleeps. Apply Browser page and Media playback edits on Done to avoid repeated decoder restarts.
-
-### Resource use
-
-- Skip camera enumeration without the Camera extension. Release inactive scene images and pending uploads. Limit recycled preview buffers to 8 MiB.
+- Smooth `60 FPS` native preview while LIVE/recording or using Pop-Out Live Feed when Low Power Preview is off and the system is not under load, automatically throttling on low-spec or loaded systems without affecting encoder output.
+- Draw the visible Windows cursor in local display, window and game previews when Show Cursor is enabled.
+- Pause 1080p Browser Source hit-test readbacks while unfocused in gameplay unless auto-fit bounds are active.
+- Deduplicate rotating signed CDN avatar textures into single canonical cache slots, reclaim transient viewer avatars and working set pages when a broadcast ends, cap decoded preview caches to `96 MiB`, release WebSocket receive-buffer slabs immediately, and rotate closed `.userdata/logs` files (`<= 24 MiB`).
 - Close the offscreen avatar decoder after 30 seconds of inactivity. Limit cached avatar data to 96 entries and 2 MiB of encoded content.
 
 ## [1.6.2] - 2026-12-15

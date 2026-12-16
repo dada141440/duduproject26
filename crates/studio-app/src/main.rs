@@ -9,11 +9,13 @@ mod win_preview;
 
 use crate::app::{APP_WINDOW_TITLE, StudioLiteApp, resolve_project_root, run_headless_self_check};
 use crate::win_preview::{
-    attach_parent_console_if_needed, enable_per_monitor_dpi_awareness, load_official_tiktok_icon,
+    attach_parent_console_if_needed, enable_per_monitor_dpi_awareness,
+    focus_existing_window_titled, load_official_tiktok_icon,
 };
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::Arc;
+use studio_core::bridge_client::SingleInstanceLock;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     enable_per_monitor_dpi_awareness();
@@ -32,6 +34,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
+    let _instance_lock = if auto_shot.is_none() {
+        let Some(lock) = SingleInstanceLock::try_acquire(&project_root) else {
+            let _ = focus_existing_window_titled(APP_WINDOW_TITLE);
+            return Ok(());
+        };
+        Some(lock)
+    } else {
+        None
+    };
     let auto_open_modal = if auto_shot.is_some() {
         std::env::var("TTL_AUTO_OPEN_MODAL")
             .ok()

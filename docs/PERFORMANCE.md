@@ -4,19 +4,18 @@ Use **Help > LIVE Diagnostics** to inspect capture, encoder and outgoing video s
 
 Include the editor, bridge, MediaSDK and browser processes when reporting memory. The application records memory pressure changes in `.userdata/memory.log`. Summed working sets can count shared pages multiple times. Private bytes measure committed memory and can include pages outside physical RAM.
 
-**Smooth preview tests on Windows, 15 December 2026**
+**Smooth preview & 2-hour LIVE endurance tests on Windows, 16 December 2026**
 
+- Across a continuous **120.4-minute `1080p60` LIVE broadcast** (`124` periodic telemetry snapshots in `.userdata/memory.log` with Desktop Capture, Browser Source overlay, Mobile Cast, and Live Feed active), the Rust editor held **37 GDI objects** from start to finish (zero GDI or kernel handle leaks), and total process-tree working set plateaued steadily around `~1.03 GB`.
+- At startup with MediaSDK and `1080p60` preview active, the process tree measured **`~200 MB` working set** (`~357 MB` private commit) across `6` processes.
+- Unfocused gameplay pauses 1080p Browser Source hit-test readbacks automatically, rotating signed CDN avatar URLs share a single canonical texture slot without duplicating raw pixel buffers, and ending a broadcast trims transient viewer textures and working set pages immediately.
 - After 1,000 switches between 960 x 540 and 396 x 704 preview buffers, the isolated test process had one GDI object, the same count as before the loop.
-- Across 10,000 buffer reuse cycles, the preview pool retained at most four buffers totaling at most 8 MiB. This limit covers only the spare buffers.
+- Across 10,000 buffer reuse cycles, the preview pool retained at most four buffers totaling at most 8 MiB. Decoded preview image caches are bounded to `64 MiB` originals and `32 MiB` resized variants.
 
 The [buffer test](../crates/studio-app/src/win_preview/pool.rs) runs with `cargo test --workspace`. Run the [GDI test](../crates/studio-app/src/win_preview/win32.rs) separately on an interactive Windows desktop. It is marked `#[ignore]` because other tests in the same process can change the object count.
 
-These checks leave long-session MediaSDK memory use and viewer playback unmeasured. For a live test, compare the process measurements above at regular intervals and watch the broadcast on a second device.
+## Resource comparison (v1.6.3)
 
-## Historical comparison (v1.0.0)
+![TikTok LIVE Studio vs Studio Lite v1.6.3 Benchmark](../assets/benchmark-comparison.png)
 
-This chart predates the v1.6 series and cannot predict current resource usage.
-
-![TikTok LIVE Studio vs Studio Lite Benchmark](../assets/benchmark-comparison.png)
-
-*Measured: official TikTok LIVE Studio 1.41.2 vs Studio Lite 1.0.0 (see image footnote for hardware)*
+*Measured on Windows 11 x64 (i5-13500HX · 16 GB RAM · RTX 4050): official TikTok LIVE Studio 1.41.2 vs Studio Lite v1.6.3.*

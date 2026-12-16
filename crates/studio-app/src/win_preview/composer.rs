@@ -185,8 +185,8 @@ type FileSignature = (Option<SystemTime>, u64);
 pub type CachedAlphaBounds = (u32, u32, u32, u32, u32, u32);
 
 const MAX_PREVIEW_SIDE: u32 = 3840;
-const MAX_ORIGINAL_BYTES: usize = 256 * 1024 * 1024;
-const MAX_RESIZED_BYTES: usize = 128 * 1024 * 1024;
+const MAX_ORIGINAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RESIZED_BYTES: usize = 32 * 1024 * 1024;
 // Allow DCI 8K including 16-bit RGBA, but not arbitrary dimensions or file sizes.
 const MAX_DECODE_SIDE: u32 = 8192;
 const MAX_DECODE_BYTES: u64 = 288 * 1024 * 1024;
@@ -331,7 +331,13 @@ impl PreviewImageCache {
         let idle = Duration::from_secs(if critical { 5 } else { 30 });
         let recent = |used| now.duration_since(used) < idle;
         self.originals.retain(|_, entry| recent(entry.last_used));
+        if self.originals.is_empty() {
+            self.originals.shrink_to_fit();
+        }
         self.resized.retain(|_, entry| recent(entry.last_used));
+        if self.resized.is_empty() {
+            self.resized.shrink_to_fit();
+        }
         #[cfg(target_os = "windows")]
         {
             if self.gdi_primary_used.is_some_and(|used| !recent(used)) {

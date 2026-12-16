@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod brand;
+mod brand_raster;
 mod bundle;
 
 use brand::{make_header_logo_image, make_window_icon};
@@ -46,7 +47,7 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(148, 158, 180);
 const TIKTOK_ROSE: Color32 = Color32::from_rgb(254, 44, 85); // #FE2C55
 const TIKTOK_ROSE_HOVER: Color32 = Color32::from_rgb(255, 68, 105);
 const TIKTOK_ROSE_BG: Color32 = Color32::from_rgb(44, 18, 28);
-const TIKTOK_CYAN: Color32 = Color32::from_rgb(37, 244, 238); // #25F4EE
+const TIKTOK_ROSE_DEEP: Color32 = Color32::from_rgb(214, 24, 68);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(34, 197, 132);
 const ACCENT_RED: Color32 = Color32::from_rgb(244, 72, 92);
 
@@ -415,7 +416,7 @@ fn paint_gradient_bar(ui: &mut egui::Ui, rect: Rect, rounding: f32) {
                 rect.bottom(),
             ),
         );
-        let c = lerp_color(TIKTOK_CYAN, TIKTOK_ROSE, t);
+        let c = lerp_color(TIKTOK_ROSE_DEEP, TIKTOK_ROSE, t);
         let cr = if i == 0 {
             CornerRadius {
                 nw: rounding as u8,
@@ -462,7 +463,7 @@ fn paint_tiktok_progress(ui: &mut egui::Ui, frac: f32, status: &str) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(format!("{}%", (clamped * 100.0).floor() as u32))
-                    .color(TIKTOK_CYAN)
+                    .color(TIKTOK_ROSE)
                     .size(11.5)
                     .strong(),
             );
@@ -492,7 +493,7 @@ fn styled_checkbox(ui: &mut egui::Ui, enabled: bool, checked: &mut bool, label: 
                 (
                     BG_INPUT,
                     if resp.hovered() {
-                        TIKTOK_CYAN
+                        TIKTOK_ROSE
                     } else {
                         BORDER_STRONG
                     },
@@ -582,7 +583,7 @@ impl SetupApp {
         self.install_started = Instant::now();
         self.transfer = None;
         self.progress_frac = 0.02;
-        self.status_text = "Preparing installation folder...".into();
+        self.status_text = "Preparing...".into();
         self.cancel_flag.store(false, Ordering::SeqCst);
         self.committing.store(false, Ordering::SeqCst);
         let committing = Arc::clone(&self.committing);
@@ -604,7 +605,7 @@ impl SetupApp {
                 let stage = SetupStage::new(&target_dir)?;
 
                 let extract_weight = if download_engine { 0.15 } else { 0.85 };
-                emit(0.08, "Extracting TikTok LIVE Studio Lite...".into());
+                emit(0.08, "Extracting files...".into());
                 let mut files = extract_bundle(EMBEDDED_PAYLOAD, &stage.0, |done, total| {
                     if cancel.load(Ordering::SeqCst) {
                         return Err("Installation cancelled.".into());
@@ -643,7 +644,7 @@ impl SetupApp {
                     None
                 };
                 let prepared = if download_engine && !reuse {
-                    emit(0.24, "Checking TikTok CDN for latest core engine...".into());
+                    emit(0.24, "Checking for the latest engine...".into());
                     let check = check_engine_release(&target_dir, &cancel)?.for_install();
                     Some(prepare_engine_from_cdn(
                         &target_dir,
@@ -675,7 +676,7 @@ impl SetupApp {
                     sync_bridge_js_into_runtime(&target_dir)?;
                 }
 
-                emit(0.95, "Creating shortcuts & Windows registration...".into());
+                emit(0.95, "Creating shortcuts...".into());
                 register_windows_uninstaller(&target_dir)?;
                 sync_windows_shortcuts(&target_dir, create_start_menu, create_desktop, false)?;
                 emit(1.0, "Installation complete.".into());
@@ -788,11 +789,7 @@ impl eframe::App for SetupApp {
                     self.status_text = format!("Installed to {}", self.install_dir);
                     self.stage = WizardStage::Finished;
                     if self.launch_after && exe.is_file() {
-                        let mut cmd = Command::new(&exe);
-                        if let Some(parent) = exe.parent() {
-                            cmd.current_dir(parent);
-                        }
-                        let _ = cmd.spawn();
+                        launch_installed(&exe);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
@@ -815,52 +812,16 @@ impl eframe::App for SetupApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG_WINDOW).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
-                // Top 3px TikTok Cyan -> Rose signature accent bar
-                let full_w = ui.available_width();
-                let (top_bar, _) = ui.allocate_exact_size(Vec2::new(full_w, 3.0), Sense::hover());
-                paint_gradient_bar(ui, top_bar, 0.0);
-
                 Frame::new()
                     .inner_margin(Margin {
-                        left: 24,
-                        right: 24,
-                        top: 20,
-                        bottom: 18,
+                        left: 26,
+                        right: 26,
+                        top: 22,
+                        bottom: 20,
                     })
                     .show(ui, |ui| {
-                        // Brand header with 44x44 TikTok Logo + title + version pill
-                        ui.horizontal(|ui| {
-                            if let Some(tex) = &self.logo_tex {
-                                ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(40.0)));
-                                ui.add_space(10.0);
-                            }
-                            ui.label(
-                                RichText::new(if self.uninstall_mode {
-                                    "Uninstall TikTok LIVE Studio Lite"
-                                } else {
-                                    "TikTok LIVE Studio Lite"
-                                })
-                                .font(FontId::proportional(20.0))
-                                .color(TEXT_PRIMARY)
-                                .strong(),
-                            );
-                            ui.add_space(6.0);
-                            Frame::new()
-                                .fill(TIKTOK_ROSE_BG)
-                                .stroke(Stroke::new(1.0_f32, TIKTOK_ROSE))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(Margin::symmetric(8, 2))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(format!("v{APP_VERSION}"))
-                                            .color(TIKTOK_ROSE)
-                                            .size(10.5)
-                                            .strong(),
-                                    );
-                                });
-                        });
-
-                        ui.add_space(16.0);
+                        self.ui_header(ui);
+                        ui.add_space(18.0);
 
                         Frame::new()
                             .fill(BG_CARD)
@@ -868,6 +829,7 @@ impl eframe::App for SetupApp {
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::same(18))
                             .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 if self.uninstall_mode {
                                     self.ui_uninstall_body(ui);
                                 } else {
@@ -877,7 +839,11 @@ impl eframe::App for SetupApp {
 
                         if self.suggested_folder {
                             ui.add_space(8.0);
-                            ui.label(RichText::new("The original folder contains other files. Click Install Now to use the new folder above, or Browse to choose another.").color(TIKTOK_CYAN).size(12.0));
+                            ui.label(
+                                RichText::new("Folder not empty. A new folder was chosen.")
+                                    .color(TEXT_MUTED)
+                                    .size(12.0),
+                            );
                         }
                         if let Some(err) = &self.error_text {
                             ui.add_space(10.0);
@@ -887,150 +853,164 @@ impl eframe::App for SetupApp {
                                 .corner_radius(CornerRadius::same(6))
                                 .inner_margin(Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.label(RichText::new(err).color(ACCENT_RED).size(11.5));
                                 });
                         }
 
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::RIGHT), |ui| {
-                            ui.horizontal(|ui| match self.stage {
-                                WizardStage::Configure => {
-                                    let label = if self.uninstall_mode {
-                                        "Uninstall"
-                                    } else {
-                                        "Install Now"
-                                    };
-                                    let fill = if self.uninstall_mode {
-                                        ACCENT_RED
-                                    } else {
-                                        TIKTOK_ROSE
-                                    };
-                                    if ui
-                                        .add_sized(
-                                            Vec2::new(124.0, 34.0),
-                                            egui::Button::new(
-                                                RichText::new(label)
-                                                    .color(Color32::WHITE)
-                                                    .size(13.0)
-                                                    .strong(),
-                                            )
-                                            .fill(fill)
-                                            .corner_radius(CornerRadius::same(7)),
-                                        )
-                                        .clicked()
-                                    {
-                                        if self.uninstall_mode {
-                                            self.start_uninstall(ctx);
-                                        } else {
-                                            self.start_install(ctx);
-                                        }
-                                    }
-                                    ui.add_space(6.0);
-                                    if ui
-                                        .add_sized(
-                                            Vec2::new(88.0, 34.0),
-                                            egui::Button::new(
-                                                RichText::new("Close")
-                                                    .color(TEXT_PRIMARY)
-                                                    .size(12.5),
-                                            )
-                                            .fill(BG_BTN_SECONDARY)
-                                            .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                                            .corner_radius(CornerRadius::same(7)),
-                                        )
-                                        .clicked()
-                                    {
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    }
-                                }
-                                WizardStage::Working => {
-                                    if !self.uninstall_mode
-                                        && !self.committing.load(Ordering::SeqCst)
-                                        && ui
-                                            .add_sized(
-                                                Vec2::new(100.0, 34.0),
-                                                egui::Button::new(
-                                                    RichText::new("Cancel")
-                                                        .color(TEXT_PRIMARY)
-                                                        .size(12.5),
-                                                )
-                                                .fill(BG_BTN_SECONDARY)
-                                                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                                                .corner_radius(CornerRadius::same(7)),
-                                            )
-                                            .clicked()
-                                        && !self.committing.swap(true, Ordering::SeqCst)
-                                    {
-                                        self.cancel_flag.store(true, Ordering::SeqCst);
-                                    }
-                                }
-                                WizardStage::Finished => {
-                                    if !self.uninstall_mode
-                                        && let Some(exe) = self.installed_exe.clone()
-                                        && ui
-                                            .add_sized(
-                                                Vec2::new(128.0, 34.0),
-                                                egui::Button::new(
-                                                    RichText::new("Launch Now")
-                                                        .color(Color32::WHITE)
-                                                        .size(13.0)
-                                                        .strong(),
-                                                )
-                                                .fill(ACCENT_GREEN)
-                                                .corner_radius(CornerRadius::same(7)),
-                                            )
-                                            .clicked()
-                                    {
-                                        let mut cmd = Command::new(&exe);
-                                        if let Some(parent) = exe.parent() {
-                                            cmd.current_dir(parent);
-                                        }
-                                        let _ = cmd.spawn();
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    }
-                                    ui.add_space(6.0);
-                                    if ui
-                                        .add_sized(
-                                            Vec2::new(92.0, 34.0),
-                                            egui::Button::new(
-                                                RichText::new("Finish")
-                                                    .color(TEXT_PRIMARY)
-                                                    .size(12.5),
-                                            )
-                                            .fill(BG_BTN_SECONDARY)
-                                            .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                                            .corner_radius(CornerRadius::same(7)),
-                                        )
-                                        .clicked()
-                                    {
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                    }
-                                }
-                            });
+                            ui.horizontal(|ui| self.ui_footer_buttons(ui, ctx));
                         });
                     });
             });
     }
 }
 
-impl SetupApp {
-    fn ui_install_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.stage == WizardStage::Working {
-            self.ui_install_progress(ui);
-            return;
-        }
-        let enabled = self.stage == WizardStage::Configure;
-        ui.label(
-            RichText::new("INSTALL LOCATION")
-                .color(TIKTOK_CYAN)
-                .size(10.5)
+fn primary_button(ui: &mut egui::Ui, label: &str, fill: Color32, width: f32) -> bool {
+    ui.add_sized(
+        Vec2::new(width, 34.0),
+        egui::Button::new(
+            RichText::new(label)
+                .color(Color32::WHITE)
+                .size(13.0)
                 .strong(),
-        );
+        )
+        .fill(fill)
+        .corner_radius(CornerRadius::same(7)),
+    )
+    .clicked()
+}
+
+fn secondary_button(ui: &mut egui::Ui, label: &str, width: f32) -> bool {
+    ui.add_sized(
+        Vec2::new(width, 34.0),
+        egui::Button::new(RichText::new(label).color(TEXT_PRIMARY).size(12.5))
+            .fill(BG_BTN_SECONDARY)
+            .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
+            .corner_radius(CornerRadius::same(7)),
+    )
+    .clicked()
+}
+
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).color(TEXT_MUTED).size(11.5).strong());
+}
+
+fn launch_installed(exe: &Path) {
+    let mut cmd = Command::new(exe);
+    if let Some(parent) = exe.parent() {
+        cmd.current_dir(parent);
+    }
+    let _ = cmd.spawn();
+}
+
+impl SetupApp {
+    fn ui_header(&self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(tex) = &self.logo_tex {
+                ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(52.0)));
+                ui.add_space(12.0);
+            }
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(APP_NAME)
+                        .font(FontId::proportional(20.0))
+                        .color(TEXT_PRIMARY)
+                        .strong(),
+                );
+                ui.add_space(2.0);
+                let mode = if self.uninstall_mode {
+                    "Uninstall"
+                } else {
+                    "Setup"
+                };
+                ui.label(
+                    RichText::new(format!("{mode}  ·  v{APP_VERSION}"))
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                );
+            });
+        });
+    }
+
+    fn ui_footer_buttons(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        match self.stage {
+            WizardStage::Configure => {
+                let (label, fill) = if self.uninstall_mode {
+                    ("Uninstall", ACCENT_RED)
+                } else {
+                    ("Install", TIKTOK_ROSE)
+                };
+                if primary_button(ui, label, fill, 120.0) {
+                    if self.uninstall_mode {
+                        self.start_uninstall(ctx);
+                    } else {
+                        self.start_install(ctx);
+                    }
+                }
+                ui.add_space(6.0);
+                if secondary_button(ui, "Close", 88.0) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            WizardStage::Working => {
+                if !self.uninstall_mode
+                    && !self.committing.load(Ordering::SeqCst)
+                    && secondary_button(ui, "Cancel", 96.0)
+                    && !self.committing.swap(true, Ordering::SeqCst)
+                {
+                    self.cancel_flag.store(true, Ordering::SeqCst);
+                }
+            }
+            WizardStage::Finished => {
+                if !self.uninstall_mode
+                    && let Some(exe) = self.installed_exe.clone()
+                    && primary_button(ui, "Launch", ACCENT_GREEN, 120.0)
+                {
+                    launch_installed(&exe);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                ui.add_space(6.0);
+                if secondary_button(ui, "Finish", 92.0) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn ui_install_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        match self.stage {
+            WizardStage::Working => {
+                self.ui_install_progress(ui);
+                return;
+            }
+            WizardStage::Finished => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("✔").color(ACCENT_GREEN).size(18.0));
+                    ui.label(
+                        RichText::new("Installed")
+                            .color(TEXT_PRIMARY)
+                            .size(16.0)
+                            .strong(),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(&self.install_dir)
+                        .color(TEXT_MUTED)
+                        .size(12.0),
+                );
+                return;
+            }
+            WizardStage::Configure => {}
+        }
+        section_label(ui, "Install to");
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let input_w = (ui.available_width() - 94.0).max(180.0);
             if ui
-                .add_enabled(
-                    enabled,
+                .add(
                     egui::TextEdit::singleline(&mut self.install_dir)
                         .desired_width(input_w)
                         .margin(Margin::symmetric(10, 7)),
@@ -1042,9 +1022,8 @@ impl SetupApp {
             }
             ui.add_space(4.0);
             if ui
-                .add_enabled(
-                    enabled,
-                    egui::Button::new(RichText::new("Browse...").color(TEXT_PRIMARY).size(12.0))
+                .add(
+                    egui::Button::new(RichText::new("Browse").color(TEXT_PRIMARY).size(12.0))
                         .fill(BG_BTN_SECONDARY)
                         .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
                         .corner_radius(CornerRadius::same(6))
@@ -1064,45 +1043,24 @@ impl SetupApp {
             }
         });
 
-        ui.add_space(16.0);
-        ui.label(
-            RichText::new("COMPONENTS & OPTIONS")
-                .color(TIKTOK_CYAN)
-                .size(10.5)
-                .strong(),
+        ui.add_space(14.0);
+        let sep_y = ui.cursor().top();
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            sep_y,
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
         );
+        ui.add_space(14.0);
+        section_label(ui, "Options");
         ui.add_space(8.0);
-        styled_checkbox(
-            ui,
-            enabled,
-            &mut self.create_start_menu,
-            "Create Start Menu shortcut (Windows Search)",
-        );
-        ui.add_space(6.0);
-        styled_checkbox(
-            ui,
-            enabled,
-            &mut self.create_desktop,
-            "Create Desktop shortcut",
-        );
-        ui.add_space(6.0);
-        styled_checkbox(
-            ui,
-            enabled,
-            &mut self.download_engine,
-            "Install TikTok LIVE core engine if needed",
-        );
-        ui.add_space(6.0);
-        styled_checkbox(
-            ui,
-            enabled,
-            &mut self.launch_after,
-            "Launch TikTok LIVE Studio Lite after setup",
-        );
-
-        if self.stage != WizardStage::Configure {
-            ui.add_space(16.0);
-            paint_tiktok_progress(ui, self.progress_frac, &self.status_text);
+        for (value, label) in [
+            (&mut self.download_engine, "Install TikTok LIVE engine"),
+            (&mut self.create_start_menu, "Start Menu shortcut"),
+            (&mut self.create_desktop, "Desktop shortcut"),
+            (&mut self.launch_after, "Launch when finished"),
+        ] {
+            styled_checkbox(ui, true, value, label);
+            ui.add_space(7.0);
         }
     }
 
@@ -1111,25 +1069,7 @@ impl SetupApp {
         let now = Instant::now();
         let cancelling = self.cancel_flag.load(Ordering::SeqCst);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("INSTALLATION")
-                    .color(TIKTOK_CYAN)
-                    .size(11.0)
-                    .strong(),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Elapsed  {}",
-                        clock(now.duration_since(self.install_started))
-                    ))
-                    .color(TEXT_MUTED),
-                );
-            });
-        });
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new().size(16.0).color(TIKTOK_CYAN));
+            ui.add(egui::Spinner::new().size(16.0).color(TIKTOK_ROSE));
             let status = if cancelling {
                 "Cancelling..."
             } else {
@@ -1138,24 +1078,28 @@ impl SetupApp {
             ui.label(
                 RichText::new(status)
                     .color(TEXT_PRIMARY)
-                    .size(15.0)
+                    .size(14.5)
                     .strong(),
             );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(clock(now.duration_since(self.install_started)))
+                        .color(TEXT_MUTED),
+                );
+            });
         });
-        ui.add_space(10.0);
-        paint_tiktok_progress(ui, self.progress_frac, "Overall installation");
+        ui.add_space(12.0);
+        paint_tiktok_progress(ui, self.progress_frac, "Overall");
         if let Some(transfer) = &self.transfer {
             let p = &transfer.progress;
-            ui.add_space(14.0);
-            ui.separator();
-            ui.add_space(10.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
                 let bytes = format!(
-                    "{:.2} / {:.2} MB",
+                    "{:.1} / {:.1} MB",
                     p.downloaded_bytes as f64 / 1_000_000.0,
                     p.total_bytes as f64 / 1_000_000.0
                 );
-                ui.label(RichText::new(bytes).color(TEXT_PRIMARY).size(16.0).strong());
+                ui.label(RichText::new(bytes).color(TEXT_PRIMARY).size(14.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !cancelling {
                         ui.label(RichText::new(transfer.timing(now)).color(TEXT_MUTED));
@@ -1166,31 +1110,20 @@ impl SetupApp {
             paint_tiktok_progress(
                 ui,
                 transfer.fraction(),
-                &format!(
-                    "Engine download  ·  {} / {} files unpacked",
-                    p.files_done, p.files_total
-                ),
+                &format!("Engine  ·  {} / {} files", p.files_done, p.files_total),
             );
-            ui.add_space(8.0);
-            let hint = if cancelling {
-                "Waiting for the current operation to stop."
-            } else if p.downloaded_bytes < p.total_bytes {
-                "Download time is estimated. Setup will verify the files next."
-            } else {
-                "Keep this window open until installation finishes."
-            };
-            ui.label(RichText::new(hint).size(11.5).color(TEXT_MUTED));
         }
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("Keep this window open.")
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
     }
 
     fn ui_uninstall_body(&mut self, ui: &mut egui::Ui) {
         let enabled = self.stage == WizardStage::Configure;
-        ui.label(
-            RichText::new("INSTALLED FOLDER")
-                .color(TIKTOK_CYAN)
-                .size(10.5)
-                .strong(),
-        );
+        section_label(ui, "Folder");
         ui.add_space(6.0);
         ui.label(
             RichText::new(&self.install_dir)
@@ -1202,7 +1135,7 @@ impl SetupApp {
             ui,
             enabled,
             &mut self.remove_userdata,
-            "Also remove Studio Lite login, profiles and cache (.userdata)",
+            "Also remove login, profiles and cache",
         );
         if self.stage != WizardStage::Configure {
             ui.add_space(16.0);
@@ -1221,7 +1154,7 @@ fn main() -> eframe::Result<()> {
                 "TikTok LIVE Studio Lite Setup"
             })
             .with_icon(Arc::new(make_window_icon()))
-            .with_inner_size([548.0, 454.0])
+            .with_inner_size([560.0, 470.0])
             .with_resizable(false),
         ..Default::default()
     };
@@ -1234,13 +1167,13 @@ fn main() -> eframe::Result<()> {
             visuals.extreme_bg_color = BG_INPUT;
             visuals.override_text_color = Some(TEXT_PRIMARY);
             visuals.selection.bg_fill = TIKTOK_ROSE_BG;
-            visuals.selection.stroke = Stroke::new(1.2_f32, TIKTOK_CYAN);
+            visuals.selection.stroke = Stroke::new(1.2_f32, TIKTOK_ROSE);
             visuals.widgets.inactive.bg_fill = BG_BTN_SECONDARY;
             visuals.widgets.inactive.weak_bg_fill = BG_BTN_SECONDARY;
             visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
             visuals.widgets.hovered.bg_fill = BG_BTN_SECONDARY_HOVER;
             visuals.widgets.hovered.weak_bg_fill = BG_BTN_SECONDARY_HOVER;
-            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, TIKTOK_CYAN);
+            visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, TIKTOK_ROSE);
             visuals.widgets.active.bg_fill = TIKTOK_ROSE;
             visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, TIKTOK_ROSE_HOVER);
             cc.egui_ctx.set_theme(egui::Theme::Dark);

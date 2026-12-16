@@ -1038,6 +1038,8 @@ function buildFavCreateParam(layer = {}) {
   const restart = Boolean(layer.mediaRestartOnActive);
   const volume = clampFinite(layer.mediaVolume !== undefined ? layer.mediaVolume : 1, 0, 2, 1);
   const mute = Boolean(layer.mediaMuted);
+  const mtRaw = Number(layer.payload?.monitorType);
+  const monitorType = Number.isInteger(mtRaw) && mtRaw >= 1 && mtRaw <= 3 ? mtRaw : 1;
   return {
     materialParam: {
       path: filePath,
@@ -1050,7 +1052,9 @@ function buildFavCreateParam(layer = {}) {
       volume,
       mute,
       syncOffset: 0,
-      monitorType: 1, // AUDIO_MONITOR_STREAM
+      downMixMono: false,
+      balanceing: 0.5,
+      monitorType,
     },
   };
 }
@@ -1160,6 +1164,124 @@ function layoutCanvasId(scene, layoutMode) {
   return id && id !== '0' ? id : null;
 }
 
+// Verified against ls_state.CASTMATE_EVENT_TYPE in mediasdk_proto.json (1.41.2),
+// official BytelinkVisual (50362.1e1a3cba.js module 512763), and qcast.dll (0x0059d0):
+// 0=CLOSE, 1=FIRSTFRAME, 2=CONNECTED, 3=DISCONNECTED, 4=PLUGIN, 5=PLUGOUT,
+// 6=CASTMATE_EVENT (eventCode 308 carries JSON { dev_model, os_version }),
+// 7=ONERROR, 8=ONSDKERROR.
+function parseCastMateEventPayload(event = {}) {
+  const code = Number(event?.castmateEvent);
+  const eventCode = Number(event?.eventCode ?? 0) || 0;
+  const protocol = Number(event?.protocol ?? 0);
+  if (code === 1) {
+    return { state: 'streaming', protocol, eventCode };
+  }
+  if (code === 2 || code === 4) {
+    return { state: 'connected', protocol, eventCode };
+  }
+  if (code === 0 || code === 3 || code === 5) {
+    return { state: 'waiting', protocol, eventCode };
+  }
+  if (code === 6) {
+    if (eventCode === 104) {
+      return { state: 'waiting', protocol, eventCode };
+    }
+    if (eventCode === 204) {
+      return {
+        state: 'error',
+        protocol,
+        eventCode,
+        reason: 'usb_driver',
+        message: 'Install USB driver in Extension Hub, then reconnect phone.',
+      };
+    }
+    if (eventCode === 307) {
+      return {
+        state: 'waiting_video',
+        protocol,
+        eventCode,
+        reason: 'approve_phone',
+        message: 'Approve screen cast on phone',
+      };
+    }
+    let deviceModel = '';
+    const rawMsg = typeof event?.msg === 'string' ? event.msg.trim() : '';
+    if (eventCode === 308 && rawMsg.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawMsg);
+        if (parsed && typeof parsed.dev_model === 'string') {
+          deviceModel = parsed.dev_model.trim().slice(0, 64);
+        }
+      } catch {
+        // Ignore malformed CastMate device metadata JSON.
+      }
+    }
+    if (deviceModel) {
+      return { state: 'connected', protocol, eventCode, deviceModel };
+    }
+    return null;
+  }
+  if (code === 7 || code === 8) {
+    // 12000001 (INIT_USB) & 12000002 (START_TWICE) are ignored in official 1.41.2 handleCastMateError.
+    if (eventCode === 12000001 || eventCode === 12000002) {
+      return null;
+    }
+    // Rapid unplug / service stop during USB handshake resets back to waiting.
+    if (eventCode === 13030051 || eventCode === 13030052) {
+      return { state: 'waiting', protocol, eventCode };
+    }
+    // qcast.dll ptl_timeout_handler (30018/30019 -> 13030018/13030019): 3s first-frame timer fired
+    // while keeping qcast_connection2 alive (iPhone screen locked/static or awaiting unlock/replug).
+    if (eventCode === 13030018 || eventCode === 13030019) {
+      return {
+        state: 'waiting_video',
+        protocol,
+        eventCode,
+        reason: 'wake_phone',
+        message: 'Unlock iPhone to start video',
+      };
+    }
+    // User declined or has not yet tapped Trust on iPhone pairing prompt.
+    if (eventCode === 13030004 || eventCode === 13030005 || eventCode === 13030053) {
+      return {
+        state: 'waiting_video',
+        protocol,
+        eventCode,
+        reason: 'trust_phone',
+        message: 'Tap Trust on iPhone',
+      };
+    }
+    // Android USB handshake awaiting phone confirmation.
+    if (eventCode === 12000022) {
+      return {
+        state: 'waiting_video',
+        protocol,
+        eventCode,
+        reason: 'approve_phone',
+        message: 'Approve screen cast on phone',
+      };
+    }
+    // Missing or inaccessible WinUSB/libusb0 driver on Windows.
+    if (eventCode === 12000013 || (eventCode >= 13030007 && eventCode <= 13030015)) {
+      return {
+        state: 'error',
+        protocol,
+        eventCode,
+        reason: 'usb_driver',
+        message: 'Install USB driver in Extension Hub, then reconnect phone.',
+      };
+    }
+    return {
+      state: 'error',
+      protocol,
+      eventCode,
+      reason: 'cast_failed',
+      message: 'Reconnect phone to retry.',
+    };
+  }
+  return null;
+}
+
 module.exports = {
   shouldCaptureGameViaWindowWgc,
   computeWindowClientCrop,
@@ -1181,4 +1303,5 @@ module.exports = {
   layoutCanvasId,
   shouldUseMediaSdkSceneTransition,
   orderVisualIdsTopToBottom,
+  parseCastMateEventPayload,
 };

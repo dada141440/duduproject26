@@ -1,6 +1,8 @@
-use flate2::Crc;
 use flate2::read::DeflateDecoder;
-use std::io::Read;
+use flate2::write::DeflateEncoder;
+use flate2::{Compression, Crc};
+use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -275,6 +277,143 @@ pub fn extract_safe_zip_bytes_to_dir(data: &[u8], dest_dir: &Path) -> Result<Vec
     Ok(extracted)
 }
 
+/// Writes an in-memory standard ZIP archive (UTF-8 filenames, CRC32 verified, Deflate with
+/// Stored fallback when already compressed). Rejects unsafe or duplicate entry paths.
+pub fn write_zip_entries(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    const UTF8_FLAG: u16 = 0x0800;
+
+    if entries.len() > MAX_ENTRIES {
+        return Err(format!(
+            "Cannot write ZIP with {} entries (exceeds {MAX_ENTRIES} limit)",
+            entries.len()
+        ));
+    }
+
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    let mut total_uncompressed: usize = 0;
+
+    for (raw_name, content) in entries {
+        let Some(clean_rel) = sanitize_zip_entry_path(raw_name)? else {
+            return Err(format!("ZIP entry path cannot be a directory: {raw_name}"));
+        };
+        let norm_name = clean_rel
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if norm_name.len() > u16::MAX as usize {
+            return Err(format!("ZIP entry path is too long: {norm_name}"));
+        }
+        if !seen.insert(norm_name.to_ascii_lowercase()) {
+            return Err(format!("Duplicate ZIP entry path: {norm_name}"));
+        }
+        if content.len() > MAX_ENTRY_UNCOMPRESSED_BYTES {
+            return Err(format!(
+                "ZIP entry '{norm_name}' exceeds {} MB limit",
+                MAX_ENTRY_UNCOMPRESSED_BYTES / (1024 * 1024)
+            ));
+        }
+        total_uncompressed = total_uncompressed
+            .checked_add(content.len())
+            .ok_or_else(|| "ZIP total size overflow".to_string())?;
+        if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(format!(
+                "ZIP archive exceeds {} MB total uncompressed limit",
+                MAX_TOTAL_UNCOMPRESSED_BYTES / (1024 * 1024)
+            ));
+        }
+
+        let lfh_offset = u32::try_from(out.len())
+            .map_err(|_| "ZIP archive exceeds 4 GB standard ZIP limit".to_string())?;
+        let mut crc = Crc::new();
+        crc.update(content);
+        let crc32 = crc.sum();
+
+        let (method, payload): (u16, Vec<u8>) = if content.len() >= 64 {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(content)
+                .map_err(|e| format!("Failed compressing ZIP entry '{norm_name}': {e}"))?;
+            let deflated = enc
+                .finish()
+                .map_err(|e| format!("Failed finishing ZIP entry '{norm_name}': {e}"))?;
+            if deflated.len() < content.len() {
+                (8u16, deflated)
+            } else {
+                (0u16, content.clone())
+            }
+        } else {
+            (0u16, content.clone())
+        };
+
+        let comp_len = u32::try_from(payload.len())
+            .map_err(|_| format!("ZIP entry '{norm_name}' exceeds 4 GB limit"))?;
+        let uncomp_len = u32::try_from(content.len())
+            .map_err(|_| format!("ZIP entry '{norm_name}' exceeds 4 GB limit"))?;
+        let name_bytes = norm_name.as_bytes();
+        let name_len = name_bytes.len() as u16;
+
+        // Local file header
+        out.extend_from_slice(&LFH_SIG);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&UTF8_FLAG.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // time/date
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&comp_len.to_le_bytes());
+        out.extend_from_slice(&uncomp_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&payload);
+
+        // Central directory header
+        cd.extend_from_slice(&CD_HEADER_SIG);
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&UTF8_FLAG.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&crc32.to_le_bytes());
+        cd.extend_from_slice(&comp_len.to_le_bytes());
+        cd.extend_from_slice(&uncomp_len.to_le_bytes());
+        cd.extend_from_slice(&name_len.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&lfh_offset.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = u32::try_from(out.len())
+        .map_err(|_| "ZIP archive exceeds 4 GB standard ZIP limit".to_string())?;
+    let cd_size = u32::try_from(cd.len())
+        .map_err(|_| "ZIP central directory exceeds 4 GB limit".to_string())?;
+    let entry_count = u16::try_from(entries.len())
+        .map_err(|_| "ZIP entry count exceeds standard ZIP limit".to_string())?;
+
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&EOCD_SIG);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    if out.len() as u64 > MAX_ARCHIVE_BYTES {
+        return Err(format!(
+            "Archive exceeds {} MB safety limit",
+            MAX_ARCHIVE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +547,46 @@ mod tests {
         let err2 = extract_safe_zip_bytes_to_dir(&bad_crc, &dir2).unwrap_err();
         assert!(err2.contains("CRC32"), "unexpected err2: {err2}");
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn write_zip_entries_roundtrips_deflate_stored_and_rejects_unsafe_paths() {
+        let compressible = "TikTok LIVE Studio Lite scene payload "
+            .repeat(40)
+            .into_bytes();
+        let tiny_bin = b"\x89PNG\r\n\x1a\n".to_vec();
+        let bytes = write_zip_entries(&[
+            ("scenes.json".into(), compressible.clone()),
+            ("assets/0_overlay_é.png".into(), tiny_bin.clone()),
+        ])
+        .expect("write zip");
+
+        let dir = std::env::temp_dir().join(format!(
+            "ttl_zip_write_rt_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let extracted = extract_safe_zip_bytes_to_dir(&bytes, &dir).expect("extract zip");
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(
+            std::fs::read(dir.join("scenes.json")).unwrap(),
+            compressible
+        );
+        assert_eq!(
+            std::fs::read(dir.join("assets").join("0_overlay_é.png")).unwrap(),
+            tiny_bin
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(write_zip_entries(&[("../bad.txt".into(), b"x".to_vec())]).is_err());
+        assert!(
+            write_zip_entries(&[
+                ("assets/a.png".into(), b"1".to_vec()),
+                ("assets/A.png".into(), b"2".to_vec()),
+            ])
+            .is_err()
+        );
     }
 }

@@ -250,7 +250,11 @@ impl StudioLiteApp {
                 .filter(|url| !url.is_empty())
                 .or_else(|| round.map(|r| r.icons[i].as_str()));
             if let Some(url) = url.filter(|url| !url.is_empty()) {
-                icons[i] = self.avatar_raw_images.get(url);
+                let canon = crate::obs_model::canonical_avatar_key(url);
+                icons[i] = self
+                    .avatar_raw_images
+                    .get(canon)
+                    .or_else(|| self.avatar_raw_images.get(url));
                 if active && icons[i].is_none() {
                     missing.push(url.to_owned());
                 }

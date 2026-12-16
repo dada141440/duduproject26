@@ -1,4 +1,5 @@
 use super::*;
+use crate::obs_model::classify_hardware_tier;
 
 // Arm the worker one frame early rather than waiting for the first UI repaint
 // after the deadline. Don't hold an Eco Mode job (and its scene) for hundreds of ms.
@@ -66,7 +67,29 @@ impl StudioLiteApp {
     pub(in crate::app) fn populate_defaults_if_first_run(&mut self) {
         let mut changed = false;
 
-        let all_scenes_empty = self.profile.scenes.iter().all(|s| s.layers.is_empty());
+        let all_scenes_empty = !self.scene_synced_once
+            && self.profile.other_layout.is_none()
+            && self.profile.scenes.len() == 1
+            && self.profile.scenes[0].layers.is_empty();
+
+        if !self.profile.universal_tier_migrated && !self.catalog.encoders.is_empty() {
+            let has_hw_encoder = self.catalog.encoders.iter().any(|e| {
+                let up = e.name.to_ascii_uppercase();
+                !up.starts_with("BYTEVC") && !up.ends_with("_SW")
+            });
+            let cpu_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let total_ram = crate::app::memory_guard::total_system_ram_bytes();
+            let tier = classify_hardware_tier(has_hw_encoder, cpu_threads, total_ram);
+            if self
+                .profile
+                .apply_universal_hardware_tier(tier, all_scenes_empty)
+            {
+                changed = true;
+            }
+        }
+
         if all_scenes_empty && let Some(mon) = self.catalog.monitors.first().cloned() {
             let layer = self.layer_from_candidate(mon, "");
             let id = layer.id.clone();
@@ -81,6 +104,9 @@ impl StudioLiteApp {
         if self.profile.audio_channels.is_empty() {
             self.profile.audio_channels = default_initial_audio_channels();
             self.profile.audio_default_migrated = true;
+            self.profile.mic_mono_migrated = true;
+            self.profile.mic_ans_default_migrated = true;
+            self.profile.mobile_cast_monitor_migrated = true;
             changed = true;
         } else if migrate_audio_defaults(&mut self.profile) {
             changed = true;
@@ -128,13 +154,36 @@ impl StudioLiteApp {
             .unwrap_or_else(|| format!("scene_{prog_idx}"));
         let transition_json = self.transition_bridge_json();
         let flat_layers = self.available_layers(prog_idx);
-        let layers_json: Vec<Value> = flat_layers.iter().map(ObsLayer::to_bridge_json).collect();
+        let has_wireless_mobile_cast = flat_layers.iter().any(|l| {
+            l.kind == LayerKind::MobileCast
+                && matches!(
+                    l.payload
+                        .get("protocol")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1),
+                    0 | 1
+                )
+        });
+        if has_wireless_mobile_cast {
+            self.spawn_mobile_cast_firewall_check(false);
+        }
+        let mut layers_json: Vec<Value> =
+            flat_layers.iter().map(ObsLayer::to_bridge_json).collect();
+        for lj in &mut layers_json {
+            if lj["kind"] == "mobile_cast"
+                && let Some(id) = lj["id"].as_str()
+                && let Some(&nonce) = self.mobile_cast_reconnect_nonces.get(id)
+            {
+                lj["payload"]["reconnectNonce"] = json!(nonce);
+            }
+        }
         let audios_json: Vec<Value> = self
             .profile
             .audio_channels
             .iter()
             .map(ObsAudioChannel::to_bridge_json)
             .collect();
+        let monitor_device_id = self.profile.monitor_device_id.clone();
 
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
@@ -153,6 +202,7 @@ impl StudioLiteApp {
                     "compactPreview": compact_preview,
                     "layers": layers_json,
                     "audioChannels": audios_json,
+                    "monitorDeviceId": monitor_device_id,
                 }),
                 Duration::from_secs(30),
             );
@@ -661,29 +711,47 @@ impl StudioLiteApp {
         });
     }
 
-    pub(in crate::app) fn export_scenes(&self) {
+    pub(in crate::app) fn export_scenes_with_options(&mut self, opts: SceneExportOptions) {
+        if self.scene_export_busy {
+            return;
+        }
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
-        let data = match crate::obs_model::export_lite_scenes(&self.profile) {
-            Ok(data) => data,
-            Err(e) => {
-                let _ = tx.send(WorkerMsg::Error(e));
-                return;
-            }
-        };
+        let profile = self.profile.clone();
+        let format = opts.format;
+        self.scene_export_busy = true;
+        self.scene_export_status = None;
         thread::spawn(move || {
             let save = || -> Result<Option<String>, String> {
-                let script = r#"
+                let data = crate::obs_model::export_lite_scenes_with_options(&profile, &opts)?;
+                let script = match format {
+                    SceneExportFormat::PortableBundle => {
+                        r#"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
 $d = New-Object System.Windows.Forms.SaveFileDialog
-$d.Title = 'Export scenes with browser URLs and local file paths (media files excluded)'
+$d.Title = 'Export Studio Lite Portable Scene Bundle (.ttls)'
+$d.FileName = 'Studio-Lite-Scenes.ttls'
+$d.Filter = 'Studio Lite Scene Bundle (*.ttls)|*.ttls'
+$d.DefaultExt = 'ttls'
+$d.OverwritePrompt = $true
+if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
+"#
+                    }
+                    SceneExportFormat::Json => {
+                        r#"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.Windows.Forms
+$d = New-Object System.Windows.Forms.SaveFileDialog
+$d.Title = 'Export Studio Lite Scenes (.json)'
 $d.FileName = 'Studio-Lite-Scenes.json'
 $d.Filter = 'Studio Lite Scenes (*.json)|*.json'
 $d.DefaultExt = 'json'
 $d.OverwritePrompt = $true
 if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
-"#;
+"#
+                    }
+                };
                 let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
                 studio_core::hide_console_window(&mut cmd);
                 let output = cmd
@@ -696,15 +764,16 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
                 let Some(name) = media_picker_path(&output.stdout)? else {
                     return Ok(None);
                 };
+                let expected_ext = format.extension();
                 let path = Path::new(name);
                 if !path
                     .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext))
                     || path
                         .file_name()
                         .is_some_and(|n| n.eq_ignore_ascii_case("obs_studio_profile.json"))
                 {
-                    return Err("Choose a separate .json scene file.".into());
+                    return Err(format!("Choose a separate .{expected_ext} scene file."));
                 }
                 let tmp =
                     path.with_extension(format!("{}-{}.tmp", std::process::id(), now_unix_ms()));
@@ -717,8 +786,8 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
             };
             let msg = match save() {
                 Ok(Some(path)) => WorkerMsg::ScenesExported(path),
-                Ok(None) => return,
-                Err(e) => WorkerMsg::Error(format!("Export Scenes failed: {e}")),
+                Ok(None) => WorkerMsg::ScenesExportCancelled,
+                Err(e) => WorkerMsg::ScenesExportFailed(format!("Export failed: {e}")),
             };
             let _ = tx.send(msg);
             ctx.request_repaint();
@@ -728,7 +797,7 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
     pub(in crate::app) fn spawn_native_obs_scene_picker(&self) {
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let ps_cmd = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $obs = Join-Path $env:APPDATA 'obs-studio\\basic\\scenes'; $sl = Join-Path $env:APPDATA 'slobs-client\\SceneCollections'; if (Test-Path $obs) { $d.InitialDirectory = $obs } elseif (Test-Path $sl) { $d.InitialDirectory = $sl }; $d.Filter = 'Scene Collections (*.json;*.overlay)|*.json;*.overlay|OBS / Streamlabs JSON (*.json)|*.json|Streamlabs Overlay (*.overlay)|*.overlay|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+            let ps_cmd = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $obs = Join-Path $env:APPDATA 'obs-studio\\basic\\scenes'; $sl = Join-Path $env:APPDATA 'slobs-client\\SceneCollections'; if (Test-Path $obs) { $d.InitialDirectory = $obs } elseif (Test-Path $sl) { $d.InitialDirectory = $sl }; $d.Filter = 'Scene Collections (*.ttls;*.json;*.overlay)|*.ttls;*.json;*.overlay|Studio Lite Bundle (*.ttls)|*.ttls|OBS / Streamlabs / Lite JSON (*.json)|*.json|Streamlabs Overlay (*.overlay)|*.overlay|All files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
             let mut cmd = Command::new(studio_core::engine_updater::windows_powershell_exe());
             studio_core::hide_console_window(&mut cmd);
             if let Ok(out) = cmd
@@ -753,6 +822,10 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("overlay"));
+        let is_lite_bundle = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ttls") || e.eq_ignore_ascii_case("zip"));
         let stem_name = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -764,10 +837,10 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
         let ch = self.profile.height as f32;
         let mut make_id = |prefix: &str| next_unique_id(prefix);
 
-        let report = if is_overlay {
+        let report = if is_overlay || is_lite_bundle {
             let safe_stem: String = stem_name
                 .as_deref()
-                .unwrap_or("overlay")
+                .unwrap_or(if is_lite_bundle { "bundle" } else { "overlay" })
                 .chars()
                 .map(|c| {
                     if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
@@ -778,22 +851,31 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
                 })
                 .take(40)
                 .collect();
+            let folder = if is_lite_bundle {
+                "imported_scenes"
+            } else {
+                "imported_overlays"
+            };
             let extract_dir = self
                 .userdata_dir()
-                .join("imported_overlays")
+                .join(folder)
                 .join(format!("{safe_stem}_{}", now_unix_secs()));
             if let Err(err) = studio_core::zip_extract::extract_safe_zip_to_dir(path, &extract_dir)
             {
                 let _ = std::fs::remove_dir_all(&extract_dir);
-                return Err(format!("Failed extracting .overlay package: {err}"));
+                return Err(format!("Failed extracting scene package: {err}"));
             }
-            let config_path = extract_dir.join("config.json");
-            let raw = match std::fs::read_to_string(&config_path) {
+            let manifest_path = if extract_dir.join("scenes.json").is_file() {
+                extract_dir.join("scenes.json")
+            } else {
+                extract_dir.join("config.json")
+            };
+            let raw = match std::fs::read_to_string(&manifest_path) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&extract_dir);
                     return Err(format!(
-                        "Streamlabs .overlay package is missing config.json: {e}"
+                        "Scene package is missing scenes.json / config.json: {e}"
                     ));
                 }
             };
@@ -835,17 +917,32 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
 
         let mut generated_ids: Vec<String> = Vec::new();
         let mut browser_ids: Vec<String> = Vec::new();
+        let mut wish_ids: Vec<String> = Vec::new();
+        let mut alert_ids: Vec<String> = Vec::new();
         for sc in &report.scenes {
             for layer in &sc.layers {
-                if matches!(layer.kind, LayerKind::Color | LayerKind::Text) {
-                    generated_ids.push(layer.id.clone());
-                } else if layer.kind == LayerKind::Browser {
-                    browser_ids.push(layer.id.clone());
+                match layer.kind {
+                    LayerKind::Color | LayerKind::Text => generated_ids.push(layer.id.clone()),
+                    LayerKind::Browser => browser_ids.push(layer.id.clone()),
+                    LayerKind::ViewerWishes => wish_ids.push(layer.id.clone()),
+                    LayerKind::AlertBox => alert_ids.push(layer.id.clone()),
+                    _ => {}
                 }
             }
         }
 
         let scene_count = report.scenes.len();
+        let restored_other_count = if let Some(other) = report.other_layout {
+            let count = other.scenes.len();
+            if replace_scenes || self.profile.other_layout.is_none() {
+                self.profile.other_layout = Some(other);
+                count
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let first_added_idx = if replace_scenes {
             self.profile.scenes = report.scenes;
             report
@@ -859,6 +956,12 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
 
         for lid in generated_ids {
             self.render_generated_asset(&lid, false);
+        }
+        for wid in wish_ids {
+            self.refresh_wishes(&wid);
+        }
+        for aid in alert_ids {
+            self.alert_last_rendered_key.remove(&aid);
         }
         for bid in browser_ids {
             self.browser_loading_layers.insert(bid, Instant::now());
@@ -886,6 +989,11 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
             report.collection_name,
             report.source_app.label()
         );
+        if restored_other_count > 0 {
+            msg.push_str(&format!(
+                " + {restored_other_count} alternate-orientation scene(s)"
+            ));
+        }
         if !report.skipped_sources.is_empty() {
             let preview: Vec<&str> = report
                 .skipped_sources
@@ -924,8 +1032,16 @@ if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }
         let old_size = (self.profile.width, self.profile.height);
         // Every scene shares this canvas, so its size and orientation cannot change on air.
         if (width, height) != old_size && !self.can_resize_canvas() {
-            self.error_banner =
-                Some("Stop streaming and recording before changing the canvas size.".into());
+            #[cfg(windows)]
+            let vcam_active = self.virtual_camera.is_some();
+            #[cfg(not(windows))]
+            let vcam_active = false;
+            self.error_banner = Some(if vcam_active {
+                "Stop Virtual Camera, streaming, and recording before changing the canvas size."
+                    .into()
+            } else {
+                "Stop streaming and recording before changing the canvas size.".into()
+            });
             return;
         }
         if !self.profile.allows_canvas_size(width, height) {

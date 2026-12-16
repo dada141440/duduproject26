@@ -19,4 +19,5 @@ flate2 = "1"
 workspace = true
 
 [build-dependencies]
+png = "0.18"
 tauri-winres = "0.3.7"

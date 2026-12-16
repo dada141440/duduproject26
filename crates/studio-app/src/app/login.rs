@@ -247,6 +247,7 @@ impl StudioLiteApp {
         self.live_chat_sending = false;
         self.avatar_pending.clear();
         self.avatar_failed.clear();
+        self.avatar_lru.clear();
         self.avatar_textures.clear();
         self.avatar_raw_images.clear();
         self.alert_queue.clear();

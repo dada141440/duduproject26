@@ -641,7 +641,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
           sendEvent('bridge.warn', {
             stage: 'browserSource',
             layerId: clientId,
-            message: `Browser source load failed (${code}: ${desc}). Check the overlay link and connection.`,
+            message: 'Browser source failed to load. Check the link and internet connection.',
           });
         }
       });

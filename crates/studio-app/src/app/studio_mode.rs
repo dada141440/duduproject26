@@ -1,4 +1,5 @@
 use super::*;
+use crate::obs_model::canonical_avatar_key;
 
 /// Converts raw internal/OS/IPC error messages into clean user-facing text without exposing
 /// internal pipe paths, OS error codes, or raw exit codes in the UI banner.
@@ -636,7 +637,7 @@ impl StudioLiteApp {
             let start_resp = match client.call(
                 "mediasdk.startStream",
                 start_stream_payload.clone(),
-                Duration::from_secs(25),
+                Duration::from_secs(30),
             ) {
                 Ok(v) if v["started"] == true && v["streamId"] == stream_id => v,
                 Ok(_) => {
@@ -1003,6 +1004,27 @@ impl StudioLiteApp {
         self.live_feed.connected = false;
         self.live_feed.transport.clear();
         self.clear_active_boost();
+        self.avatar_failed.clear();
+        // Reclaim transient viewer avatar textures & raw buffers that are no longer visible
+        // in the retained feed or host header, then advise Windows to trim idle pages.
+        let keep: HashSet<String> = self
+            .live_feed
+            .items
+            .iter()
+            .filter(|it| !it.avatar_url.is_empty())
+            .map(|it| canonical_avatar_key(&it.avatar_url).to_string())
+            .chain(
+                (!self.host_avatar_url.is_empty())
+                    .then(|| canonical_avatar_key(&self.host_avatar_url).to_string()),
+            )
+            .collect();
+        self.avatar_textures.retain(|k, _| keep.contains(k));
+        self.avatar_textures.shrink_to_fit();
+        self.avatar_raw_images.retain(|k, _| keep.contains(k));
+        self.avatar_raw_images.shrink_to_fit();
+        self.avatar_lru.retain(|k| keep.contains(k));
+        self.avatar_lru.shrink_to_fit();
+        trim_process_working_set();
     }
 
     fn output_disconnected(&mut self, bridge_lost: bool) {
@@ -1048,18 +1070,18 @@ impl StudioLiteApp {
     }
 
     fn show_program_frame(&mut self, ctx: &egui::Context, img: Arc<ColorImage>) {
+        let tex_opts =
+            if Some((img.width() as u32, img.height() as u32)) == self.last_stage_phys_size {
+                TextureOptions::NEAREST
+            } else {
+                TextureOptions::LINEAR
+            };
         let name = if self.program_tex_slot == 0 {
             "obs_program_canvas_0"
         } else {
             "obs_program_canvas_1"
         };
-        upload_frame(
-            ctx,
-            &mut self.program_preview_texture,
-            name,
-            img,
-            TextureOptions::LINEAR,
-        );
+        upload_frame(ctx, &mut self.program_preview_texture, name, img, tex_opts);
         if let Some(tr) = &mut self.active_transition
             && tr.target_program
             && tr.started_at.is_none()
@@ -1077,7 +1099,7 @@ impl StudioLiteApp {
                     self.engine_version = read_staged_package_json_version(&self.project_root)
                         .or_else(|| staged_runtime_version(&self.project_root));
                     self.engine_standalone = is_standalone_runtime_ready(&self.project_root);
-                    if !self.hub.camera_pending && !self.hub.camera_busy {
+                    if !self.hub.camera_busy {
                         self.hub.camera_active =
                             studio_core::engine_updater::is_camera_installed(&self.project_root);
                     }
@@ -1184,7 +1206,13 @@ impl StudioLiteApp {
                 WorkerMsg::GameTagsLoaded(tags) => {
                     self.game_tags_fetched_session = true;
                     if !tags.is_empty() {
+                        let cache_root = self.project_root.clone();
+                        let cache_copy = tags.clone();
+                        thread::spawn(move || {
+                            let _ = save_cached_game_tags(&cache_root, &cache_copy);
+                        });
                         self.profile.cached_game_tags = tags;
+                        let mut tag_changed = false;
                         if !self.profile.game_tag_id.is_empty()
                             && self.profile.game_tag_name.is_empty()
                             && let Some(found) = self
@@ -1194,6 +1222,7 @@ impl StudioLiteApp {
                                 .find(|t| t.id == self.profile.game_tag_id)
                         {
                             self.profile.game_tag_name = found.name.clone();
+                            tag_changed = true;
                         }
                         if let Some((exe, title)) = self.pending_game_tag_match.take()
                             && self.profile.game_tag_id.is_empty()
@@ -1202,8 +1231,11 @@ impl StudioLiteApp {
                         {
                             self.profile.game_tag_id = tag.id.clone();
                             self.profile.game_tag_name = tag.name.clone();
+                            tag_changed = true;
                         }
-                        self.save_profile();
+                        if tag_changed {
+                            self.save_profile();
+                        }
                     }
                 }
                 WorkerMsg::BoostCardsLoaded(cards) => {
@@ -1356,8 +1388,18 @@ impl StudioLiteApp {
                     }
                 }
                 WorkerMsg::ScenesExported(path) => {
-                    self.obs_import_selected_path = path;
-                    self.host_notices.show_message("Scene collection saved.");
+                    self.scene_export_busy = false;
+                    self.obs_import_selected_path = path.clone();
+                    self.scene_export_status = Some(format!("Exported to {path}"));
+                    self.show_scene_export_modal = false;
+                    self.host_notices.show_message("Scene collection exported.");
+                }
+                WorkerMsg::ScenesExportFailed(err) => {
+                    self.scene_export_busy = false;
+                    self.scene_export_status = Some(err);
+                }
+                WorkerMsg::ScenesExportCancelled => {
+                    self.scene_export_busy = false;
                 }
                 WorkerMsg::ObsSceneFilePicked(path) => {
                     self.obs_import_selected_path = path;
@@ -1551,8 +1593,17 @@ impl StudioLiteApp {
                     }
                 }
                 WorkerMsg::GiftCacheMiss(url) => {
+                    let store_key = {
+                        let c = canonical_avatar_key(&url);
+                        if c.is_empty() {
+                            url.clone()
+                        } else {
+                            c.to_string()
+                        }
+                    };
                     // A disk miss before BridgeReady isn't a failed network request.
-                    if !self.avatar_pending.remove(&url) {
+                    if !(self.avatar_pending.remove(&url) | self.avatar_pending.remove(&store_key))
+                    {
                         continue;
                     }
                     if self.bridge.is_some() {
@@ -1562,42 +1613,89 @@ impl StudioLiteApp {
                     }
                 }
                 WorkerMsg::AvatarLoaded { url, image } => {
-                    if !self.avatar_pending.remove(&url) {
+                    let canon_key = canonical_avatar_key(&url);
+                    let store_key = if canon_key.is_empty() {
+                        url.clone()
+                    } else {
+                        canon_key.to_string()
+                    };
+                    let was_pending =
+                        self.avatar_pending.remove(&url) | self.avatar_pending.remove(&store_key);
+                    if !was_pending {
                         continue;
                     }
                     if let Some(img) = image {
                         self.avatar_failed.remove(&url);
-                        if self.avatar_textures.len() >= 128
-                            && let Some(evict_key) = self.avatar_textures.keys().next().cloned()
+                        self.avatar_failed.remove(&store_key);
+                        // Store strictly one entry per canonical URL (zero duplicate RgbaImage
+                        // clones or rotating-token leaks) and never evict visible avatars.
+                        const MAX_AVATAR_TEXTURES: usize = 512;
+                        if !self.avatar_textures.contains_key(&store_key)
+                            && self.avatar_textures.len() >= MAX_AVATAR_TEXTURES
                         {
-                            self.avatar_textures.remove(&evict_key);
-                            self.avatar_raw_images.remove(&evict_key);
+                            let active_canon: HashSet<&str> = self
+                                .live_feed
+                                .items
+                                .iter()
+                                .filter(|it| !it.avatar_url.is_empty())
+                                .map(|it| canonical_avatar_key(&it.avatar_url))
+                                .chain(
+                                    self.active_alert
+                                        .as_ref()
+                                        .map(|(it, _)| canonical_avatar_key(&it.avatar_url)),
+                                )
+                                .chain(
+                                    (!self.host_avatar_url.is_empty())
+                                        .then(|| canonical_avatar_key(&self.host_avatar_url)),
+                                )
+                                .collect();
+                            let scan_limit = self.avatar_lru.len();
+                            for _ in 0..scan_limit {
+                                if self.avatar_textures.len() < MAX_AVATAR_TEXTURES {
+                                    break;
+                                }
+                                let Some(candidate) = self.avatar_lru.pop_front() else {
+                                    break;
+                                };
+                                if active_canon.contains(canonical_avatar_key(&candidate)) {
+                                    self.avatar_lru.push_back(candidate);
+                                } else {
+                                    self.avatar_textures.remove(&candidate);
+                                    self.avatar_raw_images.remove(&candidate);
+                                }
+                            }
                         }
                         let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
                         if let Some(rgba) =
                             image::RgbaImage::from_raw(img.width() as u32, img.height() as u32, raw)
                         {
-                            self.avatar_raw_images.insert(url.clone(), rgba);
+                            self.avatar_raw_images.insert(store_key.clone(), rgba);
                         }
                         self.avatar_tex_seq = self.avatar_tex_seq.wrapping_add(1);
                         let tex_name = format!("live_avatar_{}", self.avatar_tex_seq);
                         let tex = ctx.load_texture(tex_name, img, TextureOptions::LINEAR);
-                        self.avatar_textures.insert(url.clone(), tex);
+                        if !self.avatar_textures.contains_key(&store_key) {
+                            self.avatar_lru.push_back(store_key.clone());
+                        }
+                        self.avatar_textures.insert(store_key.clone(), tex);
                         self.wish_image_ready(&url);
-                        if self
-                            .active_alert
-                            .as_ref()
-                            .is_some_and(|(it, _)| it.avatar_url == url)
-                        {
+                        if self.active_alert.as_ref().is_some_and(|(it, _)| {
+                            it.avatar_url == url
+                                || canonical_avatar_key(&it.avatar_url) == store_key
+                        }) {
                             self.alert_last_rendered_key.clear();
                         }
                     } else {
                         if self.avatar_failed.len() >= 256 {
                             self.avatar_failed.clear();
                         }
-                        let prev_tries = self.avatar_failed.get(&url).map_or(0, |(_, n)| *n);
+                        let prev_tries = self
+                            .avatar_failed
+                            .get(&store_key)
+                            .or_else(|| self.avatar_failed.get(&url))
+                            .map_or(0, |(_, n)| *n);
                         self.avatar_failed
-                            .insert(url, (Instant::now(), prev_tries.saturating_add(1)));
+                            .insert(store_key, (Instant::now(), prev_tries.saturating_add(1)));
                     }
                 }
                 WorkerMsg::TelemetryTick {
@@ -1739,13 +1837,25 @@ impl StudioLiteApp {
                     }
                 }
                 WorkerMsg::CameraProgress(prog) => {
-                    self.hub.camera_fraction =
-                        prog.downloaded_bytes as f32 / prog.total_bytes.max(1) as f32;
+                    let frac = prog.downloaded_bytes as f32 / prog.total_bytes.max(1) as f32;
+                    self.hub.camera_busy = true;
+                    self.busy_label = Some(format!(
+                        "Preparing camera support... {:.0}%",
+                        (frac * 100.0).clamp(0.0, 100.0)
+                    ));
                 }
                 WorkerMsg::CameraInstalled(result) => {
                     self.hub.camera_busy = false;
-                    self.hub.camera_pending = result.is_ok();
-                    self.hub.camera_message = result.err().unwrap_or_default();
+                    self.hub.camera_active =
+                        studio_core::engine_updater::is_camera_installed(&self.project_root);
+                    if let Err(err) = result {
+                        self.error_banner = Some(format!(
+                            "Camera support could not be prepared ({err}). It will retry on the next launch."
+                        ));
+                    }
+                    if self.bridge.is_none() {
+                        self.busy_label = Some("Starting engine...".into());
+                    }
                 }
                 WorkerMsg::WishesInstalled(result) => {
                     self.hub.wishes_busy = false;
@@ -1771,6 +1881,32 @@ impl StudioLiteApp {
                         }
                         Err(err) => {
                             self.mobile_cast_status = err;
+                        }
+                    }
+                }
+                WorkerMsg::MobileCastFirewallChecked(status) => {
+                    self.mobile_cast_firewall_inflight = false;
+                    if !status.needs_repair() {
+                        self.mobile_cast_firewall_msg.clear();
+                    }
+                    self.mobile_cast_firewall = Some(status);
+                }
+                WorkerMsg::MobileCastFirewallRepaired(res) => {
+                    self.mobile_cast_firewall_inflight = false;
+                    match res {
+                        Ok(status) => {
+                            let ok = !status.needs_repair();
+                            self.mobile_cast_firewall = Some(status);
+                            if ok {
+                                self.mobile_cast_firewall_msg.clear();
+                                self.restart_bridge_for_mobile_cast();
+                            } else {
+                                self.mobile_cast_firewall_msg =
+                                    "Firewall still blocked. Check Windows Security.".into();
+                            }
+                        }
+                        Err(err) => {
+                            self.mobile_cast_firewall_msg = err;
                         }
                     }
                 }
@@ -1943,6 +2079,48 @@ impl StudioLiteApp {
                             self.browser_loading_layers.remove(layer_id);
                         }
                     }
+                } else if evt == "mobile_cast.status" {
+                    let layer_id = data["layerId"].as_str().unwrap_or("").trim();
+                    if !layer_id.is_empty() {
+                        let st = data["state"].as_str().unwrap_or("waiting").to_string();
+                        let protocol = data["protocol"].as_u64().unwrap_or(1) as u8;
+                        let event_code = data["eventCode"].as_i64().unwrap_or(0);
+                        let cast_name = data["castName"].as_str().unwrap_or("").to_string();
+                        let dev_model = data["deviceModel"].as_str().unwrap_or("").to_string();
+                        let reason = data["reason"].as_str().unwrap_or("").to_string();
+                        let message = data["message"].as_str().unwrap_or("").to_string();
+                        let entry = self
+                            .mobile_cast_states
+                            .entry(layer_id.to_string())
+                            .or_default();
+                        entry.state = st;
+                        entry.protocol = protocol;
+                        entry.error_code = event_code;
+                        if matches!(entry.state.as_str(), "waiting_video" | "error") {
+                            entry.reason = reason;
+                            entry.message = message;
+                        } else {
+                            entry.reason.clear();
+                            entry.message.clear();
+                        }
+                        if !cast_name.is_empty() {
+                            entry.cast_name = cast_name;
+                        }
+                        if !dev_model.is_empty() {
+                            entry.device_model = dev_model;
+                        } else if entry.state == "waiting" {
+                            entry.device_model.clear();
+                        }
+                    }
+                } else if evt == "audio.systemMicVolume" {
+                    let pct = data["volumePct"].as_u64().unwrap_or(100).min(100) as u8;
+                    let muted = data["muted"].as_bool().unwrap_or(false);
+                    let ch_id = data["channelId"].as_str().unwrap_or("").trim();
+                    if !ch_id.is_empty() {
+                        self.system_mic_levels
+                            .insert(ch_id.to_string(), (pct, muted));
+                    }
+                    self.default_system_mic_level = Some((pct, muted));
                 } else if evt == "im.status" && self.is_live {
                     let st = data["state"].as_str().unwrap_or("");
                     self.live_feed.connected = st == "connected";
@@ -1963,6 +2141,11 @@ impl StudioLiteApp {
                         {
                             let (src_changed, geom_changed) =
                                 apply_runtime_layer_resize(layer, sw, sh, cw, ch);
+                            if layer.kind == LayerKind::MobileCast {
+                                let entry =
+                                    self.mobile_cast_states.entry(layer.id.clone()).or_default();
+                                entry.state = "streaming".into();
+                            }
                             if src_changed || geom_changed {
                                 changed_layer = Some((layer.clone(), geom_changed));
                             }
@@ -2312,6 +2495,210 @@ impl StudioLiteApp {
                     }
                 }
 
+                let mut overlay_card_btn_interacted = false;
+                if self.profile.preview_enabled && !self.preview_paused_by_eco && !stage_empty {
+                    let fw_needs_repair = self
+                        .mobile_cast_firewall
+                        .as_ref()
+                        .is_some_and(MobileCastFirewallStatus::needs_repair);
+                    let fw_has_block = self
+                        .mobile_cast_firewall
+                        .as_ref()
+                        .is_some_and(|f| f.has_block_rule);
+                    let mut trigger_firewall_repair = false;
+                    let mut trigger_firewall_recheck = false;
+                    let mut reconnect_layer_id: Option<String> = None;
+                    for layer in &self.active_scene().layers {
+                        if !layer.visible || layer.kind != LayerKind::MobileCast {
+                            continue;
+                        }
+                        let st = self.mobile_cast_states.get(&layer.id);
+                        if st.is_some_and(|s| s.state == "streaming") {
+                            continue;
+                        }
+                        let lr = canvas_to_screen_rect(
+                            stage_rect,
+                            cw,
+                            ch,
+                            layer.x,
+                            layer.y,
+                            layer.width,
+                            layer.height,
+                        )
+                        .intersect(stage_rect);
+                        if lr.width() < 90.0 || lr.height() < 60.0 {
+                            continue;
+                        }
+                        let proto = layer
+                            .payload
+                            .get("protocol")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1) as u8;
+                        let is_wireless = matches!(proto, 0 | 1);
+                        if is_wireless
+                            && (self.mobile_cast_firewall.is_none()
+                                || (fw_needs_repair
+                                    && !self.mobile_cast_firewall_inflight
+                                    && self.last_mobile_cast_firewall_check.elapsed()
+                                        >= Duration::from_secs(6)))
+                        {
+                            trigger_firewall_recheck = true;
+                        }
+                        let default_rcv = if proto == 0 || proto == 2 {
+                            "TTLiveStudioAndroid"
+                        } else {
+                            "TTLiveStudioIOS"
+                        };
+                        let rcv = layer
+                            .payload
+                            .get("castName")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(default_rcv);
+                        let dev_model = st
+                            .map(|s| s.device_model.trim())
+                            .filter(|m| !m.is_empty());
+                        let (title, hint) = match proto {
+                            1 => (
+                                format!("iOS Wireless ({rcv})"),
+                                "Screen Mirroring (same Wi-Fi)",
+                            ),
+                            3 => (
+                                dev_model.map_or_else(
+                                    || "iOS Wired (USB)".into(),
+                                    |m| format!("{m} (USB)"),
+                                ),
+                                "Unlock iPhone & connect USB",
+                            ),
+                            0 => (
+                                format!("Android Wireless ({rcv})"),
+                                "TikTok > LIVE Studio > Cast",
+                            ),
+                            _ => (
+                                dev_model.map_or_else(
+                                    || "Android Wired (USB)".into(),
+                                    |m| format!("{m} (USB)"),
+                                ),
+                                "Connect USB & allow in TikTok",
+                            ),
+                        };
+                        let needs_fw_action = is_wireless && fw_needs_repair;
+                        let needs_reconnect = !needs_fw_action
+                            && st.is_some_and(|s| {
+                                matches!(s.state.as_str(), "waiting_video" | "error")
+                            });
+                        let sub: &str = match st.map(|s| s.state.as_str()) {
+                            Some("connected") => "Connected, waiting for video...",
+                            Some("waiting_video" | "error") => st
+                                .map(|s| s.message.trim())
+                                .filter(|m| !m.is_empty())
+                                .unwrap_or("Reconnect phone to retry"),
+                            _ if needs_fw_action => {
+                                if self.mobile_cast_firewall_inflight {
+                                    "Allowing firewall..."
+                                } else if fw_has_block {
+                                    "Blocked by Windows Firewall"
+                                } else {
+                                    "Firewall access required"
+                                }
+                            }
+                            _ => "Waiting for phone...",
+                        };
+                        let sub_col = if needs_fw_action || needs_reconnect {
+                            Color32::from_rgb(245, 195, 105)
+                        } else {
+                            TEXT_SECONDARY
+                        };
+                        let show_action_btn = (needs_fw_action || needs_reconnect)
+                            && lr.height() >= 88.0
+                            && lr.width() >= 124.0;
+                        let p = stage_painter.with_clip_rect(lr);
+                        let card_w = (lr.width() - 12.0).clamp(96.0, 260.0);
+                        let target_card_h = if show_action_btn { 84.0_f32 } else { 66.0_f32 };
+                        let card_h = target_card_h.min(lr.height() - 8.0);
+                        let card = Rect::from_center_size(lr.center(), Vec2::new(card_w, card_h));
+                        p.rect(
+                            card,
+                            CornerRadius::same(6),
+                            Color32::from_rgba_unmultiplied(15, 18, 26, 220),
+                            Stroke::new(1.0_f32, BORDER_CONTROL),
+                            StrokeKind::Inside,
+                        );
+                        let inner_card = card.shrink2(Vec2::new(8.0, 6.0));
+                        let mut card_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(inner_card)
+                                .id_salt(("mc_wait_card", &layer.id))
+                                .layout(Layout::top_down(Align::Center)),
+                        );
+                        card_ui.set_clip_rect(inner_card);
+                        card_ui.spacing_mut().item_spacing.y = 3.0;
+                        card_ui.add(
+                            egui::Label::new(
+                                RichText::new(title).color(TEXT_PRIMARY).size(11.5).strong(),
+                            )
+                            .truncate(),
+                        );
+                        card_ui.add(
+                            egui::Label::new(RichText::new(sub).color(sub_col).size(10.5))
+                                .truncate(),
+                        );
+                        if show_action_btn {
+                            card_ui.add_space(2.0);
+                            if needs_fw_action {
+                                let btn_lbl = if self.mobile_cast_firewall_inflight {
+                                    "Allowing..."
+                                } else {
+                                    "Allow Firewall"
+                                };
+                                let btn_resp = card_ui.add_enabled(
+                                    !self.mobile_cast_firewall_inflight,
+                                    egui::Button::new(
+                                        RichText::new(btn_lbl).color(Color32::WHITE).size(10.5),
+                                    )
+                                    .fill(OBS_BLUE_SELECTED)
+                                    .min_size(Vec2::new(104.0, 22.0)),
+                                );
+                                if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
+                                    overlay_card_btn_interacted = true;
+                                }
+                                if btn_resp.clicked() {
+                                    overlay_card_btn_interacted = true;
+                                    trigger_firewall_repair = true;
+                                }
+                            } else {
+                                let btn_resp = card_ui.add(
+                                    egui::Button::new(
+                                        RichText::new("Reconnect").color(Color32::WHITE).size(10.5),
+                                    )
+                                    .fill(OBS_BLUE_SELECTED)
+                                    .min_size(Vec2::new(92.0, 22.0)),
+                                );
+                                if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
+                                    overlay_card_btn_interacted = true;
+                                }
+                                if btn_resp.clicked() {
+                                    overlay_card_btn_interacted = true;
+                                    reconnect_layer_id = Some(layer.id.clone());
+                                }
+                            }
+                        } else if card.height() >= 58.0 {
+                            card_ui.add(
+                                egui::Label::new(RichText::new(hint).color(TEXT_MUTED).size(9.5))
+                                    .truncate(),
+                            );
+                        }
+                    }
+                    if let Some(lid) = reconnect_layer_id {
+                        self.reconnect_mobile_cast_layer(&lid);
+                    } else if trigger_firewall_repair {
+                        self.spawn_mobile_cast_firewall_repair();
+                    } else if trigger_firewall_recheck {
+                        self.spawn_mobile_cast_firewall_check(self.mobile_cast_firewall.is_some());
+                    }
+                }
+
                 if self.profile.show_canvas_grid {
                     let grid_stroke =
                         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
@@ -2497,6 +2884,7 @@ impl StudioLiteApp {
                 );
 
                 if !stage_empty
+                    && !overlay_card_btn_interacted
                     && (vp_resp.clicked() || vp_resp.secondary_clicked())
                     && let Some(pos) = vp_resp.interact_pointer_pos()
                 {
@@ -2516,6 +2904,7 @@ impl StudioLiteApp {
                 }
 
                 if !stage_empty
+                    && !overlay_card_btn_interacted
                     && vp_resp.drag_started()
                     && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or_else(|| vp_resp.interact_pointer_pos())
                 {

@@ -2,14 +2,32 @@
 
 ![TikTok LIVE Studio Lite](./assets/banner.jpg)
 
+<p align="center">
+  <a href="https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest"><img src="https://img.shields.io/badge/Download-v1.6.3_Setup_(10.3_MB)-fe2c55?style=for-the-badge&logo=windows&logoColor=white" alt="Download v1.6.3" /></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Engine-TikTok_MediaSDK_1.41.2-00f2ea?style=for-the-badge&labelColor=131822&color=00b8b0" alt="MediaSDK 1.41.2" /></a>
+  <a href="docs/PERFORMANCE.md"><img src="https://img.shields.io/badge/RAM-~200_MB_(-81%25)-10b981?style=for-the-badge&labelColor=131822" alt="RAM -81%" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-3b82f6?style=for-the-badge&labelColor=131822" alt="GPL-3.0" /></a>
+</p>
+
 > [!CAUTION]
 > Unofficial project provided "as is". Use entirely at your own risk; `hayzeedsukacuking` and contributors are not liable for account restrictions, stream issues, or data loss.
 
-TikTok LIVE Studio Lite is an unofficial Windows client for streaming and recording with TikTok's MediaSDK. The Rust editor uses an OBS-style layout with separate landscape and portrait scenes.
+**TikTok LIVE Studio Lite** is a fast, ultra-lightweight native **Rust** Windows client for streaming and recording directly through TikTok's official **MediaSDK** — no Stream Key required. It delivers an OBS-style multi-dock workspace with independent **Landscape (`16:9`)** and **Portrait (`9:16`)** scene layouts, zero Lynx/AISDK bloat, and rock-solid multi-hour memory stability.
 
-**Windows 10/11 x64** | [Download v1.6.3](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) | [Changelog](CHANGELOG.md) · [User guide](docs/USER_GUIDE.md)
+**Windows 10/11 x64** · [Download Latest Release (`v1.6.3`)](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) · [Changelog](CHANGELOG.md) · [User Guide](docs/USER_GUIDE.md) · [Performance & Memory Telemetry](docs/PERFORMANCE.md)
 
-**New in v1.6.3**  Move a Browser source between alerts, back up both scene layouts and check overlays on Program. Portrait and landscape now use the same preview frame rate targets.
+---
+
+## Why Studio Lite? (Measured Resource Footprint)
+
+![TikTok LIVE Studio 1.41.2 vs Studio Lite v1.6.3](./assets/benchmark-comparison.png)
+
+### Highlights in `v1.6.3`
+- **Floating Always-on-Top & Background-Glass Live Feed**: Pop out **Live Feed** above fullscreen/borderless games (**Pin** on by default, stays visible even when Studio Lite is minimized). Enable **Glass** (`0%–100%` **Background** or **Clear**) to make only the backdrop transparent while viewer chat text, usernames, badges, and real TikTok profile photos stay 100% opaque and razor-sharp.
+- **Mobile Casting Auto-Rotation & Clean Single Audio**: Automatically tracks live iPhone/Android `Portrait <-> Landscape` rotation on the canvas with `BT.709` color accuracy, and deduplicates monitoring output so Desktop Audio never echoes Mobile Cast sound.
+- **Studio-Quality HD Video & Audio on Every PC**: Auto-tunes hardware into `High`, `Balanced`, and `LowSpec` tiers (`NVENC p4 VBR` + `256 kbps` full-bandwidth `FFMPEG_AAC`, default `AINR`/`Speex` microphone noise suppression, and smooth `60 FPS` native preview).
+- **Zero-Leak Multi-Hour Endurance & Single-Instance Protection**: Canonical avatar texture deduplication, paused unfocused Browser Source readbacks, bounded `96 MiB` preview caches, automatic log rotation, and a single-instance Win32 lock that focuses your active session instead of restarting the engine.
+- **Portable Scene Export & Import**: Back up or share scenes across both orientations (`.zip` bundle or `.json`), import from **OBS Studio** or **Streamlabs Desktop**, and reposition transparent Browser overlays effortlessly between alerts.
 
 ## Installation
 
@@ -54,9 +72,9 @@ Hold **Ctrl** while dragging a resize handle to keep the source proportions. To 
 
 ## Studio workflow
 
-- **Sources** supports game, window and display capture, cameras, local media and browser overlays. Import scenes from OBS Studio or Streamlabs Desktop.
+- **Sources** supports game, window and display capture, cameras, local media, Mobile Cast (auto-rotating portrait/landscape) and browser overlays. Import scenes from OBS Studio or Streamlabs Desktop, or export both layouts via **Scenes > Export Scenes...**.
 - **Studio Mode** separates Preview and Program. Transition a scene to Program to change what viewers see.
-- **Live Feed** shows chat and events. Customize the dock and pop-out under **Live Feed > Settings > Custom CSS**. Alert Box styling is independent.
+- **Live Feed** shows chat, gifts, follows, shares, likes and real viewer avatars. Pop it out with **Pin** (always-on-top over games, stays visible when minimized) and **Glass** (`0%–100%` background-only transparency with **Clear** backdrop while chat text and profile photos stay 100% opaque). Customize card styles under **Live Feed > Settings > Custom CSS**. Alert Box styling is independent.
 - **Tools > Extension Hub** provides optional Mobile Casting and the Viewer Wishes gift catalog.
 - **Help > LIVE Diagnostics** shows recent capture, encoder and outgoing video statistics. Auto-sync can retry a reconnect up to three times. Selecting Stop cancels pending retries.
 
@@ -68,7 +86,7 @@ Studio Lite uses **TikTok LIVE Studio `1.41.2`** (Windows x64). If the official 
 
 ## Screenshots
 
-*Earlier Windows screenshots (v1.5.2). The Scenes tabs were added in v1.6.2.*
+*Real Windows 11 native UI captures (`v1.6.3`).*
 
 ### Main Studio Workspace & Live Feed
 

@@ -598,3 +598,112 @@ test('healthy overlays use just one metadata query per audit interval without a 
   await guard.auditProgram();
   assert.equal(calls.length,3);
 });
+
+test('setVisualAudio sends schema-accurate settingParam without Track 201 duplication and setMonitorDevice updates output', async t => {
+  const createAudioRpcHandlers = require('../app/rpc/audio.js');
+  const { createProtoCodec, buildSceneLayerSignature } = require('../app/protocol_core.js');
+  const { ensureProtoJsonPathOrSkip } = require('../test_support/helpers.js');
+
+  const sent = [];
+  let syncedMonitor = null;
+  const state = {
+    visualLayerMap: new Map([
+      ['cast_1', {
+        kind: 'mobile_cast',
+        visualId: 'vis_cast',
+        sourceId: 'src_cast',
+        layer: { id: 'cast_1', kind: 'mobile_cast', payload: { protocol: 3, monitorType: 3 } },
+      }],
+      ['media_1', {
+        kind: 'media',
+        visualId: 'vis_media',
+        sourceId: 'src_media',
+        layer: { id: 'media_1', kind: 'media', mediaPath: 'clip.mp4', mediaVolume: 1, mediaMuted: false, payload: {} },
+      }],
+    ]),
+    audioChannelMap: new Map(),
+    rawAudioPeaks: new Map(),
+  };
+  const handlers = createAudioRpcHandlers({
+    state,
+    async resolveAndSyncMonitorDevice(deviceId, opts) {
+      syncedMonitor = { deviceId, opts };
+      return deviceId || 'dev_default';
+    },
+    async callMediaSdk(method, params) {
+      sent.push([method, params]);
+      return {};
+    },
+  });
+
+  const monRes = await handlers['mediasdk.setMonitorDevice']({ deviceId: 'dev_headphones' });
+  assert.equal(monRes.updated, true);
+  assert.equal(monRes.deviceId, 'dev_headphones');
+  assert.deepEqual(syncedMonitor, { deviceId: 'dev_headphones', opts: { force: true } });
+
+  const resCast = await handlers['mediasdk.setVisualAudio']({
+    clientId: 'cast_1',
+    volume: 0.75,
+    muted: true,
+    monitorType: 2,
+  });
+  assert.equal(resCast.updated, true);
+  assert.equal(sent[0][0], 'ls_audio.SetAudioUniAttr');
+  const attr = sent[0][1].audioUniAttr;
+  assert.equal(attr.audioTrack, 1);
+  assert.equal(Object.hasOwn(attr, 'audioSubtrack'), false);
+  assert.equal(Object.hasOwn(attr, 'audioSubTrack'), false);
+  assert.equal(Object.hasOwn(attr, 'audioSetting'), false);
+  assert.equal(attr.settingParam.volume, 0.75);
+  assert.equal(attr.settingParam.mute, true);
+  assert.equal(attr.settingParam.monitorType, 2);
+  assert.equal(attr.settingParam.balanceing, 0.5);
+
+  await handlers['mediasdk.setVisualAudio']({
+    clientId: 'media_1',
+    volume: 0.4,
+    muted: false,
+    monitorType: 2,
+  });
+  const mediaEntry = state.visualLayerMap.get('media_1');
+  assert.equal(mediaEntry.layer.mediaVolume, 0.4);
+  assert.equal(mediaEntry.layer.payload.monitorType, 2);
+  assert.equal(mediaEntry.signature, buildSceneLayerSignature(mediaEntry.layer));
+
+  const protoPath = ensureProtoJsonPathOrSkip(t);
+  if (protoPath) {
+    const codec = createProtoCodec(protoPath);
+    const Req = codec.root.lookupType('ls_audio.SetAudioUniAttr.Request');
+    const decoded = Req.decode(codec.encodeRpcCall('ls_audio.SetAudioUniAttr', 'a1', sent[0][1]).serializedData);
+    assert.equal(decoded.audioId, 'src_cast');
+    assert.equal(decoded.audioUniAttr.audioTrack, 1);
+    assert.equal(decoded.audioUniAttr.settingParam.monitorType, 2);
+    assert.equal(decoded.audioUniAttr.settingParam.mute, true);
+  }
+});
+
+test('openCapture stores audioCaptureId and releaseCapture passes audioCaptureId to StopAudioCapture', async () => {
+  const audioCapture = require('../app/runtime/audio_capture.js');
+  const calls = [];
+  const state = { mediaSdkReady: true, shuttingDown: false, rawAudioPeaks: new Map([['aud_9', { left: 1, right: 1 }]]) };
+  const callMediaSdk = async (method, params) => {
+    calls.push([method, params]);
+    if (method === 'ls_audio.CreateWASAudio') return { audioId: 'aud_9' };
+    if (method === 'ls_audio.StartAudioCapture') return { audioCaptureId: 'cap_77' };
+    return {};
+  };
+  const entry = await audioCapture.openCapture(callMediaSdk, state, {
+    ch: { id: 'mic1', kind: 'mic', volume: 1, muted: false, mono: true, balance: 0, monitorType: 1 },
+    normKind: 'mic',
+    deviceId: 'dev_1',
+    device: { id: 'dev_1', name: 'USB Mic' },
+    usesDefault: false,
+  }, false);
+  assert.equal(entry.audioCaptureId, 'cap_77');
+
+  await audioCapture.releaseCapture(callMediaSdk, state, entry);
+  const stopCall = calls.find(([m]) => m === 'ls_audio.StopAudioCapture');
+  assert.ok(stopCall);
+  assert.deepEqual(stopCall[1], { audioCaptureId: 'cap_77' });
+  assert.equal(state.rawAudioPeaks.has('aud_9'), false);
+});

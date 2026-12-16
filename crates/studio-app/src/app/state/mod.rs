@@ -183,6 +183,8 @@ pub(in crate::app) enum WorkerMsg {
     AlertBgImagePicked(String),
     ObsSceneFilePicked(String),
     ScenesExported(String),
+    ScenesExportFailed(String),
+    ScenesExportCancelled,
     RecordingStarted {
         stream_id: String,
         output_path: String,
@@ -232,7 +234,20 @@ pub(in crate::app) enum WorkerMsg {
     CameraInstalled(Result<(), String>),
     MobileCastProgress(EngineDownloadProgress),
     MobileCastFinished(Result<usize, String>),
+    MobileCastFirewallChecked(MobileCastFirewallStatus),
+    MobileCastFirewallRepaired(Result<MobileCastFirewallStatus, String>),
     Error(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub(in crate::app) struct MobileCastRuntimeState {
+    pub state: String,
+    pub device_model: String,
+    pub error_code: i64,
+    pub reason: String,
+    pub message: String,
+    pub cast_name: String,
+    pub protocol: u8,
 }
 
 pub(crate) fn resolve_project_root() -> PathBuf {
@@ -285,6 +300,33 @@ pub(in crate::app) fn profile_file_path(project_root: &Path) -> PathBuf {
     userdata_dir(project_root).join("obs_studio_profile.json")
 }
 
+pub(in crate::app) fn game_tags_cache_path(project_root: &Path) -> PathBuf {
+    userdata_dir(project_root).join("game_tags_cache.json")
+}
+
+pub(in crate::app) fn load_cached_game_tags(project_root: &Path) -> Vec<GameTag> {
+    let Ok(bytes) = std::fs::read(game_tags_cache_path(project_root)) else {
+        return Vec::new();
+    };
+    let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    serde_json::from_slice::<Vec<GameTag>>(json).unwrap_or_default()
+}
+
+pub(in crate::app) fn save_cached_game_tags(
+    project_root: &Path,
+    tags: &[GameTag],
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(userdata_dir(project_root))?;
+    let path = game_tags_cache_path(project_root);
+    let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), now_unix_ms()));
+    write_new_profile_file(&tmp, &serde_json::to_vec(tags)?)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub(crate) const APP_WINDOW_TITLE: &str = "TikTok LIVE Studio Lite";
 
 fn fresh_profile() -> ObsProfile {
@@ -292,6 +334,8 @@ fn fresh_profile() -> ObsProfile {
         audio_channels: default_initial_audio_channels(),
         audio_default_migrated: true,
         mic_mono_migrated: true,
+        mic_ans_default_migrated: true,
+        mobile_cast_monitor_migrated: true,
         ..ObsProfile::default()
     }
 }
@@ -331,16 +375,33 @@ fn load_saved_profile(project_root: &Path) -> std::io::Result<(ObsProfile, Optio
         }
         // Legacy profiles may contain an absolute `image_path` on Browser layers, or a stale
         // symmetric Fill crop on maximized 16:9 games/windows (`1920x1009` on `1920x1080`).
-        let prof_w = prof.width as f32;
-        let prof_h = prof.height as f32;
-        for scene in &mut prof.scenes {
-            for layer in &mut scene.layers {
-                if layer.kind == LayerKind::Browser {
-                    layer.image_path.clear();
-                } else {
-                    layer.heal_stale_maximized_fill_crop(prof_w, prof_h);
+        let heal_scenes = |scenes: &mut [ObsScene], w: f32, h: f32| {
+            for scene in scenes {
+                for layer in &mut scene.layers {
+                    if layer.kind == LayerKind::Browser {
+                        layer.image_path.clear();
+                    } else {
+                        layer.heal_stale_maximized_fill_crop(w, h);
+                    }
                 }
             }
+        };
+        let prof_w = prof.width as f32;
+        let prof_h = prof.height as f32;
+        heal_scenes(&mut prof.scenes, prof_w, prof_h);
+        if let Some(other) = &mut prof.other_layout {
+            let ow = other.width.max(1) as f32;
+            let oh = other.height.max(1) as f32;
+            heal_scenes(&mut other.scenes, ow, oh);
+        }
+        // Migrate legacy inline `cached_game_tags` (~110 KB) out of `obs_studio_profile.json`
+        // into `game_tags_cache.json` so frequent profile autosaves stay ~3 KB.
+        if !prof.cached_game_tags.is_empty() {
+            if !game_tags_cache_path(project_root).is_file() {
+                let _ = save_cached_game_tags(project_root, &prof.cached_game_tags);
+            }
+        } else {
+            prof.cached_game_tags = load_cached_game_tags(project_root);
         }
         return Ok((prof, None));
     }
@@ -374,6 +435,127 @@ fn save_profile_to_disk(project_root: &Path, profile: &ObsProfile) -> std::io::R
     Ok(())
 }
 
+struct ProfileSaveQueue {
+    pending: Option<ObsProfile>,
+    writing: bool,
+    closed: bool,
+}
+
+/// Single-slot coalescing background profile writer so fader drags, source transforms, and hotkey
+/// edits never stall the 60 FPS UI thread on `File::sync_all()` + NTFS rename.
+pub(in crate::app) struct ProfileSaver {
+    project_root: PathBuf,
+    inner: Arc<(std::sync::Mutex<ProfileSaveQueue>, std::sync::Condvar)>,
+}
+
+impl ProfileSaver {
+    pub(in crate::app) fn spawn(project_root: PathBuf, tx: mpsc::Sender<WorkerMsg>) -> Self {
+        let inner = Arc::new((
+            std::sync::Mutex::new(ProfileSaveQueue {
+                pending: None,
+                writing: false,
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let bg_inner = Arc::clone(&inner);
+        let bg_root = project_root.clone();
+        let _ = thread::Builder::new()
+            .name("ttl-profile-saver".into())
+            .spawn(move || {
+                set_current_thread_below_normal();
+                let (lock, cvar) = &*bg_inner;
+                loop {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    while guard.pending.is_none() && !guard.closed {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(p) => p.into_inner(),
+                        };
+                    }
+                    if guard.pending.is_none() && guard.closed {
+                        break;
+                    }
+                    // Coalesce burst edits within a 50ms window unless shutting down.
+                    if !guard.closed {
+                        let (g, _) = match cvar.wait_timeout(guard, Duration::from_millis(50)) {
+                            Ok(pair) => pair,
+                            Err(p) => p.into_inner(),
+                        };
+                        guard = g;
+                    }
+                    let Some(snapshot) = guard.pending.take() else {
+                        if guard.closed {
+                            break;
+                        }
+                        continue;
+                    };
+                    guard.writing = true;
+                    drop(guard);
+
+                    if let Err(err) = save_profile_to_disk(&bg_root, &snapshot) {
+                        let _ = tx.send(WorkerMsg::Error(format!("Could not save profile: {err}")));
+                    }
+
+                    let mut done = match lock.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    done.writing = false;
+                    cvar.notify_all();
+                }
+            });
+        Self {
+            project_root,
+            inner,
+        }
+    }
+
+    pub(in crate::app) fn enqueue(&self, profile: &ObsProfile) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if !guard.closed {
+            guard.pending = Some(profile.clone());
+            cvar.notify_one();
+        }
+    }
+
+    pub(in crate::app) fn flush_now(&self, profile: &ObsProfile) -> std::io::Result<()> {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.pending = None;
+        guard.closed = true;
+        cvar.notify_all();
+        while guard.writing {
+            guard = match cvar.wait(guard) {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+        }
+        drop(guard);
+        save_profile_to_disk(&self.project_root, profile)
+    }
+}
+
+impl Drop for ProfileSaver {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.inner;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            cvar.notify_all();
+        }
+    }
+}
+
 pub(in crate::app) fn format_account_handle(nickname: &str, uid: &str) -> String {
     let clean_nick = nickname.trim().trim_start_matches('@');
     if !clean_nick.is_empty() {
@@ -390,26 +572,30 @@ pub(in crate::app) fn format_account_handle(nickname: &str, uid: &str) -> String
 
 pub(crate) fn run_headless_self_check(project_root: &Path) -> Result<(), String> {
     // When no staged `.runtime` or official TikTok LIVE Studio installation exists (for example,
-    // on a clean CI runner), run an offline self-check verifying bridge scripts, core algorithm
-    // crates, and OBS profile round-trip without requiring proprietary runtime binaries.
-    let has_runtime = is_standalone_runtime_ready(project_root)
-        || studio_core::bridge_client::resolve_tiktok_install_dir().is_ok();
+    // on a clean CI runner), or when a live Studio Lite session already owns `project_root`,
+    // run a non-destructive offline self-check so we never disturb an active broadcast.
+    let live_instance_active = studio_core::bridge_client::is_other_instance_running(project_root);
+    let has_runtime = !live_instance_active
+        && (is_standalone_runtime_ready(project_root)
+            || studio_core::bridge_client::resolve_tiktok_install_dir().is_ok());
     if !has_runtime {
-        for rel in [
-            "bridge/app/bridge.js",
-            "bridge/app/protocol_core.js",
-            "bridge/app/browser_source_preload.js",
-            "bridge/app/rpc/auth.js",
-            "bridge/app/protocol/ipc_browser.js",
-            "bridge/app/runtime/browser_source.js",
-            "bridge/app/runtime/capture_guard.js",
-            "bridge/app/runtime/visual_sources.js",
-            "bridge/app/runtime/preview_surface.js",
-            "scripts/extract_mediasdk_proto.js",
-        ] {
-            let p = project_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-            if !p.is_file() {
-                return Err(format!("Offline self-check missing required file: {rel}"));
+        if !live_instance_active {
+            for rel in [
+                "bridge/app/bridge.js",
+                "bridge/app/protocol_core.js",
+                "bridge/app/browser_source_preload.js",
+                "bridge/app/rpc/auth.js",
+                "bridge/app/protocol/ipc_browser.js",
+                "bridge/app/runtime/browser_source.js",
+                "bridge/app/runtime/capture_guard.js",
+                "bridge/app/runtime/visual_sources.js",
+                "bridge/app/runtime/preview_surface.js",
+                "scripts/extract_mediasdk_proto.js",
+            ] {
+                let p = project_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if !p.is_file() {
+                    return Err(format!("Offline self-check missing required file: {rel}"));
+                }
             }
         }
         let rec = recommend_profile(6_000_000.0, false)?;
@@ -653,6 +839,7 @@ pub struct StudioLiteApp {
     // Scenes, Sources, Audio Mixer, Output Profile
     pub(in crate::app) profile: ObsProfile,
     profile_read_only: bool,
+    pub(in crate::app) profile_saver: ProfileSaver,
     pub(in crate::app) catalog: HardwareCatalog,
     pub(in crate::app) selected_layer_id: Option<String>,
     pub(in crate::app) active_drag: Option<ActiveCanvasDrag>,
@@ -672,6 +859,8 @@ pub struct StudioLiteApp {
     pub(in crate::app) preview_buffers_trimmed: bool,
     pub(in crate::app) preview_paused_by_eco: bool,
     pub(in crate::app) audio_peaks: HashMap<String, [f32; 2]>,
+    pub(in crate::app) system_mic_levels: HashMap<String, (u8, bool)>,
+    pub(in crate::app) default_system_mic_level: Option<(u8, bool)>,
     pub(in crate::app) peaks_inflight: Arc<AtomicBool>,
     pub(in crate::app) peaks_worker_tx: mpsc::SyncSender<Arc<BridgeClient>>,
     pub(in crate::app) last_peaks_tick: Instant,
@@ -690,6 +879,12 @@ pub struct StudioLiteApp {
     pub(in crate::app) last_scene_sync: Instant,
     pub(in crate::app) browser_loading_layers: HashMap<String, Instant>,
     pub(in crate::app) browser_bounds: HashMap<String, Rect>,
+    pub(in crate::app) mobile_cast_states: HashMap<String, MobileCastRuntimeState>,
+    pub(in crate::app) mobile_cast_reconnect_nonces: HashMap<String, u64>,
+    pub(in crate::app) mobile_cast_firewall: Option<MobileCastFirewallStatus>,
+    pub(in crate::app) mobile_cast_firewall_inflight: bool,
+    pub(in crate::app) mobile_cast_firewall_msg: String,
+    pub(in crate::app) last_mobile_cast_firewall_check: Instant,
     pub(in crate::app) last_slideshow_tick: Instant,
     pub(in crate::app) auto_screenshot_path: Option<PathBuf>,
     pub(in crate::app) auto_screenshot_requested: bool,
@@ -716,6 +911,13 @@ pub struct StudioLiteApp {
     pub(in crate::app) obs_import_selected_path: String,
     pub(in crate::app) obs_import_replace_scenes: bool,
     pub(in crate::app) obs_import_status: Option<String>,
+    pub(in crate::app) show_scene_export_modal: bool,
+    pub(in crate::app) scene_export_format: SceneExportFormat,
+    pub(in crate::app) scene_export_selected_ids: HashSet<String>,
+    pub(in crate::app) scene_export_include_other_layout: bool,
+    pub(in crate::app) scene_export_strip_browser_urls: bool,
+    pub(in crate::app) scene_export_status: Option<String>,
+    pub(in crate::app) scene_export_busy: bool,
     pub(in crate::app) show_advanced_audio_modal: bool,
     pub(in crate::app) show_add_source_modal: bool,
     pub(in crate::app) add_source_kind: LayerKind,
@@ -812,13 +1014,17 @@ pub struct StudioLiteApp {
     pub(in crate::app) feed_css_editor: Option<docks::FeedCssEditor>,
     pub(in crate::app) live_feed_popped_out: bool,
     pub(in crate::app) live_feed_always_on_top: bool,
+    pub(in crate::app) live_feed_applied_topmost: Option<bool>,
+    pub(in crate::app) live_feed_last_topmost_check: Option<Instant>,
     pub(in crate::app) live_feed_applied_transparency: Option<(bool, u8, bool)>,
     pub(in crate::app) live_feed_popout_icon_applied: bool,
+    pub(in crate::app) live_feed_popout_detached: bool,
     pub(in crate::app) last_alert_sound_at: Option<Instant>,
     pub(in crate::app) live_chat_draft: String,
     pub(in crate::app) live_chat_sending: bool,
     pub(in crate::app) avatar_worker_tx: mpsc::SyncSender<ImageRequest>,
     pub(in crate::app) avatar_textures: HashMap<String, TextureHandle>,
+    pub(in crate::app) avatar_lru: VecDeque<String>,
     pub(in crate::app) avatar_tex_seq: u64,
     pub(in crate::app) avatar_raw_images: HashMap<String, image::RgbaImage>,
     pub(in crate::app) avatar_pending: HashSet<String>,
@@ -828,7 +1034,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) test_alert: Option<(String, LiveFeedItem, Instant)>,
     pub(in crate::app) alert_preview_texture: Option<(String, TextureHandle)>,
     pub(in crate::app) alert_last_rendered_key: HashMap<String, String>,
-    pub(in crate::app) alert_bg_cached_image: Option<(String, image::RgbaImage)>,
+    pub(in crate::app) alert_bg_cached_image: Option<(String, Option<image::RgbaImage>)>,
     // Standalone Engine Status & Direct TikTok CDN Updater
     pub(in crate::app) engine_version: Option<String>,
     pub(in crate::app) engine_standalone: bool,
@@ -862,7 +1068,8 @@ pub struct StudioLiteApp {
     pub(in crate::app) add_source_alert_share: bool,
     pub(in crate::app) add_source_alert_duration: f32,
     pub(in crate::app) add_source_alert_light: bool,
-    pub(in crate::app) _win_timer_guard: WinMultimediaTimerGuard,
+    pub(in crate::app) last_fullscreen_probe: Option<(Instant, bool)>,
+    pub(in crate::app) _win_timer_guard: Option<WinMultimediaTimerGuard>,
 }
 
 impl StudioLiteApp {
@@ -951,6 +1158,8 @@ impl StudioLiteApp {
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("live_feed_gear"));
         let auto_demo_live_feed = auto_open_live_feed_gear
+            || (auto_screenshot_path.is_some()
+                && std::env::var_os("TTL_OFFLINE_SCREENSHOT").is_some())
             || auto_open_modal
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("live_feed_demo"));
@@ -975,6 +1184,8 @@ impl StudioLiteApp {
             .filter(|m| *m == "properties")
             .and_then(|_| profile.scenes.get(profile.active_scene_idx)?.layers.last())
             .map(|l| l.id.clone());
+        let initial_popout_topmost = profile.live_feed_settings.popout_always_on_top;
+        let profile_saver = ProfileSaver::spawn(project_root.clone(), tx.clone());
         let mut app = Self {
             project_root: project_root.clone(),
             egui_ctx: cc.egui_ctx.clone(),
@@ -1001,6 +1212,7 @@ impl StudioLiteApp {
             last_qr_poll: Instant::now(),
             profile,
             profile_read_only,
+            profile_saver,
             catalog: HardwareCatalog::default(),
             selected_layer_id: None,
             active_drag: None,
@@ -1018,6 +1230,8 @@ impl StudioLiteApp {
             preview_buffers_trimmed: false,
             preview_paused_by_eco: false,
             audio_peaks: HashMap::new(),
+            system_mic_levels: HashMap::new(),
+            default_system_mic_level: None,
             peaks_inflight,
             peaks_worker_tx,
             last_peaks_tick: Instant::now(),
@@ -1036,6 +1250,12 @@ impl StudioLiteApp {
             last_scene_sync: Instant::now(),
             browser_loading_layers: HashMap::new(),
             browser_bounds: HashMap::new(),
+            mobile_cast_states: HashMap::new(),
+            mobile_cast_reconnect_nonces: HashMap::new(),
+            mobile_cast_firewall: None,
+            mobile_cast_firewall_inflight: false,
+            mobile_cast_firewall_msg: String::new(),
+            last_mobile_cast_firewall_check: Instant::now(),
             last_slideshow_tick: Instant::now(),
             auto_screenshot_path,
             auto_screenshot_requested: false,
@@ -1056,6 +1276,13 @@ impl StudioLiteApp {
             obs_import_selected_path: String::new(),
             obs_import_replace_scenes: false,
             obs_import_status: None,
+            show_scene_export_modal: auto_open_modal.as_deref() == Some("export_scenes"),
+            scene_export_format: SceneExportFormat::PortableBundle,
+            scene_export_selected_ids: HashSet::new(),
+            scene_export_include_other_layout: false,
+            scene_export_strip_browser_urls: false,
+            scene_export_status: None,
+            scene_export_busy: false,
             show_advanced_audio_modal: false,
             show_add_source_modal: auto_source.is_some(),
             add_source_kind: auto_source.unwrap_or(LayerKind::Monitor),
@@ -1156,14 +1383,18 @@ impl StudioLiteApp {
             feed_style,
             feed_css_editor: None,
             live_feed_popped_out: false,
-            live_feed_always_on_top: false,
+            live_feed_always_on_top: initial_popout_topmost,
+            live_feed_applied_topmost: None,
+            live_feed_last_topmost_check: None,
             live_feed_applied_transparency: None,
             live_feed_popout_icon_applied: false,
+            live_feed_popout_detached: false,
             last_alert_sound_at: None,
             live_chat_draft: String::new(),
             live_chat_sending: false,
             avatar_worker_tx,
             avatar_textures: HashMap::new(),
+            avatar_lru: VecDeque::new(),
             avatar_tex_seq: 0,
             avatar_raw_images: HashMap::new(),
             avatar_pending: HashSet::new(),
@@ -1206,14 +1437,15 @@ impl StudioLiteApp {
             add_source_alert_share: true,
             add_source_alert_duration: 5.0,
             add_source_alert_light: false,
-            _win_timer_guard: win_timer_guard,
+            last_fullscreen_probe: None,
+            _win_timer_guard: Some(win_timer_guard),
         };
 
         app.reset_wishes();
         if app.auto_screenshot_path.is_some()
             && std::env::var_os("TTL_OFFLINE_SCREENSHOT").is_some()
         {
-            app.busy_label = None;
+            app.configure_offline_doc_screenshot(cc);
             return app;
         }
         if app.engine_standalone {
@@ -1226,6 +1458,210 @@ impl StudioLiteApp {
         // Boot selects or repairs the runtime before the version guard checks the running bridge.
         Self::spawn_bridge_boot(project_root, tx);
         app
+    }
+
+    fn configure_offline_doc_screenshot(&mut self, cc: &eframe::CreationContext<'_>) {
+        use crate::obs_model::{GameTag, HotkeyBinding, LiveFeedStyle, ObsScene, SceneLayout};
+
+        self.busy_label = None;
+        self.error_banner = None;
+        if self
+            .profile
+            .scenes
+            .first()
+            .is_some_and(|s| s.layers.is_empty())
+        {
+            let banner = self.project_root.join("assets").join("banner.jpg");
+            let banner_layer = ObsLayer {
+                id: "doc_banner".into(),
+                name: "Background Banner".into(),
+                kind: LayerKind::Image,
+                source_key: "img_banner".into(),
+                image_path: banner.to_string_lossy().into_owned(),
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+                source_width: 1920.0,
+                source_height: 1080.0,
+                visible: true,
+                locked: true,
+                ..ObsLayer::default()
+            };
+            let game_layer = ObsLayer {
+                id: "doc_game".into(),
+                name: "Minecraft (1080p60)".into(),
+                kind: LayerKind::Game,
+                source_key: "game_mc".into(),
+                width: 1920.0,
+                height: 1080.0,
+                source_width: 1920.0,
+                source_height: 1080.0,
+                visible: false,
+                locked: true,
+                ..ObsLayer::default()
+            };
+            let mobile_layer = ObsLayer {
+                id: "doc_mobile".into(),
+                name: "iPhone 13 (Mobile Cast)".into(),
+                kind: LayerKind::MobileCast,
+                source_key: "mobile_ios".into(),
+                x: 656.0,
+                y: 0.0,
+                width: 608.0,
+                height: 1080.0,
+                source_width: 1170.0,
+                source_height: 2532.0,
+                visible: false,
+                ..ObsLayer::default()
+            };
+            let browser_layer = ObsLayer {
+                id: "doc_browser".into(),
+                name: "SociaBuzz Overlay".into(),
+                kind: LayerKind::Browser,
+                source_key: "https://sociabuzz.com/overlay".into(),
+                width: 1920.0,
+                height: 1080.0,
+                source_width: 1920.0,
+                source_height: 1080.0,
+                visible: false,
+                locked: true,
+                ..ObsLayer::default()
+            };
+            let alert_layer = ObsLayer {
+                id: "doc_alert".into(),
+                name: "Alert Box (Follow / Gift / Share)".into(),
+                kind: LayerKind::AlertBox,
+                source_key: "alert_box".into(),
+                x: 690.0,
+                y: 34.0,
+                width: 540.0,
+                height: 150.0,
+                source_width: 760.0,
+                source_height: 148.0,
+                visible: true,
+                alert_preview_always: true,
+                ..ObsLayer::default()
+            };
+            self.profile.scenes = vec![
+                ObsScene {
+                    id: "sc_gaming".into(),
+                    name: "Gaming Live".into(),
+                    layers: vec![
+                        banner_layer,
+                        game_layer,
+                        mobile_layer,
+                        browser_layer,
+                        alert_layer,
+                    ],
+                },
+                ObsScene {
+                    id: "sc_mobile".into(),
+                    name: "Mobile Cast Live".into(),
+                    layers: Vec::new(),
+                },
+                ObsScene {
+                    id: "sc_starting".into(),
+                    name: "Starting Soon".into(),
+                    layers: Vec::new(),
+                },
+            ];
+            self.profile.other_layout = Some(SceneLayout {
+                width: 1080,
+                height: 1920,
+                scenes: vec![ObsScene {
+                    id: "sc_portrait".into(),
+                    name: "Mobile Portrait".into(),
+                    layers: Vec::new(),
+                }],
+                active_scene_idx: 0,
+            });
+            self.profile.active_scene_idx = 0;
+            self.program_scene_idx = 0;
+            self.profile.show_canvas_grid = true;
+            self.profile.room_title = "Minecraft Survival LIVE - 1080p60".into();
+            self.profile.is_game_topic = true;
+            self.profile.game_tag_id = "70101".into();
+            self.profile.game_tag_name = "Minecraft".into();
+            self.profile.cached_game_tags = vec![GameTag {
+                id: "70101".into(),
+                name: "Minecraft".into(),
+            }];
+            self.profile.live_feed_settings.feed_css = LiveFeedStyle::HUD_CSS.to_string();
+            self.feed_style = LiveFeedStyle::compile(
+                &self.profile.live_feed_settings.feed_css,
+                self.profile.live_feed_settings.light_cards,
+            )
+            .unwrap_or_else(|_| LiveFeedStyle::standard(false));
+            self.profile.hotkeys.toggle_stream =
+                Some(HotkeyBinding::new("F9", false, false, false));
+            self.profile.hotkeys.toggle_record =
+                Some(HotkeyBinding::new("F10", false, false, false));
+            self.profile.hotkeys.toggle_studio_mode =
+                Some(HotkeyBinding::new("S", true, false, true));
+            self.profile.hotkeys.studio_transition =
+                Some(HotkeyBinding::new("F8", false, false, false));
+            self.profile.hotkeys.toggle_eco_mode = Some(HotkeyBinding::new("E", true, false, true));
+            self.profile.hotkeys.toggle_preview = Some(HotkeyBinding::new("P", true, false, true));
+            self.profile.hotkeys.toggle_mute_mic =
+                Some(HotkeyBinding::new("M", true, false, false));
+            self.profile.hotkeys.toggle_mute_desktop =
+                Some(HotkeyBinding::new("D", true, false, false));
+        }
+        self.selected_layer_id = self
+            .active_scene()
+            .layers
+            .iter()
+            .find(|l| l.kind == LayerKind::AlertBox)
+            .map(|l| l.id.clone());
+
+        let palettes: &[[u8; 3]] = &[
+            [14, 165, 233],
+            [168, 85, 247],
+            [16, 185, 129],
+            [245, 158, 11],
+            [244, 63, 94],
+            [59, 130, 246],
+            [236, 72, 153],
+        ];
+        for (idx, item) in self.live_feed.items.iter_mut().enumerate() {
+            let c = palettes[idx % palettes.len()];
+            let key = format!("https://demo.invalid/avatar_{idx}.png");
+            let mut pixels = Vec::with_capacity(64 * 64);
+            for y in 0..64 {
+                for x in 0..64 {
+                    let dx = (x as f32 - 31.5) / 31.5;
+                    let dy = (y as f32 - 31.5) / 31.5;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    let head = ((x as f32 - 31.5).powi(2) + (y as f32 - 23.0).powi(2)).sqrt();
+                    let shoulders =
+                        ((x as f32 - 31.5) / 19.5).powi(2) + ((y as f32 - 54.0) / 16.0).powi(2);
+                    let is_sil = head <= 10.5 || (y >= 38 && shoulders <= 1.0 && dist <= 0.96);
+                    let shade = (1.08 - 0.28 * ((x + y) as f32 / 128.0)).clamp(0.75, 1.1);
+                    let rgb = if is_sil {
+                        [246, 249, 255]
+                    } else {
+                        [
+                            ((c[0] as f32 * shade).min(255.0)) as u8,
+                            ((c[1] as f32 * shade).min(255.0)) as u8,
+                            ((c[2] as f32 * shade).min(255.0)) as u8,
+                        ]
+                    };
+                    pixels.push(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                }
+            }
+            let tex = cc.egui_ctx.load_texture(
+                format!("demo_av_{idx}"),
+                ColorImage {
+                    size: [64, 64],
+                    pixels,
+                },
+                TextureOptions::LINEAR,
+            );
+            self.avatar_textures.insert(key.clone(), tex);
+            item.avatar_url = key;
+        }
+        self.tick_alert_box_layers();
     }
 }
 
@@ -1356,6 +1792,50 @@ mod tests {
         let (loaded_legacy, warning) = load_saved_profile(&base).unwrap();
         assert!(warning.is_none());
         assert!(loaded_legacy.scenes[0].layers[0].image_path.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_inline_game_tags_migrate_to_sidecar_and_profile_saver_flushes_latest_state() {
+        let base = std::env::temp_dir().join(format!(
+            "ttl_sidecar_saver_test_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(userdata_dir(&base)).unwrap();
+
+        let mut legacy_val = serde_json::to_value(ObsProfile::default()).unwrap();
+        legacy_val["cached_game_tags"] = json!([
+            { "id": "71", "name": "Minecraft" },
+            { "id": "72", "name": "VALORANT" }
+        ]);
+        std::fs::write(profile_file_path(&base), legacy_val.to_string()).unwrap();
+
+        let (loaded, warning) = load_saved_profile(&base).unwrap();
+        assert!(warning.is_none());
+        assert_eq!(loaded.cached_game_tags.len(), 2);
+        assert!(game_tags_cache_path(&base).is_file());
+
+        let (tx, _rx) = mpsc::channel();
+        let saver = ProfileSaver::spawn(base.clone(), tx);
+        for i in 0..10 {
+            let mut draft = loaded.clone();
+            draft.room_title = format!("Draft {i}");
+            saver.enqueue(&draft);
+        }
+        let mut final_prof = loaded.clone();
+        final_prof.room_title = "Final Flushed Title".into();
+        saver.flush_now(&final_prof).unwrap();
+
+        let saved_json = std::fs::read_to_string(profile_file_path(&base)).unwrap();
+        assert!(!saved_json.contains("cached_game_tags"));
+        let (reloaded, warning2) = load_saved_profile(&base).unwrap();
+        assert!(warning2.is_none());
+        assert_eq!(reloaded.room_title, "Final Flushed Title");
+        assert_eq!(reloaded.cached_game_tags.len(), 2);
+        assert_eq!(reloaded.cached_game_tags[0].name, "Minecraft");
 
         let _ = std::fs::remove_dir_all(&base);
     }

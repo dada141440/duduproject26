@@ -39,6 +39,7 @@ const {
   ST_SURFACE_RETRY_COOLDOWN_MS,
   shouldSkipStSurfaceRetry,
   orderVisualIdsTopToBottom,
+  parseCastMateEventPayload,
   DEFAULT_AUDIO_DEVICE_ID,
   isDefaultAudioDeviceId,
   filterEnumeratedCaptureWindows,
@@ -76,6 +77,9 @@ const {
   normalizeBoostedUsersResponse,
   buildVisualFilterPayload,
   normalizeAecOption,
+  normalizeAudioMonitorType,
+  resolveEffectiveVisualMonitorType,
+  buildAudioSettingParam,
   resolveMonitorParamForLayer,
   buildCameraCreateParam,
   buildFavCreateParam,
@@ -175,11 +179,11 @@ for (const [flag, val] of [
   ['autoplay-policy', 'no-user-gesture-required'],
   [
     'disable-features',
-    'MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess',
+    'MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,DIPS',
   ],
   // Keep enough disk cache for Browser Source overlay CDN scripts/fonts/GIFs across cold starts.
-  ['disk-cache-size', '33554432'],
-  ['media-cache-size', '16777216'],
+  ['disk-cache-size', '16777216'],
+  ['media-cache-size', '8388608'],
   ['renderer-process-limit', '4'],
 ]) {
   if (val === null) {
@@ -245,6 +249,9 @@ const state = {
   stFailedAt: 0,
   // clientLayerId -> { visualId, kind, effectiveType, backend, method, windowParam, matchedLive, clientCrop, sourceWidth, sourceHeight, layer, signature }
   visualLayerMap: new Map(),
+  lastBytelinkDestroyAt: 0,
+  lastMobileCastStatus: null,
+  deferredModeSwitchCanvasId: null,
   // clientLayerId -> { win, visualId, slot, lastPaintAt, frameDir, safeId, url }
   browserWindows: new Map(),
   // visualId -> { ready, size, visualSize, transform, captureType, capturePid, captureHwnd, updatedAt }
@@ -255,8 +262,10 @@ const state = {
   visualResyncTimers: new Map(),
   allVisualSizeCheckTimer: null,
   visualSizeWatchInflight: false,
-  // clientAudioId -> { audioId, kind, deviceId, usesDefault, isLyrax, lastChannel }
+  // clientAudioId -> { audioId, audioCaptureId, kind, deviceId, usesDefault, isLyrax, lastChannel }
   audioChannelMap: new Map(),
+  lastRenderDeviceId: '',
+  preferredRenderDeviceId: '',
   // audioId -> { leftDbNorm, rightDbNorm, updatedAt }
   rawAudioPeaks: new Map(),
   activeVisualIds: [],
@@ -522,6 +531,32 @@ function loadMediaSdkAddon() {
                 });
               }
             }
+          } else if (
+            evt.name === 'ls_state.Callback.Audio.OnWASAPIDeviceInfoEvent' ||
+            evt.name === 'ls_state.Callback.Audio.OnAudioSystemDeviceVolumeEvent'
+          ) {
+            const volEvt = codec.decodeEventPayload(evt.name, payload.serializedData);
+            const aid = volEvt && volEvt.audioId ? String(volEvt.audioId) : '';
+            const rawVol = Number(volEvt && volEvt.systemCaptureVolume);
+            if (aid && Number.isFinite(rawVol) && rawVol >= 0) {
+              let matchedClientAid = '';
+              let isMic = Boolean(volEvt && volEvt.mic);
+              for (const [clientAid, entry] of state.audioChannelMap.entries()) {
+                if (entry && String(entry.audioId) === aid) {
+                  matchedClientAid = clientAid;
+                  if (entry.kind === 'mic') isMic = true;
+                  break;
+                }
+              }
+              if (isMic) {
+                sendEvent('audio.systemMicVolume', {
+                  channelId: matchedClientAid,
+                  audioId: aid,
+                  volumePct: Math.max(0, Math.min(100, Math.round(rawVol * 100))),
+                  muted: Boolean(volEvt && volEvt.systemMute),
+                });
+              }
+            }
           } else if (evt.name === 'ls_state.Callback.RTMP.OnStreamEvent') {
             const streamEvt = codec.decodeEventPayload(evt.name, payload.serializedData);
             const classified = classifyStreamEvent(streamEvt);
@@ -576,16 +611,38 @@ function loadMediaSdkAddon() {
             }
           } else if (evt.name === 'ls_state.Callback.Visual.OnCastMateEvent') {
             const event = codec.decodeEventPayload(evt.name, payload.serializedData);
+            const parsed = parseCastMateEventPayload(event);
             // CastMate reports the protocol, not a visual ID. Only one receiver can own it.
             for (const [layerId, entry] of state.visualLayerMap) {
+              const protocol = Number(entry.layer.payload?.protocol ?? 1);
               if (entry.backend !== 'ls_bytelink' ||
-                  Number(entry.layer.payload?.protocol ?? 1) !== Number(event.protocol ?? 0)) continue;
+                  protocol !== Number(event.protocol ?? 0)) continue;
+              if (parsed) {
+                const prevModel =
+                  state.lastMobileCastStatus && state.lastMobileCastStatus.protocol === protocol
+                    ? state.lastMobileCastStatus.deviceModel
+                    : '';
+                const statusPayload = {
+                  protocol,
+                  state: parsed.state,
+                  eventCode: parsed.eventCode,
+                  deviceModel: parsed.deviceModel || prevModel || '',
+                  reason: parsed.reason || '',
+                  message: parsed.message || '',
+                  castName: String(entry.layer.payload?.castName || ''),
+                };
+                state.lastMobileCastStatus = statusPayload;
+                sendEvent('mobile_cast.status', {
+                  layerId,
+                  ...statusPayload,
+                });
+              }
               if (event.castmateEvent === 1) { // FIRSTFRAME, not just CONNECTED
                 scheduleVisualSizeResync(entry.visualId, 80);
-              } else if (event.castmateEvent === 7 || event.castmateEvent === 8) {
+              } else if (parsed && parsed.state === 'error') {
                 sendEvent('bridge.warn', {
                   stage: 'createVisual', layerId,
-                  message: `Mobile Cast failed (code ${event.eventCode ?? 0}). Check the connection mode in Properties and reconnect your phone.`,
+                  message: parsed.message || 'Reconnect phone to retry.',
                 });
               }
             }
@@ -595,7 +652,7 @@ function loadMediaSdkAddon() {
             if (event.errorType && match) {
               sendEvent('bridge.warn', {
                 stage: 'createVisual', layerId: match[0],
-                message: event.errorType === 2 ? 'Camera already in use' : `Camera open failed (code ${event.errorCode})`,
+                message: event.errorType === 2 ? 'Camera is already in use by another app.' : 'Could not open camera. Check the device in Properties.',
               });
             }
           } else if (evt.name === 'ls_state.Callback.Visual.OnVisualReadyEvent') {
@@ -611,7 +668,17 @@ function loadMediaSdkAddon() {
               });
               const matched = findVisualEntryByVisualId(vid);
               if (matched) {
-                scheduleVisualSizeResync(vid, 80);
+                const targetVid = String(matched[1].visualId || vid);
+                if (targetVid !== vid && readyEvt.size) {
+                  const tPrev = state.visualRuntimeState.get(targetVid) || {};
+                  state.visualRuntimeState.set(targetVid, {
+                    ...tPrev,
+                    ready: true,
+                    size: readyEvt.size,
+                    updatedAt: Date.now(),
+                  });
+                }
+                scheduleVisualSizeResync(targetVid, 60);
               } else {
                 scheduleAllDynamicVisualsSizeCheck(120);
               }
@@ -632,16 +699,26 @@ function loadMediaSdkAddon() {
               const matched = findVisualEntryByVisualId(vid);
               if (matched) {
                 const [, entry] = matched;
+                const targetVid = String(entry.visualId || vid);
+                if (targetVid !== vid && nextSize) {
+                  const tPrev = state.visualRuntimeState.get(targetVid) || {};
+                  state.visualRuntimeState.set(targetVid, {
+                    ...tPrev,
+                    visualSize: nextSize,
+                    updatedAt: Date.now(),
+                  });
+                }
                 if (
                   nextSize &&
-                  shouldResyncDynamicVisual({
-                    liveWidth: Number(nextSize.x) || 0,
-                    liveHeight: Number(nextSize.y) || 0,
-                    appliedRawWidth: entry.lastAppliedRawWidth || 0,
-                    appliedRawHeight: entry.lastAppliedRawHeight || 0,
-                  })
+                  (entry.backend === 'ls_bytelink' ||
+                    shouldResyncDynamicVisual({
+                      liveWidth: Number(nextSize.x) || 0,
+                      liveHeight: Number(nextSize.y) || 0,
+                      appliedRawWidth: entry.lastAppliedRawWidth || 0,
+                      appliedRawHeight: entry.lastAppliedRawHeight || 0,
+                    }))
                 ) {
-                  scheduleVisualSizeResync(vid, 90);
+                  scheduleVisualSizeResync(targetVid, 60);
                 }
               } else if (
                 nextSize &&
@@ -827,6 +904,121 @@ function elevateMediaProcessPriorities() {
   }
 }
 
+async function applyMonitorDeviceToVisualAudio(audioId, deviceId) {
+  const aid = String(audioId || '').trim();
+  const did = String(deviceId || '').trim();
+  if (!aid || !did || !state.mediaSdkReady || state.shuttingDown) {
+    return false;
+  }
+  try {
+    await callMediaSdk('ls_audio.SetAudioInputRenderDeviceID', {
+      audioId: aid,
+      renderDeviceId: did,
+    }, 2500);
+    return true;
+  } catch (err) {
+    debugBridgeCatch('applyMonitorDeviceToVisualAudio', err);
+    return false;
+  }
+}
+
+async function reconcileVisualAudioMonitors() {
+  if (!state.mediaSdkReady || state.shuttingDown) return;
+  const monitorDevId = state.lastRenderDeviceId || state.preferredRenderDeviceId || '';
+  const channelEntries = state.audioChannelMap ? Array.from(state.audioChannelMap.values()) : [];
+  for (const entry of state.visualLayerMap.values()) {
+    if (!entry || (entry.kind !== 'mobile_cast' && entry.kind !== 'media')) continue;
+    const audioId = entry.sourceId || entry.visualId;
+    if (!audioId) continue;
+    const payload = (entry.layer && entry.layer.payload) || {};
+    const defaultMon = entry.kind === 'mobile_cast' ? 3 : 1;
+    const requestedMon = normalizeAudioMonitorType(
+      payload.monitorType !== undefined ? payload.monitorType : defaultMon
+    );
+    const effectiveMon = resolveEffectiveVisualMonitorType(
+      requestedMon,
+      monitorDevId,
+      channelEntries
+    );
+    if (entry.appliedMonitorType === effectiveMon) continue;
+    const rawVol =
+      payload.volume !== undefined
+        ? Number(payload.volume)
+        : entry.layer && entry.layer.mediaVolume !== undefined
+          ? Number(entry.layer.mediaVolume)
+          : 1.0;
+    const muted =
+      payload.muted !== undefined
+        ? Boolean(payload.muted)
+        : Boolean(entry.layer && entry.layer.mediaMuted);
+    const audioUniAttr = {
+      audioTrack: 1,
+      settingParam: buildAudioSettingParam({
+        volume: Number.isFinite(rawVol) ? Math.max(0, Math.min(2, rawVol)) : 1.0,
+        muted,
+        syncOffsetMs: 0,
+        mono: false,
+        balance: 0,
+        monitorType: effectiveMon,
+      }),
+    };
+    await callMediaSdk('ls_audio.SetAudioUniAttr', { audioId, audioUniAttr }, 2000).catch(
+      async () => {
+        if (entry.visualId && entry.visualId !== audioId) {
+          await callMediaSdk(
+            'ls_audio.SetAudioUniAttr',
+            { audioId: entry.visualId, audioUniAttr },
+            2000
+          ).catch((err) => debugBridgeCatch('reconcileVisualAudioMonitors', err));
+        }
+      }
+    );
+    entry.appliedMonitorType = effectiveMon;
+  }
+}
+
+async function syncMediaSdkRenderDevice(deviceId, { force = false } = {}) {
+  const id = String(deviceId || '').trim();
+  if (!id || !state.mediaSdkReady || state.shuttingDown || (!force && state.lastRenderDeviceId === id)) {
+    return false;
+  }
+  try {
+    await callMediaSdk('ls_audio.SetRenderDeviceID', { deviceId: id }, 3000);
+    state.lastRenderDeviceId = id;
+    for (const entry of state.visualLayerMap.values()) {
+      if (entry && (entry.kind === 'mobile_cast' || entry.kind === 'media')) {
+        const audioId = entry.sourceId || entry.visualId;
+        if (audioId) {
+          await applyMonitorDeviceToVisualAudio(audioId, id);
+        }
+      }
+    }
+    await reconcileVisualAudioMonitors();
+    return true;
+  } catch (err) {
+    debugBridgeCatch('syncMediaSdkRenderDevice', err);
+    return false;
+  }
+}
+
+async function resolveAndSyncMonitorDevice(preferredId, { force = false } = {}) {
+  const raw = String(preferredId || '').trim();
+  const isDefault = !raw || isDefaultAudioDeviceId(raw);
+  state.preferredRenderDeviceId = isDefault ? '' : raw;
+  if (!state.mediaSdkReady || state.shuttingDown) {
+    return state.preferredRenderDeviceId;
+  }
+  let targetId = state.preferredRenderDeviceId;
+  if (!targetId) {
+    const defOut = await callMediaSdk('ls_audio.GetDefaultOutput', {}, 3000).catch(() => null);
+    targetId = defOut?.audioDevice?.id ? String(defOut.audioDevice.id).trim() : '';
+  }
+  if (targetId) {
+    await syncMediaSdkRenderDevice(targetId, { force });
+  }
+  return targetId;
+}
+
 const initMediaSdk = createMediaSdkInitializer(startMediaSdk);
 
 async function startMediaSdk(params = {}) {
@@ -966,7 +1158,7 @@ async function startMediaSdk(params = {}) {
             enable_lyrax: { val: 1 },
             enable_lyrax_agc: { val: 1 },
             enable_lyrax_auto_aec: { val: 0 },
-            enable_lyrax_auto_ans: { val: 0 },
+            enable_lyrax_auto_ans: { val: 1 },
             ls_audio_codec_experiment: { val: 1 },
             lyrax_support_device_api_ctl: { val: true },
             lyrax_enable_audio_mix: { val: true },
@@ -995,7 +1187,10 @@ async function startMediaSdk(params = {}) {
   state.mediaSdkReady = true;
   state.mediaSdkInitAt = Date.now();
   state.mediaServerPid = initResp.pid || null;
+  state.lastRenderDeviceId = '';
   elevateMediaProcessPriorities();
+  resolveAndSyncMonitorDevice(state.preferredRenderDeviceId, { force: true })
+    .catch((err) => debugBridgeCatch('initMediaSdk.syncRenderDevice', err));
   state.dxFeatureLevel = initResp.dxFeatureLevel || null;
   state.canvasWidth = width;
   state.canvasHeight = height;
@@ -1208,7 +1403,11 @@ function findVisualEntryByVisualId(visualId) {
   if (!visualId) return null;
   const target = String(visualId);
   for (const pair of state.visualLayerMap.entries()) {
-    if (pair[1] && String(pair[1].visualId) === target) {
+    const entry = pair[1];
+    if (
+      entry &&
+      (String(entry.visualId) === target || (entry.sourceId && String(entry.sourceId) === target))
+    ) {
       return pair;
     }
   }
@@ -1252,9 +1451,24 @@ async function resyncVisualEntryForLiveSize(clientId, entry, { forceNotify = fal
       entry.lastAppliedCaptureType === undefined ? null : entry.lastAppliedCaptureType;
 
     if (entry.backend === 'ls_bytelink') {
-      const { visualUniAttr } = await callMediaSdk('ls_visual.GetVisualUniAttr', { visualId: entry.visualId }, 1000);
-      const size = visualUniAttr?.size;
-      if (!(size?.x >= 16 && size.y >= 16)) return false;
+      const { visualUniAttr } = await callMediaSdk(
+        'ls_visual.GetVisualUniAttr',
+        { visualId: entry.visualId },
+        1000
+      ).catch(() => ({}));
+      const rt =
+        state.visualRuntimeState.get(entry.visualId) ||
+        (entry.sourceId && state.visualRuntimeState.get(String(entry.sourceId))) ||
+        null;
+      const evSize = (rt && (rt.visualSize || rt.size)) || null;
+      const attrSize = visualUniAttr?.size;
+      const size =
+        attrSize?.x >= 16 && attrSize.y >= 16
+          ? attrSize
+          : evSize?.x >= 16 && evSize.y >= 16
+            ? evSize
+            : null;
+      if (!size) return false;
       entry.sourceWidth = size.x;
       entry.sourceHeight = size.y;
     } else {
@@ -1348,10 +1562,15 @@ async function checkAllDynamicVisualsForSizeChanges({ forceRefresh = false } = {
   if (!state.mediaSdkReady || state.visualSizeWatchInflight || state.visualLayerMap.size === 0) {
     return false;
   }
+  if (!forceRefresh && state.editorSampleMs === 0 && !state.isStreaming && !state.isRecording) {
+    return false;
+  }
   const dynamicEntries = [];
   for (const [clientId, entry] of state.visualLayerMap.entries()) {
-    // CastMate sends FIRSTFRAME and rotation events; don't poll idle phones.
-    if (entry.backend === 'ls_bytelink') continue;
+    if (entry.backend === 'ls_bytelink') {
+      const castState = state.lastMobileCastStatus && state.lastMobileCastStatus.state;
+      if (castState !== 'connected' && castState !== 'streaming') continue;
+    }
     if (isDynamicResizeVisualEntry(entry) && !entry.resyncInFlight && !entry.fallbackInFlight) {
       dynamicEntries.push([clientId, entry]);
     }
@@ -1733,15 +1952,50 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
 
   if (kind === 'mobile_cast') {
     const uniAttr = buildVisualUniAttrFromLayer(layer, canvasW, canvasH, fps, 9);
-    const res = await createMobileCast(callMediaSdk, uniAttr, payload);
+    const requestedMon = normalizeAudioMonitorType(
+      payload?.monitorType !== undefined ? payload.monitorType : 3
+    );
+    const effectiveMon = resolveEffectiveVisualMonitorType(
+      requestedMon,
+      state.lastRenderDeviceId || state.preferredRenderDeviceId || '',
+      state.audioChannelMap ? Array.from(state.audioChannelMap.values()) : []
+    );
+    const res = await createMobileCast(
+      callMediaSdk,
+      uniAttr,
+      { ...payload, monitorType: effectiveMon },
+      state.lastBytelinkDestroyAt
+    );
+    const visualId = (res && res.visualId) || null;
+    const sourceId = (res && res.sourceId) || null;
+    if (state.lastRenderDeviceId && (sourceId || visualId)) {
+      await applyMonitorDeviceToVisualAudio(sourceId || visualId, state.lastRenderDeviceId);
+    }
+    const protocol = Number(payload?.protocol ?? 1);
+    const castName = String(payload?.castName || '').trim() || (protocol % 2 ? 'TTLiveStudioIOS' : 'TTLiveStudioAndroid');
+    const initialStatus = {
+      protocol,
+      state: 'waiting',
+      eventCode: 0,
+      deviceModel: '',
+      reason: '',
+      message: '',
+      castName,
+    };
+    state.lastMobileCastStatus = initialStatus;
+    sendEvent('mobile_cast.status', {
+      layerId: String(layer.id || ''),
+      ...initialStatus,
+    });
     return {
-      visualId: (res && res.visualId) || null,
-      sourceId: (res && res.sourceId) || null,
+      visualId,
+      sourceId,
       effectiveType: 9,
       backend: 'ls_bytelink',
       method: 'mobile_cast',
       windowParam: null,
       matchedLive: true,
+      appliedMonitorType: effectiveMon,
       sourceWidth: Number(layer.sourceWidth) || 720,
       sourceHeight: Number(layer.sourceHeight) || 1280,
       uniAttr,
@@ -1752,7 +2006,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     const v2 = path.join(__dirname, 'electron', 'sdk', 'lib', 'MediaSDK_V2');
     if (!fs.existsSync(path.join(v2, 'plugins', 'effect_universal_visual_filter.dll')) ||
         !fs.existsSync(path.join(v2, 'libeffect', 'effect.dll'))) {
-      throw new Error('Install Camera Support in Tools > Extension Hub, then restart Studio Lite.');
+      throw new Error('Camera support is still being prepared. Restart Studio Lite while online to finish setup.');
     }
     const { videoCapFormats } = await callMediaSdk('ls_camera.EnumFormats', { device: payload });
     const createParam = buildCameraCreateParam(layer, videoCapFormats);
@@ -1760,7 +2014,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     const uniAttr = buildVisualUniAttrFromLayer({ ...layer, sourceWidth, sourceHeight }, canvasW, canvasH, fps, 6);
     const res = await callMediaSdk('ls_camera.Create', { visualUniAttr: uniAttr, createParam });
     if (!res.visualId) {
-      throw new Error(`Camera initialization failed (reason ${res.reason}, code ${res.errorCode})`);
+      throw new Error('Could not open camera. Close other camera apps and try again.');
     }
     return {
       visualId: res.visualId,
@@ -1804,6 +2058,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     });
     if (!visualId || visualId === '0') {
       throw new Error('MediaSDK could not decode this file. Check the format or turn off Hardware Decoding.');
+    }
+    if (state.lastRenderDeviceId) {
+      await applyMonitorDeviceToVisualAudio(visualId, state.lastRenderDeviceId);
     }
     return { ...media, visualId, uniAttr };
   }
@@ -2122,6 +2379,107 @@ async function applyLayoutCanvasViewport(width, height) {
 
 async function ensureCanvasReady(width, height, fps, layoutMode) {
   if (
+    state.activeCanvasId &&
+    state.activeLayoutMode !== layoutMode
+  ) {
+    await flushAllDeferredTransitionScenes();
+    const oldCanvas = String(state.activeCanvasId);
+    const wasLayoutScene = state.usingLayoutScene;
+    const hasLiveBytelink =
+      wasLayoutScene &&
+      [...state.visualLayerMap.values()].some((e) => e && e.backend === 'ls_bytelink');
+    state.pendingTransitionCleanups.set(oldCanvas, {
+      canvasId: state.activeCanvasId,
+      sceneId: wasLayoutScene ? state.activeSceneId : null,
+      layoutMode: state.activeLayoutMode,
+      visualEntries: new Map(state.visualLayerMap),
+      filterId: state.activeCanvasTransitionFilterId,
+    });
+    if (hasLiveBytelink) {
+      // Keep the outgoing layout canvas alive briefly until syncObsScene clones the active
+      // Bytelink visual onto the new orientation canvas, preserving USB/AirPlay session refcount.
+      state.deferredModeSwitchCanvasId = oldCanvas;
+    } else {
+      state.deferredModeSwitchCanvasId = null;
+      await cleanupDeferredTransitionScene(oldCanvas);
+      if (!wasLayoutScene) {
+        await callMediaSdk('ls_canvas.DestoryCanvas', { canvasId: oldCanvas })
+          .catch(err => debugBridgeCatch('releaseFallbackCanvas', err));
+      }
+    }
+    state.displayCanvasId = null;
+    state.visualLayerMap = new Map();
+    state.activeVisualIds = [];
+    state.activeCanvasId = null;
+    state.activeClientSceneId = '';
+    state.lastLayoutWidth = 0;
+    state.lastLayoutHeight = 0;
+    state.mixParamApplied = false;
+  }
+
+  const canvasInfo = {
+    videoModel: 0,
+    viewRect: { left: 0, top: 0, width, height },
+    layoutViewRect: { left: 0, top: 0, width, height },
+    outputSize: { x: width, y: height },
+    fps,
+    bkColor: 0,
+    previewId: 0,
+  };
+
+  let freshlyCreatedLayoutCanvas = false;
+  if (!state.activeCanvasId) {
+    state.mixParamApplied = false;
+    // Re-entering an orientation can race deferred removal of the old scene.
+    // Never reuse its ID, and allow the layout one retry before raw canvas fallback.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const sceneInfo = { layoutMode, sceneId: `obs_program_${layoutMode}_${++state.sceneSwitchSeq}` };
+      let created;
+      try {
+        await callMediaSdk('ls_layout.SwitchMode', { layoutMode }).catch((err) =>
+          debugBridgeCatch('ensureCanvasReady.switchMode', err)
+        );
+        const sc = await callMediaSdk('ls_layout.CreateScene', { sceneInfo });
+        created = { layoutMode, sceneId: String(sc.sceneId || sceneInfo.sceneId) };
+        const canvasId = layoutCanvasId(sc, layoutMode);
+        if (!canvasId) throw new Error('No canvas for the selected orientation.');
+        await callMediaSdk('ls_layout.SwitchScene', {sceneInfo: created});
+        state.activeSceneId = created.sceneId;
+        state.activeCanvasId = canvasId;
+        state.activeLayoutMode = layoutMode;
+        state.usingLayoutScene = true;
+        freshlyCreatedLayoutCanvas = true;
+        break;
+      } catch (err) {
+        debugBridgeCatch('ensureCanvasReady.layoutSceneFallback', err);
+        if (/timed out|IPC disconnected|dispatch failed/.test(err.message)) throw err;
+        if (created) await callMediaSdk('ls_layout.RemoveScene', {sceneInfos:[created]})
+          .catch(e => debugBridgeCatch('discardInvalidScene', e));
+        if (!attempt) await new Promise(resolve => setTimeout(resolve, 200));
+      }
+    }
+
+    if (!state.activeCanvasId) {
+      if (state.deferredModeSwitchCanvasId) {
+        const deferred = state.deferredModeSwitchCanvasId;
+        state.deferredModeSwitchCanvasId = null;
+        await cleanupDeferredTransitionScene(deferred);
+      }
+      const created = await callMediaSdk('ls_canvas.CreateCanvas', { canvasInfo });
+      if (!created.canvasId || created.canvasId === '0') {
+        throw new Error('MediaSDK did not create a canvas for the selected orientation.');
+      }
+      state.activeCanvasId = created.canvasId;
+      state.activeSceneId = '';
+      state.activeLayoutMode = layoutMode;
+      state.usingLayoutScene = false;
+    }
+  }
+
+  // Apply SetMixParameter AFTER SwitchMode / SwitchScene has created the active videoModel
+  // (`sink_id: 0` for Landscape, `sink_id: 1` for Portrait) so CreateModel never overwrites
+  // outputSize, fps, or BT.709 Partial color range with C++ defaults.
+  if (
     !state.mixParamApplied ||
     state.canvasWidth !== width ||
     state.canvasHeight !== height ||
@@ -2143,89 +2501,11 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
     state.mixParamApplied = true;
   }
 
-  if (
-    state.activeCanvasId &&
-    state.activeLayoutMode !== layoutMode
-  ) {
-    await flushAllDeferredTransitionScenes();
-    const oldCanvas = String(state.activeCanvasId);
-    state.pendingTransitionCleanups.set(oldCanvas, {
-      canvasId: state.activeCanvasId,
-      sceneId: state.usingLayoutScene ? state.activeSceneId : null,
-      layoutMode: state.activeLayoutMode,
-      visualEntries: state.visualLayerMap,
-      filterId: state.activeCanvasTransitionFilterId,
-    });
-    await cleanupDeferredTransitionScene(oldCanvas);
-    if (!state.usingLayoutScene) {
-      await callMediaSdk('ls_canvas.DestoryCanvas', { canvasId: oldCanvas })
-        .catch(err => debugBridgeCatch('releaseFallbackCanvas', err));
-    }
-    state.displayCanvasId = null;
-    state.visualLayerMap.clear();
-    state.activeVisualIds = [];
-    state.activeCanvasId = null;
-    state.activeClientSceneId = '';
-    state.lastLayoutWidth = 0;
-    state.lastLayoutHeight = 0;
-  }
-
-  const canvasInfo = {
-    videoModel: 0,
-    viewRect: { left: 0, top: 0, width, height },
-    layoutViewRect: { left: 0, top: 0, width, height },
-    outputSize: { x: width, y: height },
-    fps,
-    bkColor: 0,
-    previewId: 0,
-  };
-
-  if (!state.activeCanvasId) {
-    // Re-entering an orientation can race deferred removal of the old scene.
-    // Never reuse its ID, and allow the layout one retry before raw canvas fallback.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const sceneInfo = { layoutMode, sceneId: `obs_program_${layoutMode}_${++state.sceneSwitchSeq}` };
-      let created;
-      try {
-        await callMediaSdk('ls_layout.SwitchMode', { layoutMode }).catch((err) =>
-          debugBridgeCatch('ensureCanvasReady.switchMode', err)
-        );
-        const sc = await callMediaSdk('ls_layout.CreateScene', { sceneInfo });
-        created = { layoutMode, sceneId: String(sc.sceneId || sceneInfo.sceneId) };
-        const canvasId = layoutCanvasId(sc, layoutMode);
-        if (!canvasId) throw new Error('No canvas for the selected orientation.');
-        await callMediaSdk('ls_layout.SwitchScene', {sceneInfo: created});
-        state.activeSceneId = created.sceneId;
-        state.activeCanvasId = canvasId;
-        state.activeLayoutMode = layoutMode;
-        state.usingLayoutScene = true;
-        break;
-      } catch (err) {
-        debugBridgeCatch('ensureCanvasReady.layoutSceneFallback', err);
-        if (/timed out|IPC disconnected|dispatch failed/.test(err.message)) throw err;
-        if (created) await callMediaSdk('ls_layout.RemoveScene', {sceneInfos:[created]})
-          .catch(e => debugBridgeCatch('discardInvalidScene', e));
-        if (!attempt) await new Promise(resolve => setTimeout(resolve, 200));
-      }
-    }
-
-    if (state.activeCanvasId) {
-      await applyLayoutCanvasViewport(width, height);
-    } else {
-      const created = await callMediaSdk('ls_canvas.CreateCanvas', { canvasInfo });
-      if (!created.canvasId || created.canvasId === '0') {
-        throw new Error('MediaSDK did not create a canvas for the selected orientation.');
-      }
-      state.activeCanvasId = created.canvasId;
-      state.activeSceneId = '';
-      state.activeLayoutMode = layoutMode;
-      state.usingLayoutScene = false;
-    }
-  } else if (state.usingLayoutScene) {
-    if (state.lastLayoutWidth !== width || state.lastLayoutHeight !== height) {
+  if (state.usingLayoutScene) {
+    if (freshlyCreatedLayoutCanvas || state.lastLayoutWidth !== width || state.lastLayoutHeight !== height) {
       await applyLayoutCanvasViewport(width, height);
     }
-  } else {
+  } else if (!freshlyCreatedLayoutCanvas) {
     await callMediaSdk('ls_canvas.SetCanvasInfo', {
       canvasId: state.activeCanvasId,
       canvasInfo,
@@ -2238,11 +2518,34 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
   const entry = state.pendingTransitionCleanups.get(key);
   if (!entry) return;
   state.pendingTransitionCleanups.delete(key);
+  if (state.deferredModeSwitchCanvasId === key) {
+    state.deferredModeSwitchCanvasId = null;
+  }
   if (entry.timer) {
     clearTimeout(entry.timer);
   }
-  const visualIds = [];
+  const activeSourceIds = new Set();
+  const activeVisualIdSet = new Set();
+  for (const cur of state.visualLayerMap.values()) {
+    if (!cur) continue;
+    if (cur.visualId) {
+      activeVisualIdSet.add(String(cur.visualId));
+    }
+    if (cur.sourceId) {
+      activeSourceIds.add(String(cur.sourceId));
+    }
+  }
+  const detachVisualIds = [];
+  const removeVisualIds = [];
   for (const [clientId, vEntry] of entry.visualEntries || []) {
+    const sharedWithActive = Boolean(
+      (vEntry.clonedToVisualId && activeVisualIdSet.has(String(vEntry.clonedToVisualId))) ||
+        (vEntry.sourceId && activeSourceIds.has(String(vEntry.sourceId)))
+    );
+    if (vEntry.backend === 'ls_bytelink' && !sharedWithActive) {
+      state.lastBytelinkDestroyAt = Date.now();
+      state.lastMobileCastStatus = null;
+    }
     if (vEntry.kind === 'browser' && state.browserWindows.get(clientId)?.visualId === vEntry.visualId) {
       destroyBrowserSource(clientId);
     }
@@ -2253,18 +2556,24 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
     });
     state.visualRuntimeState.delete(vEntry.visualId);
     if (vEntry.visualId) {
-      visualIds.push(vEntry.visualId);
+      detachVisualIds.push(vEntry.visualId);
+      // Once a CloneVisual target is attached to the new canvas, BytelinkVisualSource holds
+      // both [oldVisualId, targetVisualId], so removing oldVisualId frees the old layer wrapper
+      // without dropping the shared Bytelink source refcount to zero.
+      removeVisualIds.push(vEntry.visualId);
     }
   }
-  if (visualIds.length > 0 && entry.canvasId) {
+  if (detachVisualIds.length > 0 && entry.canvasId) {
     await callMediaSdk('ls_canvas.RemoveLayers', {
       canvasId: entry.canvasId,
-      layerIds: visualIds,
+      layerIds: detachVisualIds,
     }).catch(() => {
       // Best-effort deferred scene layer detach.
     });
+  }
+  if (removeVisualIds.length > 0 && entry.canvasId) {
     await callMediaSdk('ls_visual.Remove', {
-      visualIds,
+      visualIds: removeVisualIds,
     }).catch(() => {
       // Best-effort deferred scene visual disposal.
     });
@@ -2820,10 +3129,12 @@ const rpcCtx = {
   path,
   pushLiveStudioSei,
   qrStatusPriority,
+  reconcileVisualAudioMonitors,
   recordAppliedVisualUniAttr,
   redactUrl,
   refreshVisualClientCrop,
   resolveAppAudioTarget,
+  resolveAndSyncMonitorDevice,
   resolveAudioDeviceForChannel,
   resolveAudioEncoder,
   resolveLiveWindowParam,
@@ -2919,6 +3230,22 @@ async function gracefulShutdown() {
       });
     }
     await finishRoom;
+    // Explicitly tear down active Mobile Cast receivers before uninitializing MediaSDK so
+    // qcast.dll runs quicktime_libusb0_impl::stop and restores the iPhone's USB MuxConfiguration
+    // instead of leaving QuickTime USB (QTConfig 5) wedged across app restarts.
+    if (state.mediaSdkReady && state.visualLayerMap.size > 0) {
+      const bytelinkIds = [];
+      for (const entry of state.visualLayerMap.values()) {
+        if (entry && entry.backend === 'ls_bytelink' && entry.visualId) {
+          bytelinkIds.push(entry.visualId);
+        }
+      }
+      if (bytelinkIds.length > 0) {
+        await callMediaSdk('ls_visual.Remove', { visualIds: bytelinkIds }, 1800).catch(() => {
+          // Best-effort Mobile Cast USB mux restore during shutdown.
+        });
+      }
+    }
     if (mediaClient && state.mediaSdkReady) {
       try {
         if (typeof mediaClient.NativeBridgeDisconnect === 'function') {
@@ -3058,10 +3385,59 @@ app.whenReady().then(async () => {
     );
   }, 1000).unref();
 
+  // Unregister leftover web Service Workers from prior TikTok browser sign-in sessions without
+  // touching cookies, preventing background V8 wakeups and ScriptCache/Code Cache disk churn.
+  session.defaultSession.clearStorageData({ storages: ['serviceworkers'] }).catch(() => {});
+
+  // Prune closed MediaSDK/Parfait diagnostic logs from prior broadcasts so `.userdata/logs`
+  // stays bounded below ~24 MiB instead of accumulating multi-megabyte files across sessions.
+  try {
+    const logsDir = path.join(userDataDir, 'logs');
+    if (fs.existsSync(logsDir)) {
+      const maxAgeMs = 3 * 24 * 60 * 60 * 1000;
+      const maxTotalBytes = 24 * 1024 * 1024;
+      const maxFiles = 12;
+      const nowMs = Date.now();
+      const entries = [];
+      for (const name of fs.readdirSync(logsDir)) {
+        const full = path.join(logsDir, name);
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile()) {
+            entries.push({ full, mtimeMs: st.mtimeMs || 0, size: st.size || 0 });
+          }
+        } catch {
+          // Ignore transient stat races inside `.userdata/logs`.
+        }
+      }
+      entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      let keptBytes = 0;
+      let keptCount = 0;
+      for (const item of entries) {
+        const expired = nowMs - item.mtimeMs > maxAgeMs;
+        if (expired || keptCount >= maxFiles || keptBytes + item.size > maxTotalBytes) {
+          try {
+            fs.unlinkSync(item.full);
+          } catch {
+            // Active MediaSDK log files remain open on Windows; skip locked files safely.
+          }
+        } else {
+          keptBytes += item.size;
+          keptCount += 1;
+        }
+      }
+    }
+  } catch (err) {
+    debugBridgeCatch('startup.pruneLogs', err);
+  }
+
   // Lightweight auto-detection for Windows default input/output audio hot-swaps (headsets/mics)
   let defaultAudioCheckInflight = false;
   setInterval(async () => {
-    if (defaultAudioCheckInflight || !state.mediaSdkReady || state.audioChannelMap.size === 0) {
+    if (defaultAudioCheckInflight || !state.mediaSdkReady || state.shuttingDown) {
+      return;
+    }
+    if (state.editorSampleMs === 0 && !state.isStreaming && !state.isRecording) {
       return;
     }
     let hasDefaultChannel = false;
@@ -3071,17 +3447,21 @@ app.whenReady().then(async () => {
         break;
       }
     }
-    if (!hasDefaultChannel) return;
+    if (!hasDefaultChannel && state.visualLayerMap.size === 0) return;
     defaultAudioCheckInflight = true;
     try {
       const [defIn, defOut] = await Promise.all([
-        callMediaSdk('ls_audio.GetDefaultInput', {}).catch(() => null),
+        hasDefaultChannel ? callMediaSdk('ls_audio.GetDefaultInput', {}).catch(() => null) : null,
         callMediaSdk('ls_audio.GetDefaultOutput', {}).catch(() => null),
       ]);
       const defaultMicDevice =
         (defIn && defIn.audioDevice && defIn.audioDevice.id && defIn.audioDevice) || null;
       const defaultSpeakerDevice =
         (defOut && defOut.audioDevice && defOut.audioDevice.id && defOut.audioDevice) || null;
+      if (!state.preferredRenderDeviceId && defaultSpeakerDevice && defaultSpeakerDevice.id) {
+        await syncMediaSdkRenderDevice(defaultSpeakerDevice.id);
+      }
+      if (!hasDefaultChannel) return;
       const changes = detectDefaultAudioChanges(
         state.audioChannelMap,
         defaultMicDevice,
@@ -3116,7 +3496,7 @@ app.whenReady().then(async () => {
     } finally {
       defaultAudioCheckInflight = false;
     }
-  }, 4000).unref();
+  }, 8000).unref();
 
   createAuthenticatedPipeServers({
     reqPipe,

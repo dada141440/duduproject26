@@ -9,6 +9,17 @@ pub(super) enum Pressure {
     Critical,
 }
 
+pub(super) fn total_system_ram_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        monitor::total_ram()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct MemoryGuard {
     #[cfg(windows)]
@@ -208,6 +219,19 @@ mod monitor {
             ) {
                 break;
             }
+        }
+    }
+
+    pub(super) fn total_ram() -> u64 {
+        let mut ram = MemoryStatus {
+            length: size_of::<MemoryStatus>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `ram.length` matches `size_of::<MemoryStatus>()` for `GlobalMemoryStatusEx`.
+        if unsafe { GlobalMemoryStatusEx(&mut ram) } == 0 {
+            0
+        } else {
+            ram.total
         }
     }
 

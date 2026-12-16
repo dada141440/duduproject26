@@ -754,6 +754,7 @@ impl StudioLiteApp {
                         payload: json!({
                             "protocol": proto,
                             "castName": cast_name,
+                            "monitorType": 3,
                         }),
                         width: (ch * 9.0 / 16.0).min(cw).round(),
                         height: ch,
@@ -772,6 +773,9 @@ impl StudioLiteApp {
                     };
                     self.active_scene_mut().layers.push(layer);
                     self.selected_layer_id = Some(id);
+                    if proto == 0 || proto == 1 {
+                        self.spawn_mobile_cast_firewall_check(false);
+                    }
                     self.mark_scene_dirty();
                     should_close = true;
                 }

@@ -37,10 +37,11 @@ pub use media::{
 #[cfg(target_os = "windows")]
 use win32::win32_gdi;
 pub use win32::{
-    OwnedWin32WindowIcons, POPOUT_COLORKEY_RGB, WinMultimediaTimerGuard,
+    OwnedWin32WindowIcons, WinMultimediaTimerGuard, apply_window_topmost_titled,
     apply_window_transparency_titled, attach_parent_console_if_needed,
-    augment_catalog_with_win32_windows, disable_current_process_eco_qos,
-    enable_per_monitor_dpi_awareness, foreground_fullscreen_other_process,
+    augment_catalog_with_win32_windows, detach_window_owner_titled,
+    disable_current_process_eco_qos, enable_per_monitor_dpi_awareness,
+    focus_existing_window_titled, foreground_fullscreen_other_process,
     optimize_media_child_processes, set_current_thread_below_normal, trim_process_working_set,
 };
 

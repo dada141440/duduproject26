@@ -1,4 +1,8 @@
 pub fn embed(description: &str) {
+    embed_with_icon(description, None);
+}
+
+pub fn embed_with_icon(description: &str, icon: Option<&std::path::Path>) {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -6,6 +10,9 @@ pub fn embed(description: &str) {
     resource
         .set("ProductName", "TikTok LIVE Studio Lite")
         .set("FileDescription", description);
+    if let Some(icon) = icon {
+        resource.set_icon(icon.to_str().expect("UTF-8 icon path"));
+    }
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
         // Relative arguments prevent windres from splitting a spaced OUT_DIR.
         let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

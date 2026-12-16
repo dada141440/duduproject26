@@ -208,23 +208,36 @@ fn scale_bgra<'a>(
             pixels.extend(row(y).iter().map(|p| Color32::from_rgb(p[2], p[1], p[0])));
         }
     } else {
+        pixels.resize(w * h, Color32::BLACK);
         let dx = (width << 16) / w;
+        let x_weights: Vec<(usize, usize, u32)> = (0..w)
+            .map(|x| {
+                let sx = (x * dx + dx / 2 - 32768) >> 8;
+                let i = sx >> 8;
+                let j = (i + 1).min(width - 1);
+                let fx = (sx & 255) as u32;
+                (i, j, fx)
+            })
+            .collect();
         for y in 0..h {
             let sy = (2 * y + 1) * height * 128 / h - 128;
             let top = row(sy >> 8);
             let bottom = row(((sy >> 8) + 1).min(height - 1));
             let fy = (sy & 255) as u32;
-            for x in 0..w {
-                let sx = (x * dx + dx / 2 - 32768) >> 8;
-                let i = sx >> 8;
-                let j = (i + 1).min(width - 1);
-                let fx = (sx & 255) as u32;
+            let inv_fy = 256 - fy;
+            let out_row = &mut pixels[y * w..(y + 1) * w];
+            for (dst, &(i, j, fx)) in out_row.iter_mut().zip(x_weights.iter()) {
+                let inv_fx = 256 - fx;
+                let ti = top[i];
+                let tj = top[j];
+                let bi = bottom[i];
+                let bj = bottom[j];
                 let channel = |c: usize| {
-                    let a = top[i][c] as u32 * (256 - fx) + top[j][c] as u32 * fx;
-                    let b = bottom[i][c] as u32 * (256 - fx) + bottom[j][c] as u32 * fx;
-                    ((a * (256 - fy) + b * fy + 32768) >> 16) as u8
+                    let a = ti[c] as u32 * inv_fx + tj[c] as u32 * fx;
+                    let b = bi[c] as u32 * inv_fx + bj[c] as u32 * fx;
+                    ((a * inv_fy + b * fy + 32768) >> 16) as u8
                 };
-                pixels.push(Color32::from_rgb(channel(2), channel(1), channel(0)));
+                *dst = Color32::from_rgb(channel(2), channel(1), channel(0));
             }
         }
     }

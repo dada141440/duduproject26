@@ -40,6 +40,62 @@ pub struct ObsImportReport {
     pub active_scene_index: usize,
     pub imported_sources: usize,
     pub skipped_sources: Vec<String>,
+    pub other_layout: Option<SceneLayout>,
+}
+
+/// Output format for Studio Lite scene exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SceneExportFormat {
+    /// Portable `.ttls` ZIP archive containing `scenes.json` plus bundled local images, media, and LUTs.
+    #[default]
+    PortableBundle,
+    /// Lightweight `.json` scene file referencing local file paths without copying media files.
+    Json,
+}
+
+impl SceneExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::PortableBundle => "ttls",
+            Self::Json => "json",
+        }
+    }
+}
+
+/// User-selected options when exporting Studio Lite scenes.
+#[derive(Debug, Clone)]
+pub struct SceneExportOptions {
+    pub format: SceneExportFormat,
+    /// Specific scene IDs to export from the active orientation. Empty means all scenes.
+    pub selected_scene_ids: Vec<String>,
+    /// Include the alternate Landscape/Portrait layout if present.
+    pub include_other_layout: bool,
+    /// Strip Browser Source URLs (such as SociaBuzz/Saweria alert keys) for safe sharing.
+    pub strip_browser_urls: bool,
+}
+
+impl Default for SceneExportOptions {
+    fn default() -> Self {
+        Self {
+            format: SceneExportFormat::PortableBundle,
+            selected_scene_ids: Vec::new(),
+            include_other_layout: true,
+            strip_browser_urls: false,
+        }
+    }
+}
+
+/// Live preview metrics shown in the Export Scenes modal before writing the archive.
+#[derive(Debug, Clone, Default)]
+pub struct SceneExportSummary {
+    pub scene_count: usize,
+    pub auto_included_nested: Vec<String>,
+    pub other_layout_scenes: usize,
+    pub layer_count: usize,
+    pub browser_url_count: usize,
+    pub local_asset_count: usize,
+    pub local_asset_bytes: u64,
+    pub missing_asset_count: usize,
 }
 
 /// Lists local OBS Studio (`%APPDATA%\obs-studio\basic\scenes`) and Streamlabs Desktop
@@ -1020,6 +1076,7 @@ fn convert_obs_source_to_layer(
                 name,
                 kind: LayerKind::NestedScene,
                 source_key: target_scene_id.clone(),
+                nested_scene_id: target_scene_id.clone(),
                 payload: json!({ "sceneId": target_scene_id }),
                 width: canvas_w,
                 height: canvas_h,
@@ -1705,38 +1762,494 @@ fn translate_streamlabs_overlay_to_obs_json(
     }))
 }
 
-/// Include only scene data. The user can restore each orientation independently.
-pub(crate) fn export_lite_scenes(profile: &ObsProfile) -> Result<Vec<u8>, String> {
-    let data = json!({
-        "format":"studio-lite-scenes-v1",
-        "width":profile.width, "height":profile.height,
-        "active_scene_idx":profile.active_scene_idx,
-        "scenes":profile.scenes, "other_layout":profile.other_layout
-    });
-    let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err("Scene collection exceeds the 16 MB import limit.".into());
+const MAX_BUNDLE_ASSET_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BUNDLE_TOTAL_ASSET_BYTES: u64 = 128 * 1024 * 1024;
+
+fn nested_target_id(layer: &ObsLayer) -> Option<&str> {
+    if layer.kind != LayerKind::NestedScene {
+        return None;
     }
-    Ok(bytes)
+    if !layer.nested_scene_id.trim().is_empty() {
+        return Some(layer.nested_scene_id.trim());
+    }
+    if let Some(sid) = layer.payload.get("sceneId").and_then(Value::as_str)
+        && !sid.trim().is_empty()
+    {
+        return Some(sid.trim());
+    }
+    let key = layer.source_key.trim();
+    (!key.is_empty()).then_some(key)
 }
 
-/// Imports scenes directly from a TikTok LIVE Studio Lite profile JSON (`obs_studio_profile.json`),
-/// regenerating all scene, layer, group, and filter IDs so merging into an existing profile never
-/// causes ID collisions.
-fn parse_studio_lite_profile_scenes(
-    root: &Value,
-    fallback_name: Option<&str>,
-    id_gen: &mut dyn FnMut(&str) -> String,
-) -> Result<ObsImportReport, String> {
-    let scenes_val = root
-        .get("scenes")
-        .ok_or_else(|| "Studio Lite profile is missing 'scenes'".to_string())?;
-    let mut scenes: Vec<ObsScene> = serde_json::from_value(scenes_val.clone())
-        .map_err(|e| format!("Invalid Studio Lite scenes JSON: {e}"))?;
+fn select_scenes_with_nested_closure(
+    scenes: &[ObsScene],
+    selected_ids: &[String],
+) -> (Vec<ObsScene>, Vec<String>) {
+    if selected_ids.is_empty() {
+        return (scenes.to_vec(), Vec::new());
+    }
+    let explicit: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
+    let mut included: HashSet<String> = scenes
+        .iter()
+        .filter(|s| explicit.contains(s.id.as_str()))
+        .map(|s| s.id.clone())
+        .collect();
+    let mut queue: Vec<String> = included.iter().cloned().collect();
+    let by_id: HashMap<&str, &ObsScene> = scenes.iter().map(|s| (s.id.as_str(), s)).collect();
+    while let Some(sid) = queue.pop() {
+        let Some(sc) = by_id.get(sid.as_str()) else {
+            continue;
+        };
+        for layer in &sc.layers {
+            if let Some(target_id) = nested_target_id(layer)
+                && by_id.contains_key(target_id)
+                && included.insert(target_id.to_string())
+            {
+                queue.push(target_id.to_string());
+            }
+        }
+    }
+    let mut auto_included = Vec::new();
+    let mut chosen = Vec::new();
+    for sc in scenes {
+        if included.contains(&sc.id) {
+            if !explicit.contains(sc.id.as_str()) {
+                auto_included.push(sc.name.clone());
+            }
+            chosen.push(sc.clone());
+        }
+    }
+    (chosen, auto_included)
+}
+
+fn sanitize_export_asset_filename(path: &Path) -> String {
+    let raw = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset.bin");
+    let clean: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(80)
+        .collect();
+    let trimmed = clean.trim_matches('.');
+    if trimmed.is_empty() {
+        "asset.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn collect_layer_asset_paths(layer: &ObsLayer, out: &mut Vec<String>) {
+    match layer.kind {
+        LayerKind::Image => {
+            let p = layer.image_path.trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+        LayerKind::Media => {
+            let p = layer.media_path.trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+        LayerKind::ImageSlideshow => {
+            for p in &layer.slideshow_paths {
+                let t = p.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+            let first = layer.image_path.trim();
+            if !first.is_empty() {
+                out.push(first.to_string());
+            }
+        }
+        _ => {}
+    }
+    for flt in &layer.filters {
+        if flt.kind == VisualFilterKind::ApplyLut {
+            let p = flt.lut_path.trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+    }
+}
+
+fn sanitize_exported_layer(layer: &mut ObsLayer, strip_browser_urls: bool) {
+    match layer.kind {
+        LayerKind::Browser => {
+            layer.image_path.clear();
+            if strip_browser_urls {
+                layer.source_key.clear();
+                if let Some(obj) = layer.payload.as_object_mut() {
+                    obj.insert("url".into(), Value::String(String::new()));
+                }
+            }
+        }
+        LayerKind::Color | LayerKind::Text | LayerKind::AlertBox | LayerKind::ViewerWishes => {
+            // Runtime-generated PNG caches under .userdata are regenerated on import.
+            layer.image_path.clear();
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_layer_assets_for_bundle(layer: &mut ObsLayer, remap: &HashMap<String, String>) {
+    let map_path = |raw: &str| -> Option<String> {
+        let key = raw.trim().to_ascii_lowercase();
+        remap.get(&key).cloned()
+    };
+    match layer.kind {
+        LayerKind::Image => {
+            if let Some(rel) = map_path(&layer.image_path) {
+                layer.image_path = rel.clone();
+                layer.source_key = rel.clone();
+                if !layer.payload.is_object() {
+                    layer.payload = json!({});
+                }
+                layer.payload["path"] = Value::String(rel);
+            }
+        }
+        LayerKind::Media => {
+            if let Some(rel) = map_path(&layer.media_path) {
+                layer.media_path = rel.clone();
+                layer.source_key = rel.clone();
+                if !layer.payload.is_object() {
+                    layer.payload = json!({});
+                }
+                layer.payload["path"] = Value::String(rel);
+            }
+        }
+        LayerKind::ImageSlideshow => {
+            for p in &mut layer.slideshow_paths {
+                if let Some(rel) = map_path(p) {
+                    *p = rel;
+                }
+            }
+            if let Some(rel) = map_path(&layer.image_path) {
+                layer.image_path = rel.clone();
+                layer.source_key = rel;
+            } else if let Some(first) = layer.slideshow_paths.first() {
+                layer.image_path = first.clone();
+                layer.source_key = first.clone();
+            }
+        }
+        _ => {}
+    }
+    for flt in &mut layer.filters {
+        if flt.kind == VisualFilterKind::ApplyLut
+            && let Some(rel) = map_path(&flt.lut_path)
+        {
+            flt.lut_path = rel;
+        }
+    }
+}
+
+fn resolve_bundled_relative_path(raw: &str, assets_dir: &Path) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if !normalized.starts_with("assets/") {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') {
+            return None;
+        }
+        rel.push(part);
+    }
+    let full = assets_dir.join(rel);
+    full.is_file().then(|| full.to_string_lossy().to_string())
+}
+
+fn resolve_imported_layer_bundle_assets(layer: &mut ObsLayer, assets_dir: &Path) {
+    match layer.kind {
+        LayerKind::Image => {
+            if let Some(abs) = resolve_bundled_relative_path(&layer.image_path, assets_dir) {
+                layer.image_path = abs.clone();
+                layer.source_key = abs.clone();
+                if !layer.payload.is_object() {
+                    layer.payload = json!({});
+                }
+                layer.payload["path"] = Value::String(abs);
+            }
+        }
+        LayerKind::Media => {
+            if let Some(abs) = resolve_bundled_relative_path(&layer.media_path, assets_dir) {
+                layer.media_path = abs.clone();
+                layer.source_key = abs.clone();
+                if !layer.payload.is_object() {
+                    layer.payload = json!({});
+                }
+                layer.payload["path"] = Value::String(abs);
+            }
+        }
+        LayerKind::ImageSlideshow => {
+            for p in &mut layer.slideshow_paths {
+                if let Some(abs) = resolve_bundled_relative_path(p, assets_dir) {
+                    *p = abs;
+                }
+            }
+            if let Some(abs) = resolve_bundled_relative_path(&layer.image_path, assets_dir) {
+                layer.image_path = abs.clone();
+                layer.source_key = abs;
+            } else if let Some(first) = layer.slideshow_paths.first() {
+                layer.image_path = first.clone();
+                layer.source_key = first.clone();
+            }
+        }
+        _ => {}
+    }
+    for flt in &mut layer.filters {
+        if flt.kind == VisualFilterKind::ApplyLut
+            && let Some(abs) = resolve_bundled_relative_path(&flt.lut_path, assets_dir)
+        {
+            flt.lut_path = abs;
+        }
+    }
+}
+
+/// Computes scene, layer, browser URL, and local asset counts/sizes for the Export Scenes modal.
+pub fn summarize_scene_export(
+    profile: &ObsProfile,
+    opts: &SceneExportOptions,
+) -> SceneExportSummary {
+    let (selected_scenes, auto_included_nested) =
+        select_scenes_with_nested_closure(&profile.scenes, &opts.selected_scene_ids);
+    let other_scenes: &[ObsScene] = if opts.include_other_layout {
+        profile
+            .other_layout
+            .as_ref()
+            .map(|l| l.scenes.as_slice())
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+
+    let mut summary = SceneExportSummary {
+        scene_count: selected_scenes.len(),
+        auto_included_nested,
+        other_layout_scenes: other_scenes.len(),
+        ..SceneExportSummary::default()
+    };
+
+    let mut seen_assets = HashSet::new();
+    let mut raw_paths = Vec::new();
+    for sc in selected_scenes.iter().chain(other_scenes.iter()) {
+        for layer in &sc.layers {
+            if layer.kind != LayerKind::Group {
+                summary.layer_count += 1;
+            }
+            if layer.kind == LayerKind::Browser {
+                let url = layer
+                    .payload
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&layer.source_key)
+                    .trim();
+                if !url.is_empty() {
+                    summary.browser_url_count += 1;
+                }
+            }
+            raw_paths.clear();
+            collect_layer_asset_paths(layer, &mut raw_paths);
+            for p in &raw_paths {
+                let key = p.to_ascii_lowercase();
+                if !seen_assets.insert(key) {
+                    continue;
+                }
+                let path = Path::new(p);
+                if let Ok(meta) = std::fs::metadata(path)
+                    && meta.is_file()
+                {
+                    summary.local_asset_count += 1;
+                    summary.local_asset_bytes =
+                        summary.local_asset_bytes.saturating_add(meta.len());
+                } else {
+                    summary.missing_asset_count += 1;
+                }
+            }
+        }
+    }
+    summary
+}
+
+/// Exports scenes using explicit options: either lightweight JSON (`.json`) or a portable
+/// `.ttls` ZIP archive bundling local images, media files, and LUTs.
+pub fn export_lite_scenes_with_options(
+    profile: &ObsProfile,
+    opts: &SceneExportOptions,
+) -> Result<Vec<u8>, String> {
+    let (mut scenes, _) =
+        select_scenes_with_nested_closure(&profile.scenes, &opts.selected_scene_ids);
     if scenes.is_empty() {
-        return Err("Studio Lite profile contains no scenes".into());
+        return Err("Select at least one scene to export.".into());
     }
 
+    let active_scene_id = profile
+        .scenes
+        .get(profile.active_scene_idx)
+        .map(|s| s.id.as_str())
+        .unwrap_or("");
+    let active_scene_idx = scenes
+        .iter()
+        .position(|s| s.id == active_scene_id)
+        .unwrap_or(0);
+
+    let mut other_layout = if opts.include_other_layout {
+        profile
+            .other_layout
+            .clone()
+            .filter(|l| !l.scenes.is_empty() && l.width > 0 && l.height > 0)
+    } else {
+        None
+    };
+
+    for sc in &mut scenes {
+        for layer in &mut sc.layers {
+            sanitize_exported_layer(layer, opts.strip_browser_urls);
+        }
+    }
+    if let Some(other) = &mut other_layout {
+        for sc in &mut other.scenes {
+            for layer in &mut sc.layers {
+                sanitize_exported_layer(layer, opts.strip_browser_urls);
+            }
+        }
+    }
+
+    if opts.format == SceneExportFormat::Json {
+        let data = json!({
+            "format": "studio-lite-scenes-v1",
+            "width": profile.width,
+            "height": profile.height,
+            "active_scene_idx": active_scene_idx,
+            "scenes": scenes,
+            "other_layout": other_layout,
+        });
+        let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err("Scene collection exceeds the 16 MB JSON import limit.".into());
+        }
+        return Ok(bytes);
+    }
+
+    // Portable `.ttls` ZIP bundle: collect deduplicated local assets, rewrite paths to
+    // relative `assets/<idx>_<filename>`, and package with `scenes.json`.
+    let mut remap: HashMap<String, String> = HashMap::new();
+    let mut zip_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_asset_bytes: u64 = 0;
+    let mut raw_paths = Vec::new();
+
+    for sc in scenes
+        .iter()
+        .chain(other_layout.iter().flat_map(|o| o.scenes.iter()))
+    {
+        for layer in &sc.layers {
+            raw_paths.clear();
+            collect_layer_asset_paths(layer, &mut raw_paths);
+            for raw in &raw_paths {
+                let key = raw.to_ascii_lowercase();
+                if remap.contains_key(&key) {
+                    continue;
+                }
+                let src = Path::new(raw);
+                let Ok(meta) = std::fs::metadata(src) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                if meta.len() > MAX_BUNDLE_ASSET_FILE_BYTES {
+                    return Err(format!(
+                        "Asset '{}' is {} MB (exceeds {} MB per-file bundle limit). Export as .json instead.",
+                        src.file_name().and_then(|n| n.to_str()).unwrap_or(raw),
+                        meta.len() / (1024 * 1024),
+                        MAX_BUNDLE_ASSET_FILE_BYTES / (1024 * 1024)
+                    ));
+                }
+                total_asset_bytes = total_asset_bytes.saturating_add(meta.len());
+                if total_asset_bytes > MAX_BUNDLE_TOTAL_ASSET_BYTES {
+                    return Err(format!(
+                        "Bundled media exceeds {} MB total limit. Export as .json or deselect scenes with large videos.",
+                        MAX_BUNDLE_TOTAL_ASSET_BYTES / (1024 * 1024)
+                    ));
+                }
+                let file_bytes = std::fs::read(src)
+                    .map_err(|e| format!("Failed reading asset '{}': {e}", src.display()))?;
+                let idx = zip_entries.len();
+                let rel = format!("assets/{idx}_{}", sanitize_export_asset_filename(src));
+                remap.insert(key, rel.clone());
+                zip_entries.push((rel, file_bytes));
+            }
+        }
+    }
+
+    for sc in &mut scenes {
+        for layer in &mut sc.layers {
+            rewrite_layer_assets_for_bundle(layer, &remap);
+        }
+    }
+    if let Some(other) = &mut other_layout {
+        for sc in &mut other.scenes {
+            for layer in &mut sc.layers {
+                rewrite_layer_assets_for_bundle(layer, &remap);
+            }
+        }
+    }
+
+    let manifest = json!({
+        "format": "studio-lite-scenes-v1",
+        "bundle_assets": true,
+        "width": profile.width,
+        "height": profile.height,
+        "active_scene_idx": active_scene_idx,
+        "scenes": scenes,
+        "other_layout": other_layout,
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    let mut all_entries = Vec::with_capacity(zip_entries.len() + 1);
+    all_entries.push(("scenes.json".to_string(), manifest_bytes));
+    all_entries.extend(zip_entries);
+    studio_core::zip_extract::write_zip_entries(&all_entries)
+}
+
+/// Include only scene data. The user can restore each orientation independently.
+#[cfg(test)]
+pub(crate) fn export_lite_scenes(profile: &ObsProfile) -> Result<Vec<u8>, String> {
+    export_lite_scenes_with_options(
+        profile,
+        &SceneExportOptions {
+            format: SceneExportFormat::Json,
+            selected_scene_ids: Vec::new(),
+            include_other_layout: true,
+            strip_browser_urls: false,
+        },
+    )
+}
+
+/// Regenerates all scene, layer, group, filter, and nested-scene IDs for a list of Studio Lite
+/// scenes and resolves any bundled relative `assets/...` paths against `assets_dir`.
+fn regenerate_studio_lite_scenes(
+    mut scenes: Vec<ObsScene>,
+    assets_dir: Option<&Path>,
+    id_gen: &mut dyn FnMut(&str) -> String,
+) -> (Vec<ObsScene>, usize, Vec<String>) {
     let mut scene_id_map: HashMap<String, String> = HashMap::new();
     for sc in &mut scenes {
         let new_id = id_gen("scene");
@@ -1764,6 +2277,9 @@ fn parse_studio_lite_profile_scenes(
                 // Phase 3 invariant: Browser frame paths are computed at runtime from layer.id.
                 layer.image_path.clear();
             }
+            if let Some(dir) = assets_dir {
+                resolve_imported_layer_bundle_assets(layer, dir);
+            }
         }
         let mut kept_layers = Vec::with_capacity(sc.layers.len());
         for mut layer in std::mem::take(&mut sc.layers) {
@@ -1771,12 +2287,9 @@ fn parse_studio_lite_profile_scenes(
                 layer.group_id = layer_id_map.get(&old_gid).cloned();
             }
             if layer.kind == LayerKind::NestedScene {
-                let target_old = layer
-                    .payload
-                    .get("sceneId")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&layer.source_key);
+                let target_old = nested_target_id(&layer).unwrap_or("");
                 if let Some(new_sid) = scene_id_map.get(target_old) {
+                    layer.nested_scene_id = new_sid.clone();
                     layer.source_key = new_sid.clone();
                     layer.payload = json!({ "sceneId": new_sid });
                 } else {
@@ -1791,6 +2304,29 @@ fn parse_studio_lite_profile_scenes(
         }
         sc.layers = kept_layers;
     }
+    (scenes, imported_sources, skipped_sources)
+}
+
+/// Imports scenes directly from a TikTok LIVE Studio Lite profile JSON (`obs_studio_profile.json`)
+/// or exported scene bundle (`scenes.json`), regenerating all scene, layer, group, and filter IDs
+/// so merging into an existing profile never causes ID collisions.
+fn parse_studio_lite_profile_scenes(
+    root: &Value,
+    assets_dir: Option<&Path>,
+    fallback_name: Option<&str>,
+    id_gen: &mut dyn FnMut(&str) -> String,
+) -> Result<ObsImportReport, String> {
+    let scenes_val = root
+        .get("scenes")
+        .ok_or_else(|| "Studio Lite profile is missing 'scenes'".to_string())?;
+    let raw_scenes: Vec<ObsScene> = serde_json::from_value(scenes_val.clone())
+        .map_err(|e| format!("Invalid Studio Lite scenes JSON: {e}"))?;
+    if raw_scenes.is_empty() {
+        return Err("Studio Lite profile contains no scenes".into());
+    }
+
+    let (scenes, imported_sources, skipped_sources) =
+        regenerate_studio_lite_scenes(raw_scenes, assets_dir, id_gen);
 
     let active_scene_index = root
         .get("active_scene_idx")
@@ -1810,6 +2346,36 @@ fn parse_studio_lite_profile_scenes(
         active_scene_index,
         imported_sources,
         skipped_sources,
+        other_layout: None,
+    })
+}
+
+fn parse_studio_lite_other_layout(
+    layout: &Value,
+    assets_dir: Option<&Path>,
+    id_gen: &mut dyn FnMut(&str) -> String,
+) -> Option<SceneLayout> {
+    let w = layout.get("width").and_then(Value::as_i64)?;
+    let h = layout.get("height").and_then(Value::as_i64)?;
+    if !(1..=32768).contains(&w) || !(1..=32768).contains(&h) {
+        return None;
+    }
+    let scenes_val = layout.get("scenes")?;
+    let raw_scenes: Vec<ObsScene> = serde_json::from_value(scenes_val.clone()).ok()?;
+    if raw_scenes.is_empty() {
+        return None;
+    }
+    let (scenes, _, _) = regenerate_studio_lite_scenes(raw_scenes, assets_dir, id_gen);
+    let active_scene_idx = layout
+        .get("active_scene_idx")
+        .and_then(Value::as_u64)
+        .map(|i| (i as usize).min(scenes.len().saturating_sub(1)))
+        .unwrap_or(0);
+    Some(SceneLayout {
+        width: w as i32,
+        height: h as i32,
+        scenes,
+        active_scene_idx,
     })
 }
 
@@ -1886,26 +2452,46 @@ pub fn parse_scene_collection_with_assets(
         .and_then(Value::as_array)
         .is_some_and(|arr| arr.iter().any(|s| s.get("layers").is_some()))
     {
+        let bundle_dir = if root["bundle_assets"].as_bool().unwrap_or(false) {
+            assets_dir
+        } else {
+            None
+        };
         if root["format"] == "studio-lite-scenes-v1" {
             let target = (canvas_w as i32, canvas_h as i32);
-            let layout = [&root,&root["other_layout"]].into_iter().find(|l| {
-                let (Some(w), Some(h)) = (l["width"].as_i64(), l["height"].as_i64()) else { return false };
-                (1..=32768).contains(&w) && (1..=32768).contains(&h)
-                    && (h>w) == (target.1>target.0)
-            }).ok_or("This export only contains the other orientation. Switch canvas orientation before importing.")?;
+            let candidates = [&root, &root["other_layout"]];
+            let matched_idx = candidates
+                .iter()
+                .position(|l| {
+                    let (Some(w), Some(h)) = (l["width"].as_i64(), l["height"].as_i64()) else {
+                        return false;
+                    };
+                    (1..=32768).contains(&w)
+                        && (1..=32768).contains(&h)
+                        && (h > w) == (target.1 > target.0)
+                })
+                .ok_or("This export only contains the other orientation. Switch canvas orientation before importing.")?;
+            let layout = candidates[matched_idx];
+            let alt_layout = candidates[1 - matched_idx];
             let size = (
                 layout["width"].as_i64().unwrap() as i32,
                 layout["height"].as_i64().unwrap() as i32,
             );
-            let mut report = parse_studio_lite_profile_scenes(layout, fallback_name, id_gen)?;
+            let mut report =
+                parse_studio_lite_profile_scenes(layout, bundle_dir, fallback_name, id_gen)?;
             if size != target {
                 for scene in &mut report.scenes {
                     scene.resize_canvas(size, target);
                 }
             }
+            report.other_layout = parse_studio_lite_other_layout(alt_layout, bundle_dir, id_gen);
             return Ok(report);
         }
-        return parse_studio_lite_profile_scenes(&root, fallback_name, id_gen);
+        let mut report =
+            parse_studio_lite_profile_scenes(&root, bundle_dir, fallback_name, id_gen)?;
+        report.other_layout =
+            parse_studio_lite_other_layout(&root["other_layout"], bundle_dir, id_gen);
+        return Ok(report);
     }
 
     Err(
@@ -2148,6 +2734,7 @@ fn parse_obs_root_value(
         active_scene_index,
         imported_sources,
         skipped_sources,
+        other_layout: None,
     })
 }
 
@@ -2722,10 +3309,186 @@ mod tests {
         assert_eq!(b.group_id.as_deref(), Some(g.id.as_str()));
         assert_ne!(b.filters[0].id, "flt_old");
         let n = &report.scenes[1].layers[0];
+        assert_eq!(n.nested_scene_id, report.scenes[0].id);
         assert_eq!(n.source_key, report.scenes[0].id);
         assert_eq!(
             n.payload["sceneId"].as_str(),
             Some(report.scenes[0].id.as_str())
         );
+    }
+
+    #[test]
+    fn export_lite_scenes_bundle_roundtrips_assets_nested_closure_other_layout_and_strips_urls() {
+        let base = std::env::temp_dir().join(format!(
+            "ttl_export_bundle_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_dir = base.join("src");
+        let ext_dir = base.join("extracted");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let img_path = src_dir.join("frame.png");
+        let vid_path = src_dir.join("intro.mp4");
+        let lut_path = src_dir.join("warm.cube");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nFRAME").unwrap();
+        std::fs::write(&vid_path, b"MP4DATA_1234567890").unwrap();
+        std::fs::write(&lut_path, b"TITLE \"Warm\"\nLUT_3D_SIZE 2\n").unwrap();
+
+        let mut img_layer = ObsLayer {
+            id: "l_img".into(),
+            name: "Frame".into(),
+            kind: LayerKind::Image,
+            source_key: img_path.to_string_lossy().into(),
+            image_path: img_path.to_string_lossy().into(),
+            payload: json!({ "path": img_path.to_string_lossy() }),
+            ..ObsLayer::default()
+        };
+        let mut lut_flt = VisualFilterConfig::new("f_lut".into(), VisualFilterKind::ApplyLut);
+        lut_flt.lut_path = lut_path.to_string_lossy().into();
+        img_layer.filters.push(lut_flt);
+
+        let browser_layer = ObsLayer {
+            id: "b_alert".into(),
+            name: "SociaBuzz".into(),
+            kind: LayerKind::Browser,
+            source_key: "https://sociabuzz.com/pro/tribe/alert1/v3/SECRET_KEY".into(),
+            image_path: "C:\\stale\\latest.png".into(),
+            payload: json!({ "url": "https://sociabuzz.com/pro/tribe/alert1/v3/SECRET_KEY" }),
+            ..ObsLayer::default()
+        };
+
+        // Studio Lite adds NestedScene setting only nested_scene_id (empty source_key/payload).
+        let nested_layer = ObsLayer {
+            id: "l_nest".into(),
+            name: "Alerts Overlay".into(),
+            kind: LayerKind::NestedScene,
+            nested_scene_id: "sc_nested".into(),
+            ..ObsLayer::default()
+        };
+
+        let media_layer = ObsLayer {
+            id: "l_vid".into(),
+            name: "Intro".into(),
+            kind: LayerKind::Media,
+            source_key: vid_path.to_string_lossy().into(),
+            media_path: vid_path.to_string_lossy().into(),
+            payload: json!({ "path": vid_path.to_string_lossy() }),
+            ..ObsLayer::default()
+        };
+
+        let profile = ObsProfile {
+            width: 1920,
+            height: 1080,
+            active_scene_idx: 0,
+            scenes: vec![
+                ObsScene {
+                    id: "sc_main".into(),
+                    name: "Main".into(),
+                    layers: vec![img_layer, nested_layer],
+                },
+                ObsScene {
+                    id: "sc_nested".into(),
+                    name: "Shared Alerts".into(),
+                    layers: vec![browser_layer],
+                },
+                ObsScene {
+                    id: "sc_unused".into(),
+                    name: "Unused".into(),
+                    layers: vec![],
+                },
+            ],
+            other_layout: Some(SceneLayout {
+                width: 1080,
+                height: 1920,
+                active_scene_idx: 0,
+                scenes: vec![ObsScene {
+                    id: "sc_port".into(),
+                    name: "Portrait Main".into(),
+                    layers: vec![media_layer],
+                }],
+            }),
+            ..ObsProfile::default()
+        };
+
+        let opts = SceneExportOptions {
+            format: SceneExportFormat::PortableBundle,
+            selected_scene_ids: vec!["sc_main".into()],
+            include_other_layout: true,
+            strip_browser_urls: true,
+        };
+        let summary = summarize_scene_export(&profile, &opts);
+        assert_eq!(summary.scene_count, 2);
+        assert_eq!(
+            summary.auto_included_nested,
+            vec!["Shared Alerts".to_string()]
+        );
+        assert_eq!(summary.other_layout_scenes, 1);
+        assert_eq!(summary.browser_url_count, 1);
+        assert_eq!(summary.local_asset_count, 3);
+        assert_eq!(summary.missing_asset_count, 0);
+
+        let bundle = export_lite_scenes_with_options(&profile, &opts).expect("export .ttls");
+        studio_core::zip_extract::extract_safe_zip_bytes_to_dir(&bundle, &ext_dir)
+            .expect("extract .ttls");
+        // Remove originals to prove the imported scenes are 100% self-contained.
+        std::fs::remove_dir_all(&src_dir).unwrap();
+
+        let manifest = std::fs::read_to_string(ext_dir.join("scenes.json")).unwrap();
+        assert!(!manifest.contains("SECRET_KEY"));
+
+        let mut seq = 0u64;
+        let mut make_id = |p: &str| {
+            seq += 1;
+            format!("{p}_{seq}")
+        };
+        let report = parse_scene_collection_with_assets(
+            &manifest,
+            1920.0,
+            1080.0,
+            &HardwareCatalog::default(),
+            Some(&ext_dir),
+            Some("MyBundle"),
+            &mut make_id,
+        )
+        .expect("import .ttls");
+
+        assert_eq!(report.scenes.len(), 2);
+        assert_eq!(report.scenes[0].name, "Main");
+        assert_eq!(report.scenes[1].name, "Shared Alerts");
+        // Nested scene points to the freshly regenerated ID in all 3 fields.
+        let imported_nested = &report.scenes[0].layers[1];
+        assert_eq!(imported_nested.nested_scene_id, report.scenes[1].id);
+        assert_eq!(imported_nested.source_key, report.scenes[1].id);
+        assert_eq!(
+            imported_nested.payload["sceneId"].as_str(),
+            Some(report.scenes[1].id.as_str())
+        );
+        // Bundled image + LUT resolved to existing extracted files.
+        let imported_img = &report.scenes[0].layers[0];
+        assert_eq!(
+            std::fs::read(&imported_img.image_path).unwrap(),
+            b"\x89PNG\r\n\x1a\nFRAME"
+        );
+        assert_eq!(
+            std::fs::read(&imported_img.filters[0].lut_path).unwrap(),
+            b"TITLE \"Warm\"\nLUT_3D_SIZE 2\n"
+        );
+        // Browser URL was stripped cleanly.
+        let imported_browser = &report.scenes[1].layers[0];
+        assert!(imported_browser.source_key.is_empty());
+        assert_eq!(imported_browser.payload["url"].as_str(), Some(""));
+        // Portrait alternate layout restored automatically with its bundled MP4.
+        let other = report.other_layout.expect("restored other_layout");
+        assert_eq!((other.width, other.height), (1080, 1920));
+        assert_eq!(other.scenes[0].name, "Portrait Main");
+        assert_eq!(
+            std::fs::read(&other.scenes[0].layers[0].media_path).unwrap(),
+            b"MP4DATA_1234567890"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

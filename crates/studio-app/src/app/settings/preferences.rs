@@ -54,6 +54,7 @@ impl StudioLiteApp {
         let mut run_speedtest_calc = false;
         let mut browse_record_dir = false;
         let mut open_adv_audio = false;
+        let mut monitor_device_changed = false;
         let mut check_engine_now = false;
         let mut install_engine_rel: Option<EngineReleaseInfo> = None;
         let mut cancel_engine_dl = false;
@@ -249,7 +250,7 @@ impl StudioLiteApp {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new("Optional features").strong());
                                 ui.small(
-                                    "Manage Viewer Wishes, Camera Support and Mobile Casting in Extension Hub.",
+                                    "Manage Viewer Wishes and Mobile Casting in Extension Hub.",
                                 );
                                 open_hub = icon_label_button(
                                     ui,
@@ -393,6 +394,57 @@ impl StudioLiteApp {
                                         self.save_profile();
                                     }
                                 });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("Audio Monitoring Output").strong().size(12.5),
+                                );
+                                let mon_dev_lbl = resolve_monitor_device_label(
+                                    &self.profile.monitor_device_id,
+                                    &self.catalog,
+                                );
+                                let cur_is_default = self.profile.monitor_device_id.trim().is_empty()
+                                    || self.profile.monitor_device_id.trim()
+                                        == DEFAULT_AUDIO_DEVICE_ID;
+                                egui::ComboBox::from_id_salt("settings_audio_monitor_device")
+                                    .selected_text(&mon_dev_lbl)
+                                    .width(340.0)
+                                    .show_ui(ui, |ui| {
+                                        let def_lbl =
+                                            resolve_monitor_device_label("", &self.catalog);
+                                        if ui.selectable_label(cur_is_default, def_lbl).clicked()
+                                            && !cur_is_default
+                                        {
+                                            self.profile.monitor_device_id.clear();
+                                            monitor_device_changed = true;
+                                        }
+                                        for spk in &self.catalog.speakers {
+                                            if spk.id == DEFAULT_AUDIO_DEVICE_ID {
+                                                continue;
+                                            }
+                                            let sel = self.profile.monitor_device_id == spk.id;
+                                            if ui.selectable_label(sel, &spk.label).clicked()
+                                                && !sel
+                                            {
+                                                self.profile.monitor_device_id = spk.id.clone();
+                                                monitor_device_changed = true;
+                                            }
+                                        }
+                                    });
+                                if monitor_device_looks_virtual(
+                                    &self.profile.monitor_device_id,
+                                    &self.catalog,
+                                ) {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                "Using a virtual output (e.g. Voicemeeter) for monitoring can stutter or echo into Desktop Audio. Select your physical Headphones/Speakers here for smooth Mobile Cast monitoring.",
+                                            )
+                                            .color(Color32::from_rgb(245, 195, 105))
+                                            .size(11.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                                 ui.add_space(6.0);
                                 if ui.button("Open Advanced Audio Properties").clicked() {
                                     open_adv_audio = true;
@@ -657,6 +709,10 @@ impl StudioLiteApp {
         }
         if open_adv_audio {
             self.show_advanced_audio_modal = true;
+        }
+        if monitor_device_changed {
+            self.push_monitor_device();
+            self.save_profile();
         }
         if run_speedtest_calc {
             self.apply_speedtest_recommendation();

@@ -23,7 +23,9 @@ const {
   resolveAppAudioTarget,
   normalizeEnumeratedAudioEncoders,
   resolveAudioEncoder,
+  selectSoftwareVideoPreset,
   resolveVideoEncoder,
+  resolveEffectiveVisualMonitorType,
   normalizeStartStreamConfig,
   classifyStreamEvent,
   normalizeAudioOptions,
@@ -51,6 +53,7 @@ const {
   buildVisualFilterPayload,
   normalizeAudioMonitorType,
   normalizeAecOption,
+  ansOptionToSpeexSuppressDb,
   buildAudioSettingParam,
   buildFavCreateParam,
   buildRecordStreamConfig,
@@ -108,6 +111,10 @@ test('resolveAudioEncoder and resolveVideoEncoder resolve real 1.41.2 plugin nam
   const rawSdkAudioEnum = ['FAAC', 'FFMEPG_AAC'];
   assert.deepEqual(normalizeEnumeratedAudioEncoders(rawSdkAudioEnum), ['FDK_AAC', 'FFMPEG_AAC']);
   assert.deepEqual(resolveAudioEncoder(rawSdkAudioEnum, 'aac', 160), {
+    codecName: 'FFMPEG_AAC',
+    bitrate: 160,
+  });
+  assert.deepEqual(resolveAudioEncoder(rawSdkAudioEnum, 'FAAC', 160), {
     codecName: 'FDK_AAC',
     bitrate: 160,
   });
@@ -118,10 +125,14 @@ test('resolveAudioEncoder and resolveVideoEncoder resolve real 1.41.2 plugin nam
 
   const realAudioPlugins = ['FDK_AAC', 'FFMPEG_AAC'];
   assert.deepEqual(resolveAudioEncoder(realAudioPlugins, 'aac', 160), {
-    codecName: 'FDK_AAC',
+    codecName: 'FFMPEG_AAC',
     bitrate: 160,
   });
-  assert.deepEqual(resolveAudioEncoder(realAudioPlugins, '', 192), {
+  assert.deepEqual(resolveAudioEncoder(realAudioPlugins, '', 256), {
+    codecName: 'FFMPEG_AAC',
+    bitrate: 256,
+  });
+  assert.deepEqual(resolveAudioEncoder(['FDK_AAC'], '', 192), {
     codecName: 'FDK_AAC',
     bitrate: 192,
   });
@@ -145,10 +156,10 @@ test('resolveAudioEncoder and resolveVideoEncoder resolve real 1.41.2 plugin nam
   assert.equal(autoVideo.bitrate, 6000);
   assert.equal(autoVideo.hardware, true);
   assert.deepEqual(JSON.parse(autoVideo.codecParamJson), {
-    b_frames: 0,
-    key_sec: 1,
-    preset: 'p2',
-    rate_control: 'CBR',
+    b_frames: 2,
+    key_sec: 2,
+    preset: 'p4',
+    rate_control: 'VBR',
     lookahead: 0,
     temporal_aq: false,
   });
@@ -156,10 +167,42 @@ test('resolveAudioEncoder and resolveVideoEncoder resolve real 1.41.2 plugin nam
   const hevcVideo = resolveVideoEncoder(realVideoPlugins, 'hevc', 5000);
   assert.equal(hevcVideo.codecName, 'HEVC_NVENC_EX');
   assert.equal(JSON.parse(hevcVideo.codecParamJson).temporal_aq, false);
+  assert.equal(JSON.parse(hevcVideo.codecParamJson).preset, 'p4');
 
-  const softVideo = resolveVideoEncoder(realVideoPlugins, 'software', 4000);
+  const softVideo = resolveVideoEncoder(realVideoPlugins, 'software', 4000, {
+    cpuCount: 12,
+    totalMemBytes: 16 * 1024 * 1024 * 1024,
+  });
   assert.equal(softVideo.codecName, 'ByteVC0');
   assert.equal(JSON.parse(softVideo.codecParamJson).preset, 'superfast');
+
+  // Low-spec PCs (<8 CPU threads or <7.5 GiB RAM) automatically get ByteVC0 ultrafast
+  const lowSpecSoft = resolveVideoEncoder(realVideoPlugins, 'software', 3200, {
+    cpuCount: 4,
+    totalMemBytes: 8 * 1024 * 1024 * 1024,
+  });
+  assert.equal(JSON.parse(lowSpecSoft.codecParamJson).preset, 'ultrafast');
+  assert.equal(selectSoftwareVideoPreset({ cpuCount: 16, totalMemBytes: 4 * 1024 ** 3 }), 'ultrafast');
+
+  // Anti-double Mobile Cast audio when Desktop Audio captures the same endpoint as Monitoring Output
+  assert.equal(
+    resolveEffectiveVisualMonitorType(3, 'dev_vm_vaio', [
+      { kind: 'speaker', deviceId: 'dev_vm_vaio', lastChannel: { muted: false, volume: 1.0 } },
+    ]),
+    2
+  );
+  assert.equal(
+    resolveEffectiveVisualMonitorType(3, 'dev_vm_vaio', [
+      { kind: 'speaker', deviceId: 'dev_vm_vaio', lastChannel: { muted: true, volume: 1.0 } },
+    ]),
+    3
+  );
+  assert.equal(
+    resolveEffectiveVisualMonitorType(3, 'dev_headphones', [
+      { kind: 'speaker', deviceId: 'dev_vm_vaio', lastChannel: { muted: false, volume: 1.0 } },
+    ]),
+    3
+  );
 
   // Disabled H264_QSV_EX is skipped when resolving QSV fallback
   const qsvFallback = resolveVideoEncoder(
@@ -234,7 +277,7 @@ test('normalizeStartStreamConfig and ls_rtmp.StartStream round-trip VideoCodec, 
   assert.equal(normalized.codecId, 'VIDEO_CODEC_ID_0');
   assert.equal(normalized.flvMetadataOrientation, 'vertical');
   assert.equal(normalized.topicType, 0);
-  assert.equal(normalized.audioCodec.codecName, 'FDK_AAC');
+  assert.equal(normalized.audioCodec.codecName, 'FFMPEG_AAC');
   assert.equal(normalized.videoCodec.codecName, 'H264_NVENC_EX');
   assert.equal(normalized.strategy.strategy, 2); // ABR_SENSITIVE
   assert.equal(normalized.strategy.minBitrate, 1800); // 30% of 6000 kbps
@@ -259,10 +302,10 @@ test('normalizeStartStreamConfig and ls_rtmp.StartStream round-trip VideoCodec, 
   assert.equal(wireStream.topicType, 0);
   assert.equal(wireStream.videoCodec.codecName, 'H264_NVENC_EX');
   assert.equal(wireStream.videoCodec.bitrate, 6000);
-  assert.ok(wireStream.videoCodec.codecParamJson.includes('"preset":"p2"'));
+  assert.ok(wireStream.videoCodec.codecParamJson.includes('"preset":"p4"'));
   assert.ok(wireStream.videoCodec.codecParamJson.includes('"lookahead":0'));
-  assert.ok(wireStream.videoCodec.codecParamJson.includes('"key_sec":1'));
-  assert.equal(wireStream.audioCodec.codecName, 'FDK_AAC');
+  assert.ok(wireStream.videoCodec.codecParamJson.includes('"key_sec":2'));
+  assert.equal(wireStream.audioCodec.codecName, 'FFMPEG_AAC');
   assert.equal(wireStream.audioCodec.bitrate, 160);
   assert.equal(Object.prototype.hasOwnProperty.call(wireStream, 'fallbackStreamInfo'), false);
 
@@ -644,7 +687,7 @@ test('buildAudioSettingParam, buildFavCreateParam, buildRecordStreamConfig, and 
   assert.equal(decodedRec.streams[0].streamInfo.url, 'C:\\Videos\\out.mp4');
   assert.equal(decodedRec.streams[0].videoCodec.codecName, 'H264_NVENC_EX');
   assert.equal(decodedRec.streams[0].videoCodec.bitrate, 10000);
-  assert.equal(JSON.parse(decodedRec.streams[0].videoCodec.codecParamJson).preset, 'p2');
+  assert.equal(JSON.parse(decodedRec.streams[0].videoCodec.codecParamJson).preset, 'p4');
   assert.equal(decodedRec.streams[0].audioCodec.codecName, 'FDK_AAC');
 
   assert.equal(buildCanvasTransitionFilterPayload({ kind: 'cut', durationMs: 300 }), null);
@@ -909,4 +952,196 @@ test('detectDefaultAudioChanges detects Windows default input/output switches wh
     { id: 'spk_new_headset', name: 'Headset' }
   );
   assert.equal(noChanges.length, 0);
+});
+
+test('normalizeStartStreamConfig enables fast QUIC to TCP RTMP failover only when fallbackStreamInfo exists', () => {
+  const resolvedAudio = { codecName: 'FDK_AAC', bitrate: 160 };
+  const resolvedVideo = {
+    codecName: 'H264_NVENC_EX',
+    codec: 'h264',
+    bitrate: 6000,
+    hardware: true,
+    codecParamJson: '{}',
+  };
+
+  const withFallback = normalizeStartStreamConfig(
+    {
+      roomId: '7717347040850955015',
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      isGameTopic: true,
+      streamConfig: {
+        streamId: '2138196182345711701',
+        streamInfo: {
+          url: 'rtmpq://push-rtmp-f5-sg01.tiktokcdn.com/game',
+          key: 'stream-key',
+          reconnectCount: 1,
+          reconnectTime: 5,
+          type: 7,
+          vpaasConfig: '{"open_timeout":10000,"rw_timeout":10000}',
+        },
+        fallbackStreamInfo: {
+          url: 'rtmp://push-rtmp-f5-sg01.tiktokcdn.com/game',
+          key: 'stream-key',
+          reconnectCount: 3,
+          reconnectTime: 5,
+          type: 1,
+        },
+      },
+    },
+    resolvedVideo,
+    resolvedAudio
+  );
+
+  assert.equal(withFallback.flvMetadataOrientation, 'horizontal');
+  assert.equal(withFallback.streamInfo.reconnectCount, 0);
+  assert.equal(withFallback.streamInfo.reconnectTime, 1);
+  assert.equal(JSON.parse(withFallback.streamInfo.vpaasConfig).open_timeout, 4000);
+  assert.equal(withFallback.fallbackStreamInfo.type, 1);
+
+  const withoutFallback = normalizeStartStreamConfig(
+    {
+      roomId: '7717347040850955015',
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      streamConfig: {
+        streamId: '2138196182345711702',
+        streamInfo: {
+          url: 'rtmpq://push-rtmp-f5-sg01.tiktokcdn.com/game',
+          key: 'stream-key',
+          reconnectCount: 2,
+          reconnectTime: 5,
+          type: 7,
+          vpaasConfig: '{"open_timeout":10000}',
+        },
+        fallbackStreamInfo: null,
+      },
+    },
+    resolvedVideo,
+    resolvedAudio
+  );
+  assert.equal(withoutFallback.streamInfo.reconnectCount, 2);
+  assert.equal(JSON.parse(withoutFallback.streamInfo.vpaasConfig).open_timeout, 10000);
+});
+
+test('mediasdk.startStream distinguishes server connection timeout from encoder video stall', async () => {
+  const makeHarness = (connectTransport) => {
+    const streamEventListeners = new Set();
+    const state = { mediaSdkReady: true, audioChannelMap: new Map([['mic', {}]]) };
+    const handlers = require('../app/rpc/stream.js')({
+      state,
+      streamEventListeners,
+      resolveAudioEncoder,
+      resolveVideoEncoder,
+      normalizeStartStreamConfig,
+      initMediaSdk: async () => {},
+      elevateMediaProcessPriorities() {},
+      ensureCanvasReady: async () => {},
+      ensureHeadlessSharedTextureSurface: async () => {},
+      waitForActiveVisualTextures: async () => {},
+      checkAllDynamicVisualsForSizeChanges: async () => {},
+      captureGuard: { takeScreenChecks() {} },
+      enumerateMediaEncoders: async () => ({
+        audioEncoders: ['FDK_AAC'],
+        videoEncoders: ['H264_NVENC_EX'],
+      }),
+      async callMediaSdk(method) {
+        if (method === 'ls_rtmp.StartStream' && connectTransport) {
+          for (const notify of streamEventListeners) {
+            notify({ streamId: '456' }, { status: 'connected' });
+          }
+        }
+        if (method === 'ls_rtmp.IsStreamInProcess') {
+          return { isStreaming: connectTransport };
+        }
+        if (method === 'ls_rtmp.GetActiveStatistic') {
+          return { videoSendBitrate: 0, videoSendFps: 0 };
+        }
+        return {};
+      },
+    });
+    return handlers['mediasdk.startStream']({
+      roomId: '123',
+      confirmTimeoutMs: 60,
+      streamConfig: {
+        streamId: '456',
+        streamInfo: { url: 'rtmpq://example.test/live', type: 7 },
+      },
+    });
+  };
+
+  await assert.rejects(makeHarness(false), /Could not connect to TikTok LIVE server/);
+  await assert.rejects(makeHarness(true), /No outgoing video confirmed/);
+});
+
+test('audio_capture attaches Speex noise suppression on non-Lyrax mics and keeps Lyrax mics on native AINR', async () => {
+  assert.equal(ansOptionToSpeexSuppressDb(0), 0);
+  assert.equal(ansOptionToSpeexSuppressDb(1), -15);
+  assert.equal(ansOptionToSpeexSuppressDb(2), -30);
+  assert.equal(ansOptionToSpeexSuppressDb(5), -30);
+  assert.equal(ansOptionToSpeexSuppressDb(3), -45);
+
+  const audioCapture = require('../app/runtime/audio_capture.js');
+  const calls = [];
+  const state = { mediaSdkReady: true, shuttingDown: false, rawAudioPeaks: new Map() };
+  const callMediaSdk = async (method, params) => {
+    calls.push([method, params]);
+    if (method === 'ls_audio.CreateWASAudio') return { audioId: 'aud_1' };
+    if (method === 'ls_audio.StartAudioCapture') return { audioCaptureId: 'cap_1' };
+    if (method === 'ls_audiofilter.Create') return { filterId: 'flt_speex_1' };
+    return {};
+  };
+
+  const fallbackItem = {
+    ch: { volume: 1, muted: false, mono: true, ansOption: 2, agcOption: 1, aecOption: 0 },
+    normKind: 'mic',
+    deviceId: 'usb_mic',
+    device: { id: 'usb_mic', name: 'USB Mic' },
+    usesDefault: false,
+  };
+  const fallbackEntry = await audioCapture.openCapture(callMediaSdk, state, fallbackItem, false);
+  assert.equal(fallbackEntry.isLyrax, false);
+  assert.equal(fallbackEntry.speexFilterId, 'flt_speex_1');
+  assert.equal(fallbackEntry.appliedSpeexDb, -30);
+  assert.ok(
+    calls.some(
+      ([m, p]) =>
+        m === 'ls_audiofilter.Create' &&
+        p.filterType === 1 &&
+        p.audioFilter.speexNoiseSuppressFilter.suppressLevel === -30
+    )
+  );
+  assert.ok(
+    calls.some(([m, p]) => m === 'ls_audio.AddFilter' && p.audioId === 'aud_1' && p.filterId === 'flt_speex_1')
+  );
+
+  // Escalating suppression to High (-45 dB) updates the attached Speex filter in-place
+  fallbackEntry.lastChannel = { ...fallbackItem.ch, ansOption: 3 };
+  await audioCapture.applyControls(callMediaSdk, fallbackEntry);
+  assert.equal(fallbackEntry.appliedSpeexDb, -45);
+  assert.ok(
+    calls.some(
+      ([m, p]) =>
+        m === 'ls_audiofilter.SetAudioFilter' &&
+        p.filterId === 'flt_speex_1' &&
+        p.audioFilter.speexNoiseSuppressFilter.suppressLevel === -45
+    )
+  );
+
+  // Turning suppression Off detaches and removes the Speex filter cleanly
+  fallbackEntry.lastChannel = { ...fallbackItem.ch, ansOption: 0 };
+  await audioCapture.applyControls(callMediaSdk, fallbackEntry);
+  assert.equal(fallbackEntry.speexFilterId, '');
+  assert.ok(calls.some(([m, p]) => m === 'ls_audio.RemoveFilter' && p.filterId === 'flt_speex_1'));
+  assert.ok(calls.some(([m, p]) => m === 'ls_audiofilter.Remove' && p.filterId === 'flt_speex_1'));
+
+  // Primary Lyrax mic sends ansOption to SetAudioUniAttr without creating a duplicate Speex filter
+  calls.length = 0;
+  const lyraxEntry = await audioCapture.openCapture(callMediaSdk, state, fallbackItem, true);
+  assert.equal(lyraxEntry.isLyrax, true);
+  assert.equal(lyraxEntry.speexFilterId, '');
+  assert.equal(calls.some(([m]) => m === 'ls_audiofilter.Create'), false);
+  assert.ok(calls.some(([m, p]) => m === 'ls_audio.SetAudioUniAttr' && p.audioUniAttr.ansOption === 2));
 });

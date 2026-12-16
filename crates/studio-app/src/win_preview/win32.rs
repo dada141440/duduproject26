@@ -225,11 +225,12 @@ impl OwnedWin32WindowIcons {
     }
 }
 
-/// Unique dark obsidian RGB key color used when Pop-Out Live Feed "Clear BG" is enabled.
-pub const POPOUT_COLORKEY_RGB: [u8; 3] = [8, 9, 12];
+/// Fallback RGB color key used only if DWM per-pixel blur-behind composition is unavailable.
+const POPOUT_COLORKEY_RGB: [u8; 3] = [8, 9, 12];
 
-/// Applies or clears Win32 DWM layered window transparency (`WS_EX_LAYERED` + `LWA_ALPHA` /
-/// `LWA_COLORKEY`) on a window of the current process matching `title`.
+/// Enables or disables Win32 DWM per-pixel premultiplied alpha compositing on the OpenGL client
+/// surface of a window owned by this process matching `title`, without applying whole-window
+/// `LWA_ALPHA` dimming so foreground text and viewer avatars remain 100% opaque.
 pub fn apply_window_transparency_titled(
     title: &str,
     enabled: bool,
@@ -243,6 +244,48 @@ pub fn apply_window_transparency_titled(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (title, enabled, opacity_pct, clear_bg);
+        false
+    }
+}
+
+/// Detaches a secondary viewport window from its parent/owner HWND and gives it an independent
+/// taskbar button so minimizing the main window never minimizes or hides the pop-out window.
+pub fn detach_window_owner_titled(title: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::detach_window_owner_titled(title)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = title;
+        false
+    }
+}
+
+/// Applies or refreshes Win32 `HWND_TOPMOST` / `HWND_NOTOPMOST` z-order on a titled window owned
+/// by this process without stealing keyboard or game focus (`SWP_NOACTIVATE`).
+pub fn apply_window_topmost_titled(title: &str, topmost: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::apply_window_topmost_titled(title, topmost)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, topmost);
+        false
+    }
+}
+
+/// Restores and brings an existing Studio Lite top-level window matching `title` to the foreground
+/// when a second instance is launched while Studio Lite is already running.
+pub fn focus_existing_window_titled(title: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::focus_existing_window_titled(title)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = title;
         false
     }
 }
@@ -273,6 +316,8 @@ pub(super) mod win32_gdi {
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const DWMWA_CLOAKED: u32 = 14;
+    const DWM_BB_ENABLE: u32 = 0x0000_0001;
+    const DWM_BB_BLURREGION: u32 = 0x0000_0002;
     const GW_HWNDPREV: u32 = 3;
     const PROCESS_INFORMATION_CLASS_POWER_THROTTLING: i32 = 4;
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
@@ -364,6 +409,14 @@ pub(super) mod win32_gdi {
         state_mask: u32,
     }
 
+    #[repr(C)]
+    struct DwmBlurBehind {
+        dw_flags: u32,
+        f_enable: Bool,
+        h_rgn_blur: HgdioBJ,
+        f_transition_on_maximized: Bool,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn AttachConsole(dw_process_id: u32) -> Bool;
@@ -410,6 +463,7 @@ pub(super) mod win32_gdi {
             pv_attribute: *mut c_void,
             cb_attribute: u32,
         ) -> i32;
+        fn DwmEnableBlurBehindWindow(hwnd: Hwnd, p_blur_behind: *const DwmBlurBehind) -> i32;
     }
 
     #[repr(C)]
@@ -554,7 +608,20 @@ pub(super) mod win32_gdi {
         fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowLongW(hwnd: Hwnd, n_index: i32) -> i32;
         fn SetWindowLongW(hwnd: Hwnd, n_index: i32, dw_new_long: i32) -> i32;
+        #[cfg_attr(target_pointer_width = "32", link_name = "SetWindowLongW")]
+        fn SetWindowLongPtrW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            hwnd_insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> Bool;
         fn SetLayeredWindowAttributes(hwnd: Hwnd, cr_key: u32, b_alpha: u8, dw_flags: u32) -> Bool;
+        fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
+        fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
         fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut WinRect) -> Bool;
         fn GetForegroundWindow() -> Hwnd;
         fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> isize;
@@ -575,6 +642,7 @@ pub(super) mod win32_gdi {
         ) -> Hbitmap;
         fn SelectObject(hdc: Hdc, h: HgdioBJ) -> HgdioBJ;
         fn GdiFlush() -> Bool;
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> HgdioBJ;
         fn DeleteObject(ho: HgdioBJ) -> Bool;
         fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
         fn SetBrushOrgEx(hdc: Hdc, x: i32, y: i32, lppt: *mut WinPoint) -> Bool;
@@ -736,15 +804,15 @@ pub(super) mod win32_gdi {
             pid: u32,
             expected_title: Vec<u16>,
             active: bool,
-            alpha: u8,
-            clear_bg: bool,
+            fallback_colorkey: bool,
             applied: usize,
         }
 
         unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
             // SAFETY: `EnumWindows` invokes `enum_proc` synchronously with `lparam` pointing to the
-            // live stack `LayerCtx`; `buf` has 256 UTF-16 code units for `GetWindowTextW`, and
-            // layered-window calls only target visible top-level HWNDs owned by this process.
+            // live stack `LayerCtx`; `buf` has 256 UTF-16 code units for `GetWindowTextW`, any GDI
+            // region created for `DwmEnableBlurBehindWindow` is deleted immediately before return,
+            // and window updates only target visible top-level HWNDs owned by this process.
             unsafe {
                 let ctx = &mut *(lparam as *mut LayerCtx);
                 let mut win_pid: u32 = 0;
@@ -755,16 +823,39 @@ pub(super) mod win32_gdi {
                     if len > 0 && buf[..len as usize] == ctx.expected_title[..] {
                         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE_IDX);
                         if ctx.active {
-                            if (ex & WS_EX_LAYERED_BIT) == 0 {
-                                SetWindowLongW(hwnd, GWL_EXSTYLE_IDX, ex | WS_EX_LAYERED_BIT);
+                            if (ex & WS_EX_LAYERED_BIT) != 0 {
+                                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                                SetWindowLongW(hwnd, GWL_EXSTYLE_IDX, ex & !WS_EX_LAYERED_BIT);
                             }
-                            let [r, g, b] = super::POPOUT_COLORKEY_RGB;
-                            let cr_key = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
-                            let flags = LWA_ALPHA | if ctx.clear_bg { LWA_COLORKEY } else { 0 };
-                            SetLayeredWindowAttributes(hwnd, cr_key, ctx.alpha, flags);
-                        } else if (ex & WS_EX_LAYERED_BIT) != 0 {
-                            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-                            SetWindowLongW(hwnd, GWL_EXSTYLE_IDX, ex & !WS_EX_LAYERED_BIT);
+                            let region = CreateRectRgn(0, 0, -1, -1);
+                            let bb = DwmBlurBehind {
+                                dw_flags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                                f_enable: 1,
+                                h_rgn_blur: region,
+                                f_transition_on_maximized: 0,
+                            };
+                            let hr = DwmEnableBlurBehindWindow(hwnd, &bb);
+                            if region != 0 {
+                                DeleteObject(region);
+                            }
+                            if hr < 0 && ctx.fallback_colorkey {
+                                SetWindowLongW(hwnd, GWL_EXSTYLE_IDX, ex | WS_EX_LAYERED_BIT);
+                                let [r, g, b] = super::POPOUT_COLORKEY_RGB;
+                                let cr_key = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+                                SetLayeredWindowAttributes(hwnd, cr_key, 255, LWA_COLORKEY);
+                            }
+                        } else {
+                            let bb = DwmBlurBehind {
+                                dw_flags: DWM_BB_ENABLE,
+                                f_enable: 0,
+                                h_rgn_blur: 0,
+                                f_transition_on_maximized: 0,
+                            };
+                            let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+                            if (ex & WS_EX_LAYERED_BIT) != 0 {
+                                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                                SetWindowLongW(hwnd, GWL_EXSTYLE_IDX, ex & !WS_EX_LAYERED_BIT);
+                            }
                         }
                         ctx.applied += 1;
                     }
@@ -773,9 +864,8 @@ pub(super) mod win32_gdi {
             }
         }
 
-        let clamped_pct = opacity_pct.clamp(25, 100);
+        let clamped_pct = opacity_pct.min(100);
         let active = enabled && (clamped_pct < 100 || clear_bg);
-        let alpha = ((clamped_pct as u32 * 255 + 50) / 100).clamp(64, 255) as u8;
         let expected_title: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
         // SAFETY: `ctx` lives on the current stack frame for the entire synchronous `EnumWindows` call.
         unsafe {
@@ -783,12 +873,193 @@ pub(super) mod win32_gdi {
                 pid: GetCurrentProcessId(),
                 expected_title,
                 active,
-                alpha,
-                clear_bg: enabled && clear_bg,
+                fallback_colorkey: enabled && (clear_bg || clamped_pct == 0),
                 applied: 0,
             };
             EnumWindows(enum_proc, (&mut ctx as *mut LayerCtx) as isize);
             ctx.applied > 0
+        }
+    }
+
+    pub fn detach_window_owner_titled(title: &str) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        const GWLP_HWNDPARENT: i32 = -8;
+        const GWL_EXSTYLE_IDX: i32 = -20;
+        const WS_EX_TOOLWINDOW_BIT: i32 = 0x0000_0080;
+        const WS_EX_APPWINDOW_BIT: i32 = 0x0004_0000;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+
+        struct DetachCtx {
+            pid: u32,
+            expected_title: Vec<u16>,
+            applied: usize,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+            // SAFETY: `EnumWindows` invokes `enum_proc` synchronously while `lparam` points to the
+            // live stack `DetachCtx`; `buf` has 256 UTF-16 code units for `GetWindowTextW`, and
+            // owner/style updates only touch visible top-level HWNDs belonging to this process.
+            unsafe {
+                let ctx = &mut *(lparam as *mut DetachCtx);
+                let mut win_pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut win_pid);
+                if win_pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                    if len > 0 && buf[..len as usize] == ctx.expected_title[..] {
+                        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+                        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE_IDX);
+                        let next_ex = (ex | WS_EX_APPWINDOW_BIT) & !WS_EX_TOOLWINDOW_BIT;
+                        if next_ex != ex {
+                            SetWindowLongW(hwnd, GWL_EXSTYLE_IDX, next_ex);
+                        }
+                        SetWindowPos(
+                            hwnd,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE
+                                | SWP_NOSIZE
+                                | SWP_NOZORDER
+                                | SWP_NOACTIVATE
+                                | SWP_FRAMECHANGED,
+                        );
+                        ctx.applied += 1;
+                    }
+                }
+                1
+            }
+        }
+
+        let expected_title: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
+        // SAFETY: `ctx` lives on the current stack frame for the entire synchronous `EnumWindows` call.
+        unsafe {
+            let mut ctx = DetachCtx {
+                pid: GetCurrentProcessId(),
+                expected_title,
+                applied: 0,
+            };
+            EnumWindows(enum_proc, (&mut ctx as *mut DetachCtx) as isize);
+            ctx.applied > 0
+        }
+    }
+
+    pub fn apply_window_topmost_titled(title: &str, topmost: bool) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        const GWL_EXSTYLE_IDX: i32 = -20;
+        const WS_EX_TOPMOST_BIT: i32 = 0x0000_0008;
+        const HWND_TOPMOST: Hwnd = -1;
+        const HWND_NOTOPMOST: Hwnd = -2;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+
+        struct TopmostCtx {
+            pid: u32,
+            expected_title: Vec<u16>,
+            topmost: bool,
+            matched: usize,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+            // SAFETY: `EnumWindows` invokes `enum_proc` synchronously while `lparam` points to the
+            // live stack `TopmostCtx`; `buf` holds 256 UTF-16 code units for `GetWindowTextW`, and
+            // `SetWindowPos` only adjusts z-order on visible top-level HWNDs owned by this process.
+            unsafe {
+                let ctx = &mut *(lparam as *mut TopmostCtx);
+                let mut win_pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut win_pid);
+                if win_pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                    if len > 0 && buf[..len as usize] == ctx.expected_title[..] {
+                        let is_topmost =
+                            (GetWindowLongW(hwnd, GWL_EXSTYLE_IDX) & WS_EX_TOPMOST_BIT) != 0;
+                        if is_topmost != ctx.topmost {
+                            SetWindowPos(
+                                hwnd,
+                                if ctx.topmost {
+                                    HWND_TOPMOST
+                                } else {
+                                    HWND_NOTOPMOST
+                                },
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                        ctx.matched += 1;
+                    }
+                }
+                1
+            }
+        }
+
+        let expected_title: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
+        // SAFETY: `ctx` lives on the current stack frame for the entire synchronous `EnumWindows` call.
+        unsafe {
+            let mut ctx = TopmostCtx {
+                pid: GetCurrentProcessId(),
+                expected_title,
+                topmost,
+                matched: 0,
+            };
+            EnumWindows(enum_proc, (&mut ctx as *mut TopmostCtx) as isize);
+            ctx.matched > 0
+        }
+    }
+
+    pub fn focus_existing_window_titled(title: &str) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        const SW_RESTORE: i32 = 9;
+
+        struct FocusCtx {
+            my_pid: u32,
+            expected_title: Vec<u16>,
+            focused: usize,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+            // SAFETY: `EnumWindows` invokes `enum_proc` synchronously while `lparam` points to the
+            // live stack `FocusCtx`; `buf` has 256 UTF-16 code units for `GetWindowTextW`.
+            unsafe {
+                let ctx = &mut *(lparam as *mut FocusCtx);
+                let mut win_pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut win_pid);
+                if win_pid != 0 && win_pid != ctx.my_pid && IsWindowVisible(hwnd) != 0 {
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                    if len > 0 && buf[..len as usize] == ctx.expected_title[..] {
+                        if IsIconic(hwnd) != 0 {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(hwnd);
+                        ctx.focused += 1;
+                        return 0;
+                    }
+                }
+                1
+            }
+        }
+
+        let expected_title: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
+        // SAFETY: `ctx` lives on the current stack frame for the entire synchronous `EnumWindows` call.
+        unsafe {
+            let mut ctx = FocusCtx {
+                my_pid: GetCurrentProcessId(),
+                expected_title,
+                focused: 0,
+            };
+            EnumWindows(enum_proc, (&mut ctx as *mut FocusCtx) as isize);
+            ctx.focused > 0
         }
     }
 

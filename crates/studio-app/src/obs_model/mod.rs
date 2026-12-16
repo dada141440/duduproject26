@@ -558,6 +558,75 @@ mod tests {
     }
 
     #[test]
+    fn mobile_cast_monitor_migration_upgrades_legacy_silent_default_once_and_detects_virtual_output()
+     {
+        let mut profile = ObsProfile {
+            audio_default_migrated: true,
+            mic_mono_migrated: true,
+            mobile_cast_monitor_migrated: false,
+            scenes: vec![ObsScene {
+                id: "s1".into(),
+                name: "Main".into(),
+                layers: vec![ObsLayer {
+                    id: "mc1".into(),
+                    name: "Mobile Cast".into(),
+                    kind: LayerKind::MobileCast,
+                    payload: json!({ "protocol": 3, "castName": "TTLiveStudioIOS", "monitorType": 1 }),
+                    ..ObsLayer::default()
+                }],
+            }],
+            other_layout: Some(SceneLayout {
+                width: 1080,
+                height: 1920,
+                active_scene_idx: 0,
+                scenes: vec![ObsScene {
+                    id: "s2".into(),
+                    name: "Portrait".into(),
+                    layers: vec![ObsLayer {
+                        id: "mc2".into(),
+                        name: "Mobile Cast".into(),
+                        kind: LayerKind::MobileCast,
+                        payload: json!({ "protocol": 1, "castName": "TTLiveStudioIOS", "monitorType": 1 }),
+                        ..ObsLayer::default()
+                    }],
+                }],
+            }),
+            ..ObsProfile::default()
+        };
+
+        assert!(migrate_audio_defaults(&mut profile));
+        assert!(profile.mobile_cast_monitor_migrated);
+        assert_eq!(profile.scenes[0].layers[0].payload["monitorType"], json!(3));
+        assert_eq!(
+            profile.other_layout.as_ref().unwrap().scenes[0].layers[0].payload["monitorType"],
+            json!(3)
+        );
+
+        // User explicitly sets Stream Only (1) afterwards; migration must not revert it.
+        profile.scenes[0].layers[0].payload["monitorType"] = json!(1);
+        assert!(!migrate_audio_defaults(&mut profile));
+        assert_eq!(profile.scenes[0].layers[0].payload["monitorType"], json!(1));
+
+        let cat = parse_hardware_catalog(&json!({
+            "defaultSpeakerId": "vm_vaio",
+            "speakers": [
+                { "id": "vm_vaio", "name": "Voicemeeter Input (VB-Audio Voicemeeter VAIO)" },
+                { "id": "daxa_hp", "name": "Headphones (5- DAXA SL1)" }
+            ]
+        }));
+        assert_eq!(
+            resolve_monitor_device_label("", &cat),
+            "Default (Voicemeeter Input (VB-Audio Voicemeeter VAIO))"
+        );
+        assert!(monitor_device_looks_virtual("", &cat));
+        assert_eq!(
+            resolve_monitor_device_label("daxa_hp", &cat),
+            "Headphones (5- DAXA SL1)"
+        );
+        assert!(!monitor_device_looks_virtual("daxa_hp", &cat));
+    }
+
+    #[test]
     fn catalog_prepends_default_entry_and_resolves_default_device_labels() {
         let cat = parse_hardware_catalog(&json!({
             "defaultMicId": "mic_usb",
@@ -1098,6 +1167,7 @@ mod tests {
             fullscreen_game_foreground: false,
             under_load: false,
             low_power_preview: false,
+            live_feed_popped_out: false,
         };
 
         let portrait = compute_runtime_cadence(RuntimePowerInput {
@@ -1117,9 +1187,9 @@ mod tests {
         assert!(normal.allow_mediasdk_snapshot);
         assert!(!normal.drop_preview_buffers);
         for (focused, is_live, is_recording, under_load, interval, cap) in [
-            (false, false, false, false, 67, 960),
-            (true, true, false, false, 33, 1920),
-            (true, false, true, false, 33, 1920),
+            (false, false, false, false, 33, 1280),
+            (true, true, false, false, 16, 1920),
+            (true, false, true, false, 16, 1920),
             (true, true, false, true, 33, 1280),
             (false, true, false, true, 100, 640),
             (false, false, true, true, 100, 640),
@@ -1190,14 +1260,25 @@ mod tests {
             is_live: true,
             ..base
         });
-        assert_eq!(gaming.preview_interval_ms, Some(67));
+        assert_eq!(gaming.preview_interval_ms, Some(33));
         assert_eq!(gaming.peaks_interval_ms, Some(180));
         assert!(gaming.allow_mediasdk_snapshot);
         assert!(gaming.fast_preview_scale);
         assert_eq!(
             effective_preview_target_size(None, 1080, 1920, gaming.max_preview_dim),
-            Some((540, 960))
+            Some((720, 1280))
         );
+
+        // Clicking a popped-out Live Feed window keeps the main canvas at full 60 FPS sharpness.
+        let popped_out_live = compute_runtime_cadence(RuntimePowerInput {
+            focused: false,
+            is_live: true,
+            live_feed_popped_out: true,
+            ..base
+        });
+        assert_eq!(popped_out_live.preview_interval_ms, Some(16));
+        assert_eq!(popped_out_live.max_preview_dim, 1920);
+        assert!(!popped_out_live.fast_preview_scale);
         {
             let cadence = normal;
             assert!(!cadence.fast_preview_scale);
@@ -1301,6 +1382,18 @@ mod tests {
         assert_eq!(min_idle.repaint_interval_ms, None);
         assert!(!min_idle.drop_preview_buffers);
         assert!(!min_idle.allow_mediasdk_snapshot);
+
+        // When Live Feed is popped out and the main window is minimized, keep the pop-out
+        // window refreshing responsively while leaving preview/audio snapshots paused.
+        let min_popout = compute_runtime_cadence(RuntimePowerInput {
+            minimized: true,
+            live_feed_popped_out: true,
+            ..base
+        });
+        assert_eq!(min_popout.preview_interval_ms, None);
+        assert_eq!(min_popout.peaks_interval_ms, None);
+        assert_eq!(min_popout.repaint_interval_ms, Some(150));
+        assert!(!min_popout.allow_mediasdk_snapshot);
         for is_recording in [false, true] {
             let hidden = compute_runtime_cadence(RuntimePowerInput {
                 minimized: true,
@@ -1341,11 +1434,39 @@ mod tests {
         assert_eq!(channels[0].kind, AudioChannelKind::Speaker);
         assert_eq!(channels[0].name, "Desktop Audio");
         assert_eq!(channels[0].device_id, DEFAULT_AUDIO_DEVICE_ID);
+        assert_eq!(channels[0].ans_option, 0);
         assert_eq!(channels[1].kind, AudioChannelKind::Mic);
         assert_eq!(channels[1].name, "Mic/Aux");
         assert_eq!(channels[1].device_id, DEFAULT_AUDIO_DEVICE_ID);
-        assert_eq!(channels[1].ans_option, 0);
+        assert_eq!(channels[1].ans_option, DEFAULT_MIC_ANS_OPTION);
         assert_eq!(channels[1].agc_option, 1);
+
+        // Legacy auto-created aud_mic_* channels at ans_option=0 upgrade once to DEFAULT_MIC_ANS_OPTION,
+        // while custom user mics and explicit post-migration Off choices stay untouched.
+        let mut legacy = ObsProfile {
+            audio_default_migrated: true,
+            mic_mono_migrated: true,
+            mic_ans_default_migrated: false,
+            mobile_cast_monitor_migrated: true,
+            audio_channels: vec![
+                test_audio_channel("aud_mic_default", AudioChannelKind::Mic, "default"),
+                ObsAudioChannel {
+                    ans_option: 3,
+                    ..test_audio_channel("aud_mic_high", AudioChannelKind::Mic, "default")
+                },
+                test_audio_channel("aud_custom_linein", AudioChannelKind::Mic, "linein"),
+            ],
+            ..ObsProfile::default()
+        };
+        assert!(migrate_audio_defaults(&mut legacy));
+        assert!(legacy.mic_ans_default_migrated);
+        assert_eq!(legacy.audio_channels[0].ans_option, DEFAULT_MIC_ANS_OPTION);
+        assert_eq!(legacy.audio_channels[1].ans_option, 3);
+        assert_eq!(legacy.audio_channels[2].ans_option, 0);
+
+        legacy.audio_channels[0].ans_option = 0;
+        assert!(!migrate_audio_defaults(&mut legacy));
+        assert_eq!(legacy.audio_channels[0].ans_option, 0);
     }
 
     #[test]
@@ -1938,5 +2059,116 @@ mod tests {
             (saved_wide.crop_left, saved_wide.crop_right),
             (320.0, 320.0)
         );
+    }
+
+    #[test]
+    fn universal_hardware_tiers_balance_hd_gpu_and_low_spec_cpu_machines() {
+        assert_eq!(
+            classify_hardware_tier(true, 16, 16_000_000_000),
+            HardwareTier::High
+        );
+        assert_eq!(
+            classify_hardware_tier(true, 4, 8_000_000_000),
+            HardwareTier::Balanced
+        );
+        assert_eq!(
+            classify_hardware_tier(true, 12, 4_000_000_000),
+            HardwareTier::Balanced
+        );
+        assert_eq!(
+            classify_hardware_tier(false, 16, 16_000_000_000),
+            HardwareTier::LowSpec
+        );
+
+        let mut high = ObsProfile::default();
+        assert!(high.apply_universal_hardware_tier(HardwareTier::High, true));
+        assert_eq!(
+            (
+                high.width,
+                high.height,
+                high.fps,
+                high.bitrate_kbps,
+                high.audio_bitrate_kbps
+            ),
+            (1920, 1080, 60, 8000, 256)
+        );
+        assert!(!high.low_power_preview);
+
+        let mut low = ObsProfile::default();
+        assert!(low.apply_universal_hardware_tier(HardwareTier::LowSpec, true));
+        assert_eq!(
+            (
+                low.width,
+                low.height,
+                low.fps,
+                low.bitrate_kbps,
+                low.audio_bitrate_kbps
+            ),
+            (1280, 720, 30, 3200, 160)
+        );
+        assert!(low.low_power_preview);
+    }
+
+    #[test]
+    fn mobile_cast_runtime_resize_auto_follows_phone_portrait_and_landscape_rotation() {
+        // Portrait canvas (1080x1920): iPhone starts Portrait (1170x2532), rotates to Landscape (2532x1170),
+        // then rotates back to Portrait (1170x2532).
+        let mut layer = ObsLayer {
+            id: "cast_1".into(),
+            kind: LayerKind::MobileCast,
+            source_width: 1170.0,
+            source_height: 2532.0,
+            x: 110.0, // even if slightly nudged by user earlier
+            y: 0.0,
+            width: 887.0,
+            height: 1920.0,
+            ..Default::default()
+        };
+        let (src_changed, geom_changed) =
+            apply_runtime_layer_resize(&mut layer, 2532.0, 1170.0, 1080.0, 1920.0);
+        assert!(src_changed && geom_changed);
+        assert!((layer.width - 1080.0).abs() < 1.0);
+        assert!(layer.height > 490.0 && layer.height < 510.0);
+        assert!((layer.x - 0.0).abs() < 1.0);
+
+        let (src_changed_back, geom_changed_back) =
+            apply_runtime_layer_resize(&mut layer, 1170.0, 2532.0, 1080.0, 1920.0);
+        assert!(src_changed_back && geom_changed_back);
+        assert!((layer.height - 1920.0).abs() < 1.0);
+        assert!(layer.width > 880.0 && layer.width < 895.0);
+    }
+
+    #[test]
+    fn live_feed_canonical_avatar_key_and_user_memory_prevent_missing_photo_blinking() {
+        let u1 = "https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/abc~tplv-tiktokx-cropcenter:100:100.webp?x-expires=111&x-signature=aaa";
+        let u2 = "https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/abc~tplv-tiktokx-cropcenter:100:100.webp?x-expires=222&x-signature=bbb";
+        assert_eq!(canonical_avatar_key(u1), canonical_avatar_key(u2));
+
+        let mut feed = LiveFeedState::default();
+        feed.ingest_im_events(
+            &serde_json::json!({
+                "events": [
+                    {
+                        "kind": "join",
+                        "msgId": "1",
+                        "userId": "u_42",
+                        "username": "Ryzen",
+                        "avatarUrl": u1,
+                        "avatarUrls": [u1]
+                    },
+                    {
+                        "kind": "chat",
+                        "msgId": "2",
+                        "userId": "u_42",
+                        "username": "Ryzen",
+                        "text": "halo bang",
+                        "avatarUrl": ""
+                    }
+                ]
+            }),
+            "",
+        );
+        assert_eq!(feed.items.len(), 2);
+        assert_eq!(feed.items[1].avatar_url, u1);
     }
 }

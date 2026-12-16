@@ -1782,13 +1782,27 @@ pub fn apply_runtime_layer_resize(
         layer.crop_bottom,
     );
 
+    let old_landscape = layer.source_width > layer.source_height;
+    let mut new_landscape = new_source_w > new_source_h;
+    if (new_source_w - new_source_h).abs() <= 1.0 {
+        new_landscape = old_landscape;
+    }
+    let mobile_cast_rotated = layer.kind == LayerKind::MobileCast && old_landscape != new_landscape;
+
     layer.source_width = new_source_w;
     layer.source_height = new_source_h;
 
     // A native media size can arrive after sync. Never infer Fill from a
     // placeholder size or turn a browser viewport into a cropped source.
     let capture = !matches!(layer.kind, LayerKind::Media | LayerKind::Browser);
-    if capture && was_fill {
+    if mobile_cast_rotated {
+        let canvas_landscape = cw > ch;
+        if was_fill && new_landscape == canvas_landscape {
+            layer.fill_to_canvas(cw, ch);
+        } else {
+            layer.fit_to_canvas(cw, ch);
+        }
+    } else if capture && was_fill {
         layer.fill_to_canvas(cw, ch);
     } else if (capture && was_fit) || layer.can_refit_media(cw, ch) {
         layer.fit_to_canvas(cw, ch);

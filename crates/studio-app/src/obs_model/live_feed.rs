@@ -1,7 +1,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 pub const MAX_LIVE_FEED_ITEMS: usize = 300;
 const MAX_LIKED_USER_CACHE: usize = 300;
@@ -92,6 +92,8 @@ pub struct LiveFeedSettings {
     pub custom_sound_gift: String,
     #[serde(default)]
     pub custom_sound_share: String,
+    #[serde(default = "default_true")]
+    pub popout_always_on_top: bool,
     #[serde(default)]
     pub popout_transparent: bool,
     #[serde(default = "default_popout_opacity_pct")]
@@ -109,7 +111,7 @@ pub struct LiveFeedSettings {
 }
 
 fn default_popout_opacity_pct() -> u8 {
-    75
+    45
 }
 
 fn default_alert_bg_rgba() -> [u8; 4] {
@@ -135,6 +137,7 @@ impl Default for LiveFeedSettings {
             custom_sound_follow: String::new(),
             custom_sound_gift: String::new(),
             custom_sound_share: String::new(),
+            popout_always_on_top: true,
             popout_transparent: false,
             popout_opacity_pct: default_popout_opacity_pct(),
             popout_clear_bg: false,
@@ -147,6 +150,21 @@ impl Default for LiveFeedSettings {
 }
 
 impl LiveFeedSettings {
+    /// Returns the effective background alpha (`0..=255`) for the Live Feed surface.
+    /// Docked mode or disabled Glass mode always returns `255` (solid background).
+    /// In Pop-Out Glass mode, only the background alpha is reduced (`0..=255`), keeping
+    /// viewer chat text, usernames, badges, and profile avatars at `255` (100% opaque).
+    pub fn effective_popout_bg_alpha(&self, is_popout: bool) -> u8 {
+        if !is_popout || !self.popout_transparent {
+            return 255;
+        }
+        if self.popout_clear_bg {
+            return 0;
+        }
+        let pct = self.popout_opacity_pct.min(100) as u32;
+        ((pct * 255 + 50) / 100) as u8
+    }
+
     pub fn sound_enabled_for(&self, kind: LiveFeedKind) -> bool {
         if !self.sound_enabled {
             return false;
@@ -215,10 +233,18 @@ pub struct LiveFeedItem {
     pub fan_tier: String,
 }
 
+/// Strips rotating signed TikTok CDN query tokens (`?x-expires=...&x-signature=...`) so
+/// repeated messages from the same viewer hit the already-loaded GPU texture immediately.
+pub fn canonical_avatar_key(url: &str) -> &str {
+    let trimmed = url.trim();
+    trimmed.split('?').next().unwrap_or(trimmed)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LiveFeedState {
     pub items: VecDeque<LiveFeedItem>,
     liked_users: VecDeque<String>,
+    known_user_avatars: HashMap<String, (String, Vec<String>)>,
     pub viewer_count: u64,
     pub total_likes: u64,
     pub total_diamonds: u64,
@@ -238,6 +264,7 @@ impl LiveFeedState {
     pub fn reset_for_new_room(&mut self) {
         self.items.clear();
         self.liked_users.clear();
+        self.known_user_avatars.clear();
         self.viewer_count = 0;
         self.total_likes = 0;
         self.total_diamonds = 0;
@@ -326,8 +353,8 @@ impl LiveFeedState {
                 .to_string();
             let display_id = ev["displayId"].as_str().unwrap_or("").trim().to_string();
             let text = ev["text"].as_str().unwrap_or("").trim().to_string();
-            let avatar_url = ev["avatarUrl"].as_str().unwrap_or("").trim().to_string();
-            let avatar_fallback_urls: Vec<String> = ev["avatarUrls"]
+            let mut avatar_url = ev["avatarUrl"].as_str().unwrap_or("").trim().to_string();
+            let mut avatar_fallback_urls: Vec<String> = ev["avatarUrls"]
                 .as_array()
                 .map(|arr| {
                     arr.iter()
@@ -339,6 +366,31 @@ impl LiveFeedState {
                         .collect()
                 })
                 .unwrap_or_default();
+            if !user_id.is_empty() {
+                if !avatar_url.is_empty() {
+                    if self.known_user_avatars.len() >= 1024
+                        && !self.known_user_avatars.contains_key(&user_id)
+                        && let Some(stale_uid) = self.known_user_avatars.keys().next().cloned()
+                    {
+                        self.known_user_avatars.remove(&stale_uid);
+                    }
+                    self.known_user_avatars.insert(
+                        user_id.clone(),
+                        (avatar_url.clone(), avatar_fallback_urls.clone()),
+                    );
+                    for existing in &mut self.items {
+                        if existing.user_id == user_id && existing.avatar_url.is_empty() {
+                            existing.avatar_url = avatar_url.clone();
+                            existing.avatar_fallback_urls = avatar_fallback_urls.clone();
+                        }
+                    }
+                } else if let Some((cached_url, cached_fallbacks)) =
+                    self.known_user_avatars.get(&user_id)
+                {
+                    avatar_url = cached_url.clone();
+                    avatar_fallback_urls = cached_fallbacks.clone();
+                }
+            }
             let is_follower = ev["isFollower"].as_bool().unwrap_or(false);
             let badge_level = ev["badgeLevel"].as_u64().unwrap_or(0).min(999) as u32;
             let fan_tier = ev["fanTier"].as_str().unwrap_or("").trim().to_string();
@@ -1362,5 +1414,27 @@ mod feed_style_tests {
         ] {
             assert!(LiveFeedStyle::compile(bad, false).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn popout_glass_scales_only_background_alpha_across_full_zero_to_hundred_range() {
+        let mut s = LiveFeedSettings::default();
+        assert_eq!(s.effective_popout_bg_alpha(false), 255);
+        assert_eq!(s.effective_popout_bg_alpha(true), 255);
+
+        s.popout_transparent = true;
+        s.popout_opacity_pct = 0;
+        assert_eq!(s.effective_popout_bg_alpha(false), 255);
+        assert_eq!(s.effective_popout_bg_alpha(true), 0);
+
+        s.popout_opacity_pct = 50;
+        assert_eq!(s.effective_popout_bg_alpha(true), 128);
+
+        s.popout_opacity_pct = 100;
+        assert_eq!(s.effective_popout_bg_alpha(true), 255);
+
+        s.popout_clear_bg = true;
+        assert_eq!(s.effective_popout_bg_alpha(true), 0);
+        assert_eq!(s.effective_popout_bg_alpha(false), 255);
     }
 }

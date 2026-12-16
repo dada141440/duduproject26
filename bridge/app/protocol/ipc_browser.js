@@ -430,7 +430,10 @@ function buildSceneLayerSignature(layer) {
     mediaLoop: !layer || layer.mediaLoop !== false,
     mediaHardDecode: !layer || layer.mediaHardDecode !== false,
     mediaRestartOnActive: Boolean(layer && layer.mediaRestartOnActive),
-    mediaAudio: normKind === 'media' ? [layer.mediaVolume ?? 1, Boolean(layer.mediaMuted)] : undefined,
+    mediaAudio:
+      normKind === 'media'
+        ? [layer.mediaVolume ?? 1, Boolean(layer.mediaMuted), Number(payload?.monitorType) || 1]
+        : undefined,
     showCursor: !layer || layer.showCursor !== false,
     forceWinrt: !layer || layer.forceWinrt !== false,
     forbidGameInject: Boolean(layer && layer.forbidGameInject),
@@ -441,6 +444,16 @@ function buildSceneLayerSignature(layer) {
     cameraMode: normKind === 'camera'
       ? [Number(layer.sourceWidth) || 1280, Number(layer.sourceHeight) || 720, Number(layer.cameraFps) || 30]
       : undefined,
+    mobileCast:
+      normKind === 'mobile_cast'
+        ? [
+            Number(payload?.protocol ?? 1),
+            String(payload?.castName || ''),
+            Boolean(payload?.openMic),
+            Number(payload?.micScale ?? 0),
+            Number(payload?.reconnectNonce || 0),
+          ]
+        : undefined,
     browserDims:
       normKind === 'browser'
         ? `${Number(layer && layer.sourceWidth) || 800}x${Number(layer && layer.sourceHeight) || 600}@${Number(layer && layer.cameraFps) || 'canvas'}`

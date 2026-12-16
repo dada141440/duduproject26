@@ -202,6 +202,10 @@ impl ObsAudioChannel {
     }
 }
 
+/// Default microphone noise suppression level (`2` = Medium: suppresses stationary PC/laptop fan
+/// and room hum out of the box on both Lyrax neural AINR and non-Lyrax Speex DSP).
+pub const DEFAULT_MIC_ANS_OPTION: i32 = 2;
+
 /// Default audio channels created on fresh install so both system output and mic input
 /// automatically follow the active Windows default devices without manual setup.
 pub fn default_initial_audio_channels() -> Vec<ObsAudioChannel> {
@@ -223,7 +227,7 @@ pub fn default_initial_audio_channels() -> Vec<ObsAudioChannel> {
             mono: true,
             device_id: DEFAULT_AUDIO_DEVICE_ID.into(),
             device_payload: default_audio_device_payload("Default"),
-            ans_option: 0,
+            ans_option: DEFAULT_MIC_ANS_OPTION,
             agc_option: 1,
             ..ObsAudioChannel::default()
         },
@@ -339,9 +343,14 @@ pub fn app_target_from_audio_payload(payload: &Value, id: &str, label: &str) -> 
     }
 }
 
-/// Only migrate auto-created channels. Keep custom stereo inputs and subsequent edits.
+/// Only migrate auto-created channels and legacy Mobile Cast monitor defaults.
+/// Keep custom stereo inputs and subsequent user edits intact.
 pub fn migrate_audio_defaults(profile: &mut ObsProfile) -> bool {
-    if profile.audio_default_migrated && profile.mic_mono_migrated {
+    if profile.audio_default_migrated
+        && profile.mic_mono_migrated
+        && profile.mic_ans_default_migrated
+        && profile.mobile_cast_monitor_migrated
+    {
         return false;
     }
     for ch in &mut profile.audio_channels {
@@ -359,10 +368,71 @@ pub fn migrate_audio_defaults(profile: &mut ObsProfile) -> bool {
         {
             ch.mono = true;
         }
+        if !profile.mic_ans_default_migrated
+            && ch.kind == AudioChannelKind::Mic
+            && ch.id.starts_with("aud_mic_")
+            && ch.ans_option == 0
+        {
+            ch.ans_option = DEFAULT_MIC_ANS_OPTION;
+        }
+    }
+    if !profile.mobile_cast_monitor_migrated {
+        let upgrade_scenes = |scenes: &mut [ObsScene]| {
+            for layer in scenes.iter_mut().flat_map(|s| &mut s.layers) {
+                if layer.kind == LayerKind::MobileCast
+                    && layer.payload.get("monitorType").and_then(Value::as_u64) == Some(1)
+                {
+                    layer.payload["monitorType"] = json!(3);
+                }
+            }
+        };
+        upgrade_scenes(&mut profile.scenes);
+        if let Some(other) = &mut profile.other_layout {
+            upgrade_scenes(&mut other.scenes);
+        }
     }
     profile.audio_default_migrated = true;
     profile.mic_mono_migrated = true;
+    profile.mic_ans_default_migrated = true;
+    profile.mobile_cast_monitor_migrated = true;
     true
+}
+
+pub fn resolve_monitor_device_label(device_id: &str, catalog: &HardwareCatalog) -> String {
+    let trimmed = device_id.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_AUDIO_DEVICE_ID {
+        if !catalog.default_speaker_id.is_empty()
+            && let Some(d) = catalog
+                .speakers
+                .iter()
+                .find(|d| d.id == catalog.default_speaker_id)
+        {
+            return format!("Default ({})", d.label);
+        }
+        return "Default (System Playback)".into();
+    }
+    catalog
+        .speakers
+        .iter()
+        .find(|d| d.id == trimmed)
+        .map(|d| d.label.clone())
+        .unwrap_or_else(|| "Selected Output (disconnected)".into())
+}
+
+pub fn monitor_device_looks_virtual(device_id: &str, catalog: &HardwareCatalog) -> bool {
+    let resolved_id = {
+        let t = device_id.trim();
+        if t.is_empty() || t == DEFAULT_AUDIO_DEVICE_ID {
+            catalog.default_speaker_id.as_str()
+        } else {
+            t
+        }
+    };
+    let Some(dev) = catalog.speakers.iter().find(|d| d.id == resolved_id) else {
+        return false;
+    };
+    let low = dev.label.to_ascii_lowercase();
+    low.contains("voicemeeter") || low.contains("vb-audio") || low.contains("virtual")
 }
 
 pub fn resolve_audio_channel_device_label(

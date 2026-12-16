@@ -31,22 +31,23 @@ const DEFAULT_VIDEO_ENCODER_CONFIGS = Object.freeze({
   H264_QSV_EX: Object.freeze({ b_frames: 0, key_sec: 2, rate_control: 'AVBR' }),
   HEVC_QSV: Object.freeze({ b_frames: 3, key_sec: 2, rate_control: 'VBR' }),
   HEVC_QSV_EX: Object.freeze({ b_frames: 3, key_sec: 2, rate_control: 'VBR' }),
-  // Low-latency zero-CUDA-contention NVENC profile: lookahead=0 & temporal_aq=false keep
-  // CUDA shader cores 100% free for heavy games/shaders; b_frames=0 + CBR + 1s keyframe eliminate
-  // reorder delay and halve packet-loss / resync recovery time.
+  // Dedicated NVENC silicon HD profile (TikTok LIVE Studio 1.41.2 s8i.default_encoder_configs):
+  // preset='p4', b_frames=2, key_sec=2, and VBR run 100% on the dedicated NVENC ASIC while
+  // lookahead=0 & temporal_aq=false keep CUDA shader cores free for games on entry and high GPUs.
+  // nv_h264/hevc_video_encoder_source.dll clamps b_frames against hardware caps on older GPUs.
   H264_NVENC: Object.freeze({
-    b_frames: 0,
-    key_sec: 1,
-    preset: 'p2',
-    rate_control: 'CBR',
+    b_frames: 2,
+    key_sec: 2,
+    preset: 'p4',
+    rate_control: 'VBR',
     lookahead: 0,
     temporal_aq: false,
   }),
   H264_NVENC_EX: Object.freeze({
-    b_frames: 0,
-    key_sec: 1,
-    preset: 'p2',
-    rate_control: 'CBR',
+    b_frames: 2,
+    key_sec: 2,
+    preset: 'p4',
+    rate_control: 'VBR',
     lookahead: 0,
     temporal_aq: false,
   }),
@@ -58,18 +59,18 @@ const DEFAULT_VIDEO_ENCODER_CONFIGS = Object.freeze({
     rate_control: 'VBR_PEAK',
   }),
   HEVC_NVENC: Object.freeze({
-    b_frames: 0,
-    key_sec: 1,
-    preset: 'p2',
-    rate_control: 'CBR',
+    b_frames: 2,
+    key_sec: 2,
+    preset: 'p4',
+    rate_control: 'VBR',
     temporal_aq: false,
     lookahead: 0,
   }),
   HEVC_NVENC_EX: Object.freeze({
-    b_frames: 0,
-    key_sec: 1,
-    preset: 'p2',
-    rate_control: 'CBR',
+    b_frames: 2,
+    key_sec: 2,
+    preset: 'p4',
+    rate_control: 'VBR',
     temporal_aq: false,
     lookahead: 0,
   }),
@@ -237,14 +238,14 @@ function normalizeVideoCodecLabel(rawCodec, encoderName) {
   return /HEVC|H265|ByteVC1/i.test(String(encoderName || '')) ? 'hevc' : 'h264';
 }
 
-function resolveAudioEncoder(enumeratedAudioEncoders, requestedName, requestedBitrateKbps = 160) {
+function resolveAudioEncoder(enumeratedAudioEncoders, requestedName, requestedBitrateKbps = 256) {
   const list = normalizeEnumeratedAudioEncoders(enumeratedAudioEncoders);
   const reqRaw = String(requestedName || '').trim();
   const reqMapped = reqRaw
     ? AUDIO_ENCODER_ENUM_NORMALIZATION[reqRaw.toUpperCase()] || reqRaw
     : '';
   const reqUpper = reqMapped.toUpperCase();
-  const bitrate = Math.max(32, Math.round(Number(requestedBitrateKbps) || 160));
+  const bitrate = Math.max(32, Math.round(Number(requestedBitrateKbps) || 256));
 
   let codecName = '';
   if (reqMapped && reqUpper !== 'AUTO' && reqUpper !== 'AAC') {
@@ -259,22 +260,47 @@ function resolveAudioEncoder(enumeratedAudioEncoders, requestedName, requestedBi
     }
   }
 
+  // Prefer FFMPEG_AAC on automatic selection (matching TikTok LIVE Studio 1.41.2 audioEnc default):
+  // fdk_aac_audio_encoder_source.dll (RVA 0xd2dc) hardcodes AACENC_AOT=5 (HE-AAC v1 SBR, cutting
+  // real spectrum above ~11-12 kHz), whereas ffmpeg_aac_audio_encoder_source.dll encodes full 20 kHz
+  // AAC-LC with aac_coder="fast" at negligible CPU cost even on low-spec PCs.
   if (!codecName) {
-    if (list.includes('FDK_AAC')) {
-      codecName = 'FDK_AAC';
-    } else if (list.includes('FFMPEG_AAC')) {
+    if (list.includes('FFMPEG_AAC')) {
       codecName = 'FFMPEG_AAC';
+    } else if (list.includes('FDK_AAC')) {
+      codecName = 'FDK_AAC';
     } else if (list.length > 0) {
       codecName = list[0];
     } else {
-      codecName = 'FDK_AAC';
+      codecName = 'FFMPEG_AAC';
     }
   }
 
   return { codecName, bitrate };
 }
 
-function resolveVideoEncoder(enumeratedVideoEncoders, requestedName, requestedBitrateKbps = 6000) {
+const LOW_SPEC_RAM_THRESHOLD_BYTES = Math.round(7.5 * 1024 * 1024 * 1024);
+
+// Provenance: TikTok LIVE Studio 1.41.2 s8i.default_encoder_configs (ByteVC0 preset:"ultrafast") +
+// rule_based_encoder_configs (hardware_level A/B/C -> ByteVC0 preset:"superfast").
+function selectSoftwareVideoPreset(hwHints = {}) {
+  const cpuCount = Number(hwHints && hwHints.cpuCount) || 0;
+  const totalMemBytes = Number(hwHints && hwHints.totalMemBytes) || 0;
+  if (
+    (cpuCount > 0 && cpuCount < 8) ||
+    (totalMemBytes > 0 && totalMemBytes < LOW_SPEC_RAM_THRESHOLD_BYTES)
+  ) {
+    return 'ultrafast';
+  }
+  return 'superfast';
+}
+
+function resolveVideoEncoder(
+  enumeratedVideoEncoders,
+  requestedName,
+  requestedBitrateKbps = 6000,
+  hwHints = {}
+) {
   const rawList = Array.isArray(enumeratedVideoEncoders)
     ? enumeratedVideoEncoders
         .map((item) => {
@@ -357,10 +383,14 @@ function resolveVideoEncoder(enumeratedVideoEncoders, requestedName, requestedBi
 
   const codecName = chosen ? chosen.name : 'ByteVC0';
   const baseKey = codecName.replace(/_EX$/, '');
-  const encodeParam =
+  const baseEncodeParam =
     DEFAULT_VIDEO_ENCODER_CONFIGS[codecName] ||
     DEFAULT_VIDEO_ENCODER_CONFIGS[baseKey] ||
     DEFAULT_VIDEO_ENCODER_CONFIGS.ByteVC0;
+  const encodeParam =
+    codecName === 'ByteVC0' || codecName === 'H264_SW'
+      ? { ...baseEncodeParam, preset: selectSoftwareVideoPreset(hwHints) }
+      : baseEncodeParam;
 
   return {
     codecName,
@@ -401,7 +431,7 @@ function normalizeStartStreamConfig(params = {}, resolvedVideoCodec, resolvedAud
     Number(params.audioBitrateKbps) ||
     Number(streamCfg.audioCodec && streamCfg.audioCodec.bitrate) ||
     (resolvedAudioCodec && resolvedAudioCodec.bitrate) ||
-    160;
+    256;
 
   const videoCodecName =
     (resolvedVideoCodec && resolvedVideoCodec.codecName) ||
@@ -416,7 +446,7 @@ function normalizeStartStreamConfig(params = {}, resolvedVideoCodec, resolvedAud
   const audioCodecName =
     (resolvedAudioCodec && resolvedAudioCodec.codecName) ||
     (streamCfg.audioCodec && streamCfg.audioCodec.codecName) ||
-    'FDK_AAC';
+    'FFMPEG_AAC';
 
   streamCfg.videoModelId = 0;
   streamCfg.codecId = String(streamCfg.codecId || 'VIDEO_CODEC_ID_0');
@@ -467,6 +497,33 @@ function normalizeStartStreamConfig(params = {}, resolvedVideoCodec, resolvedAud
         typeof params.rtpTokenMap === 'string'
           ? params.rtpTokenMap
           : JSON.stringify(params.rtpTokenMap);
+    }
+    // When primary ingest is RTMPQ (QUIC over UDP, type 7) and a TCP RTMP fallback is available,
+    // fail over quickly (4s open_timeout, 0 QUIC retries) instead of stalling 25s (10s + 5s + 10s)
+    // when an ISP or router drops UDP 443 (`[RTMPQ] quic open failed: -1002`).
+    const hasTcpFallback =
+      streamCfg.fallbackStreamInfo &&
+      typeof streamCfg.fallbackStreamInfo === 'object' &&
+      Boolean(streamCfg.fallbackStreamInfo.url);
+    if (Number(streamCfg.streamInfo.type) === 7 && hasTcpFallback) {
+      streamCfg.streamInfo.reconnectCount = 0;
+      streamCfg.streamInfo.reconnectTime = 1;
+      let quicCfg = {};
+      if (typeof streamCfg.streamInfo.vpaasConfig === 'string' && streamCfg.streamInfo.vpaasConfig.trim()) {
+        try {
+          const parsed = JSON.parse(streamCfg.streamInfo.vpaasConfig);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            quicCfg = { ...parsed };
+          }
+        } catch {
+          // Keep default object when upstream vpaasConfig is malformed.
+        }
+      }
+      const curOpenTimeout = Number(quicCfg.open_timeout);
+      if (!Number.isFinite(curOpenTimeout) || curOpenTimeout <= 0 || curOpenTimeout > 4000) {
+        quicCfg.open_timeout = 4000;
+      }
+      streamCfg.streamInfo.vpaasConfig = JSON.stringify(quicCfg);
     }
   }
 
@@ -978,6 +1035,24 @@ function normalizeAudioOptions(ansOption, agcOption) {
   return { ansOption: ans, agcOption: agc };
 }
 
+// Provenance: TikTok LIVE Studio 1.41.2 main-bundle.js (`imr` + `rve` AUDIO_FILTER_SPEEX_NOISE_SUPPRESS = 1).
+// Maps AUDIO_ANS_OPTION to negative dB attenuation for non-Lyrax / fallback WASAPI microphones:
+// Off(0)=0 dB, Low(1)=-15 dB, Medium(2)=-30 dB, High(3)=-45 dB, Auto(5)=-30 dB.
+function ansOptionToSpeexSuppressDb(ansOption) {
+  const { ansOption: ans } = normalizeAudioOptions(ansOption, 1);
+  switch (ans) {
+    case 1:
+      return -15;
+    case 2:
+    case 5:
+      return -30;
+    case 3:
+      return -45;
+    default:
+      return 0;
+  }
+}
+
 
 function normalizeAudioMonitorType(val) {
   const n = Number(val);
@@ -986,6 +1061,37 @@ function normalizeAudioMonitorType(val) {
   if (s === 'monitor_only' || s === 'device') return 2; // AUDIO_MONITOR_DEVICE
   if (s === 'monitor_and_output' || s === 'both') return 3; // AUDIO_MONITOR_STREAM_AND_DEVICE
   return 1; // AUDIO_MONITOR_STREAM (Monitor Off / Stream Only)
+}
+
+// When a visual source requests AUDIO_MONITOR_STREAM_AND_DEVICE (3 = Stream + PC) while an
+// active unmuted Desktop Audio (speaker WASAPI loopback) channel is already capturing the exact
+// same Windows output endpoint as MediaSDK's Monitoring Output device, downgrade the MediaSDK
+// monitor mask to AUDIO_MONITOR_DEVICE (2 = PC Monitoring Device only). Otherwise Desktop Audio
+// re-captures the monitored playback and mixes a second +35ms echoed copy into Stream Track 1.
+function resolveEffectiveVisualMonitorType(
+  requestedMonitorType,
+  monitorDeviceId = '',
+  audioChannelEntries = []
+) {
+  const req = normalizeAudioMonitorType(requestedMonitorType);
+  if (req !== 3) return req;
+  const monId = String(monitorDeviceId || '').trim().toLowerCase();
+  const monIsDefault = !monId || isDefaultAudioDeviceId(monId);
+  for (const entry of audioChannelEntries || []) {
+    if (!entry || String(entry.kind || '').toLowerCase() !== 'speaker') continue;
+    const ch = entry.lastChannel || entry;
+    const muted = Boolean(ch.muted);
+    const vol = ch.volume !== undefined ? Number(ch.volume) : 1;
+    if (muted || !(vol > 0.0005)) continue;
+    const devId = String(entry.deviceId || ch.deviceId || '').trim().toLowerCase();
+    const sameEndpoint =
+      (monId && !monIsDefault && devId && devId === monId) ||
+      (monIsDefault && (Boolean(entry.usesDefault) || !devId || isDefaultAudioDeviceId(devId)));
+    if (sameEndpoint) {
+      return 2; // AUDIO_MONITOR_DEVICE (heard locally once; Desktop Audio feeds the stream once)
+    }
+  }
+  return 3; // AUDIO_MONITOR_STREAM_AND_DEVICE
 }
 
 // Verified against ls_audio.AUDIO_AEC_OPTION in mediasdk_proto.json (0=CLOSE, 1=OPEN, 2=AUTO)
@@ -1026,19 +1132,25 @@ function buildRecordStreamConfig({
   width = 1920,
   height = 1080,
   bitrateKbps = 8000,
-  audioBitrateKbps = 160,
+  audioBitrateKbps = 256,
   preferredVideoCodec = '',
-  preferredAudioCodec = 'FDK_AAC',
+  preferredAudioCodec = '',
   availableVideoEncoders = [],
   availableAudioEncoders = [],
+  hwHints = {},
 } = {}) {
   const cleanPath = String(outputPath || '').trim();
   if (!cleanPath) {
     throw new Error('Recording output path is required');
   }
   const vBitrate = Math.max(1500, Math.min(50000, Math.round(Number(bitrateKbps) || 8000)));
-  const aBitrate = Math.max(64, Math.min(320, Math.round(Number(audioBitrateKbps) || 160)));
-  const resolvedVideo = resolveVideoEncoder(availableVideoEncoders, preferredVideoCodec, vBitrate);
+  const aBitrate = Math.max(64, Math.min(320, Math.round(Number(audioBitrateKbps) || 256)));
+  const resolvedVideo = resolveVideoEncoder(
+    availableVideoEncoders,
+    preferredVideoCodec,
+    vBitrate,
+    hwHints
+  );
   const resolvedAudio = resolveAudioEncoder(availableAudioEncoders, preferredAudioCodec, aBitrate);
   const sid = String(streamId || `rec_${Date.now()}`);
   return {
@@ -1127,11 +1239,14 @@ module.exports = {
   normalizeEnumeratedAudioEncoders,
   normalizeVideoCodecLabel,
   resolveAudioEncoder,
+  selectSoftwareVideoPreset,
   resolveVideoEncoder,
   normalizeStartStreamConfig,
   classifyStreamEvent,
   normalizeAudioOptions,
+  ansOptionToSpeexSuppressDb,
   normalizeAudioMonitorType,
+  resolveEffectiveVisualMonitorType,
   normalizeAecOption,
   clampFinite,
   buildAudioSettingParam,

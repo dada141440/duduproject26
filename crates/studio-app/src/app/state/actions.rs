@@ -6,7 +6,18 @@ fn duplicate_scene(source: &ObsScene) -> ObsScene {
     copy.name.push_str(" Copy");
     let mut groups = HashMap::new();
     for layer in &mut copy.layers {
-        let old_id = std::mem::replace(&mut layer.id, next_unique_id("layer"));
+        let prefix = match layer.kind {
+            LayerKind::Browser => "browser",
+            LayerKind::Group => "group",
+            _ => "layer",
+        };
+        let old_id = std::mem::replace(&mut layer.id, next_unique_id(prefix));
+        for flt in &mut layer.filters {
+            flt.id = next_unique_id("flt");
+        }
+        if layer.kind == LayerKind::Browser {
+            layer.image_path.clear();
+        }
         if layer.kind == LayerKind::Group {
             groups.insert(old_id, layer.id.clone());
         }
@@ -120,8 +131,23 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn spawn_bridge_boot(project_root: PathBuf, tx: mpsc::Sender<WorkerMsg>) {
-        thread::spawn(
-            move || match BridgeClient::spawn_official_headless(&project_root) {
+        thread::spawn(move || {
+            // Camera support is part of the engine. Older standalone installs that skipped it
+            // fetch the camera files once here, before MediaSDK loads its plug-ins.
+            if is_standalone_runtime_ready(&project_root)
+                && !studio_core::engine_updater::is_camera_installed(&project_root)
+            {
+                let cancel = AtomicBool::new(false);
+                let result = studio_core::engine_updater::install_camera_support(
+                    &project_root,
+                    &cancel,
+                    |prog| {
+                        let _ = tx.send(WorkerMsg::CameraProgress(prog));
+                    },
+                );
+                let _ = tx.send(WorkerMsg::CameraInstalled(result));
+            }
+            match BridgeClient::spawn_official_headless(&project_root) {
                 Ok(client) => {
                     let client = Arc::new(client);
                     let ping = client
@@ -161,8 +187,8 @@ impl StudioLiteApp {
                         let _ = tx.send(WorkerMsg::Error(err));
                     }
                 }
-            },
-        );
+            }
+        });
     }
 
     pub(in crate::app) fn check_engine_updates(&mut self, auto_install: bool) {
@@ -258,9 +284,111 @@ impl StudioLiteApp {
         });
     }
 
+    pub(in crate::app) fn spawn_mobile_cast_firewall_check(&mut self, force: bool) {
+        if self.mobile_cast_firewall_inflight || (!force && self.mobile_cast_firewall.is_some()) {
+            return;
+        }
+        self.mobile_cast_firewall_inflight = true;
+        self.last_mobile_cast_firewall_check = Instant::now();
+        let root = self.project_root.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        thread::spawn(move || {
+            let status = check_mobile_cast_firewall_status(&root);
+            let _ = tx.send(WorkerMsg::MobileCastFirewallChecked(status));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(in crate::app) fn spawn_mobile_cast_firewall_repair(&mut self) {
+        if self.mobile_cast_firewall_inflight {
+            return;
+        }
+        self.mobile_cast_firewall_inflight = true;
+        self.last_mobile_cast_firewall_check = Instant::now();
+        self.mobile_cast_firewall_msg = "Allowing firewall...".into();
+        let root = self.project_root.clone();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        thread::spawn(move || {
+            let res = repair_mobile_cast_firewall(&root)
+                .map(|()| check_mobile_cast_firewall_status(&root));
+            let _ = tx.send(WorkerMsg::MobileCastFirewallRepaired(res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Forces a clean tear-down (`ls_visual.Remove` -> USB `MuxConfiguration` restore) and
+    /// recreation of a Mobile Cast receiver without mutating `obs_profile.json` on disk.
+    pub(in crate::app) fn reconnect_mobile_cast_layer(&mut self, layer_id: &str) {
+        let next = self
+            .mobile_cast_reconnect_nonces
+            .get(layer_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.mobile_cast_reconnect_nonces
+            .insert(layer_id.to_string(), next);
+        if let Some(st) = self.mobile_cast_states.get_mut(layer_id) {
+            st.state = "waiting".into();
+            st.reason.clear();
+            st.message.clear();
+        }
+        self.error_banner = None;
+        self.trigger_scene_sync();
+    }
+
+    /// Restarts the headless MediaSDK bridge off the UI thread so `mDNSResponderDLL.dll` and
+    /// `acast.dll` re-bind cleanly after Windows Firewall rules are updated.
+    pub(in crate::app) fn restart_bridge_for_mobile_cast(&mut self) {
+        if self.is_live
+            || self.is_recording
+            || self.engine_download_inflight
+            || self.mobile_cast_inflight
+            || self.hub.camera_busy
+        {
+            return;
+        }
+        let old_bridge = self.bridge.take();
+        self.mediasdk_ready = false;
+        self.ttnet_ready = false;
+        self.metasec_ready = false;
+        self.scene_synced_once = false;
+        self.mobile_cast_states.clear();
+        self.busy_label = Some("Restarting receiver...".into());
+        let root = self.project_root.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            if let Some(old) = old_bridge {
+                old.shutdown();
+            }
+            Self::spawn_bridge_boot(root, tx);
+        });
+    }
+
+    pub(in crate::app) fn push_monitor_device(&self) {
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        let device_id = self.profile.monitor_device_id.clone();
+        thread::spawn(move || {
+            let _ = client.call(
+                "mediasdk.setMonitorDevice",
+                json!({ "deviceId": device_id }),
+                Duration::from_secs(4),
+            );
+        });
+    }
+
     pub(in crate::app) fn save_profile(&self) {
+        if !self.profile_read_only {
+            self.profile_saver.enqueue(&self.profile);
+        }
+    }
+
+    pub(in crate::app) fn flush_profile_save(&self) {
         if !self.profile_read_only
-            && let Err(err) = save_profile_to_disk(&self.project_root, &self.profile)
+            && let Err(err) = self.profile_saver.flush_now(&self.profile)
         {
             let _ = self
                 .tx
@@ -563,7 +691,8 @@ impl StudioLiteApp {
         {
             return;
         }
-        self.profile.switch_layout(width, height, duplicate_scene);
+        self.profile
+            .switch_layout(width, height, || next_unique_id("scene"));
         self.program_scene_idx = self.profile.active_scene_idx;
         self.scene_rename_idx = None;
         self.edit_source_layer_id = None;
@@ -895,10 +1024,20 @@ impl StudioLiteApp {
                 .as_ref()
                 .is_none_or(|(p, _)| p != &bg_path)
         {
-            self.alert_bg_cached_image = std::fs::read(&bg_path)
+            const MAX_ALERT_BG_SIDE: u32 = 1520;
+            let decoded = std::fs::read(&bg_path)
                 .ok()
+                .filter(|b| b.len() <= 32 * 1024 * 1024)
                 .and_then(|b| image::load_from_memory(&b).ok())
-                .map(|img| (bg_path.clone(), img.to_rgba8()));
+                .map(|img| {
+                    if img.width().max(img.height()) > MAX_ALERT_BG_SIDE {
+                        img.thumbnail(MAX_ALERT_BG_SIDE, MAX_ALERT_BG_SIDE)
+                            .into_rgba8()
+                    } else {
+                        img.into_rgba8()
+                    }
+                });
+            self.alert_bg_cached_image = Some((bg_path.clone(), decoded));
         } else if bg_path.is_empty() {
             self.alert_bg_cached_image = None;
         }
@@ -973,7 +1112,10 @@ impl StudioLiteApp {
 
             let has_avatar = display_item
                 .map(|it| {
-                    !it.avatar_url.is_empty() && self.avatar_raw_images.contains_key(&it.avatar_url)
+                    let canon = crate::obs_model::canonical_avatar_key(&it.avatar_url);
+                    !it.avatar_url.is_empty()
+                        && (self.avatar_raw_images.contains_key(canon)
+                            || self.avatar_raw_images.contains_key(&it.avatar_url))
                 })
                 .unwrap_or(false);
             let render_key = match display_item {
@@ -1017,7 +1159,10 @@ impl StudioLiteApp {
                     let av_img = if it.avatar_url.is_empty() {
                         None
                     } else {
-                        self.avatar_raw_images.get(&it.avatar_url)
+                        let canon = crate::obs_model::canonical_avatar_key(&it.avatar_url);
+                        self.avatar_raw_images
+                            .get(canon)
+                            .or_else(|| self.avatar_raw_images.get(&it.avatar_url))
                     };
                     let compiled_theme = compile_feed_theme_css(alert_css, light_card);
                     render_alert_box_png(
@@ -1032,7 +1177,10 @@ impl StudioLiteApp {
                             avatar: av_img,
                             theme: Some(&compiled_theme),
                             bg_override_rgba,
-                            bg_image: self.alert_bg_cached_image.as_ref().map(|(_, im)| im),
+                            bg_image: self
+                                .alert_bg_cached_image
+                                .as_ref()
+                                .and_then(|(_, im)| im.as_ref()),
                         },
                     )
                 }
@@ -1412,6 +1560,7 @@ impl StudioLiteApp {
             || self.hub.open
             || self.diagnostics.open
             || self.show_obs_import_modal
+            || self.show_scene_export_modal
             || self.engine_bootstrap_open
             || self.show_unsupported_runtime_modal
             || self.edit_source_layer_id.is_some()
@@ -1453,6 +1602,7 @@ impl StudioLiteApp {
             &mut self.hub.open,
             &mut self.diagnostics.open,
             &mut self.show_obs_import_modal,
+            &mut self.show_scene_export_modal,
             &mut self.show_add_source_modal,
             &mut self.show_add_audio_modal,
             &mut self.show_advanced_audio_modal,
@@ -1468,6 +1618,23 @@ impl StudioLiteApp {
             }
         }
         false
+    }
+
+    pub(in crate::app) fn open_scene_export_modal(&mut self, only_scene_id: Option<String>) {
+        self.scene_export_selected_ids.clear();
+        if let Some(sid) = only_scene_id {
+            self.scene_export_selected_ids.insert(sid);
+        } else {
+            for sc in &self.profile.scenes {
+                self.scene_export_selected_ids.insert(sc.id.clone());
+            }
+        }
+        // Landscape and Portrait keep independent scene lists; only bundle the opposite
+        // orientation when the user explicitly checks the box in the Export dialog.
+        self.scene_export_include_other_layout = false;
+        self.scene_export_status = None;
+        self.scene_export_busy = false;
+        self.show_scene_export_modal = true;
     }
 
     pub(in crate::app) fn open_add_source_modal(&mut self) {
@@ -1515,22 +1682,23 @@ mod tests {
         profile.active_scene_idx = 1;
         let original = profile.scenes.clone();
         assert_eq!(profile.alternate_size(), (1080, 1920));
-        profile.switch_layout(1080, 1920, duplicate_scene);
+        profile.switch_layout(1080, 1920, || next_unique_id("scene"));
         assert!(profile.is_portrait && profile.lock_orientation);
+        assert_eq!(profile.scenes.len(), 1);
+        assert!(profile.scenes[0].layers.is_empty());
         assert_ne!(profile.scenes[0].id, original[0].id);
-        profile.scenes.truncate(1);
         profile.active_scene_idx = 0;
         profile.scenes[0].name = "Phone".into();
         profile.resize_canvas(720, 1280);
         let mut profile: ObsProfile =
             serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
         assert_eq!(profile.alternate_size(), (1920, 1080));
-        profile.switch_layout(1920, 1080, duplicate_scene);
+        profile.switch_layout(1920, 1080, || next_unique_id("scene"));
         assert!(!profile.is_portrait);
         assert_eq!(profile.scenes, original);
         assert_eq!(profile.active_scene_idx, 1);
         assert_eq!(profile.alternate_size(), (720, 1280));
-        profile.switch_layout(720, 1280, duplicate_scene);
+        profile.switch_layout(720, 1280, || next_unique_id("scene"));
         assert_eq!(profile.scenes.len(), 1);
         assert_eq!(profile.scenes[0].name, "Phone");
         assert_eq!(profile.active_scene_idx, 0);
@@ -1556,6 +1724,64 @@ mod tests {
         assert_ne!(source.id, copy.id);
         assert_ne!(source.layers[1].id, copy.layers[1].id);
         assert!(!flatten_scene_layers(&[copy], 0)[0].visible);
+    }
+
+    #[test]
+    fn duplicate_scene_regenerates_filter_ids_and_clears_browser_image_path() {
+        let mut browser = ObsLayer {
+            id: "browser_1".into(),
+            kind: LayerKind::Browser,
+            image_path: "C:\\old\\latest.png".into(),
+            ..ObsLayer::default()
+        };
+        browser.filters.push(VisualFilterConfig::new(
+            "flt_orig".into(),
+            VisualFilterKind::Sharpen,
+        ));
+        let mut source = scene("orig");
+        source.layers.push(browser);
+        let copy = duplicate_scene(&source);
+        assert!(copy.layers[0].id.starts_with("browser_"));
+        assert!(copy.layers[0].image_path.is_empty());
+        assert_ne!(copy.layers[0].filters[0].id, "flt_orig");
+    }
+
+    #[test]
+    fn switch_layout_keeps_landscape_and_portrait_scenes_completely_independent() {
+        let mut profile = ObsProfile {
+            scenes: vec![ObsScene {
+                id: "sc_landscape".into(),
+                name: "PC Gaming".into(),
+                layers: vec![ObsLayer {
+                    id: "l_game".into(),
+                    name: "Minecraft".into(),
+                    kind: LayerKind::Game,
+                    ..ObsLayer::default()
+                }],
+            }],
+            ..ObsProfile::default()
+        };
+        profile.switch_layout(1080, 1920, || "sc_portrait_fresh".into());
+        assert!(profile.is_portrait);
+        assert_eq!((profile.width, profile.height), (1080, 1920));
+        assert_eq!(profile.scenes.len(), 1);
+        assert_eq!(profile.scenes[0].id, "sc_portrait_fresh");
+        assert_eq!(profile.scenes[0].name, "Scene 1");
+        assert!(profile.scenes[0].layers.is_empty());
+
+        // Adding Mobile Cast in Portrait never leaks back into Landscape
+        profile.scenes[0].layers.push(ObsLayer {
+            id: "l_cast".into(),
+            name: "Mobile Cast".into(),
+            kind: LayerKind::MobileCast,
+            ..ObsLayer::default()
+        });
+        profile.switch_layout(1920, 1080, || "unused".into());
+        assert!(!profile.is_portrait);
+        assert_eq!(profile.scenes.len(), 1);
+        assert_eq!(profile.scenes[0].id, "sc_landscape");
+        assert_eq!(profile.scenes[0].layers.len(), 1);
+        assert_eq!(profile.scenes[0].layers[0].kind, LayerKind::Game);
     }
 
     #[test]

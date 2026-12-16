@@ -104,13 +104,22 @@ async function checkBonjour(callMediaSdk) {
   return Boolean(result.bonjourCheck);
 }
 
-async function createMobileCast(callMediaSdk, visualUniAttr, payload = {}) {
+async function createMobileCast(callMediaSdk, visualUniAttr, payload = {}, lastDestroyAt = 0) {
   const protocol = Number(payload.protocol ?? 1);
   if (!Number.isInteger(protocol) || protocol < 0 || protocol > 3) {
     throw new Error('Select an iOS or Android screen casting mode in Properties.');
   }
   if (protocol === 1 && !await checkBonjour(callMediaSdk)) {
     throw new Error('AirPlay requires Bonjour. Open Mobile Cast Properties for the Apple download, then restart Studio Lite.');
+  }
+  // When a wired USB CastMate receiver (protocol 2 or 3) was just stopped, wait ~950ms for iOS/Android
+  // USB MuxConfiguration restore (5 -> 4) to settle before opening a new session; starting sooner
+  // triggers qcast Fast_PlugIn_And_Fast_StopService (13030052) or Protocol_TimeOut (13030018).
+  if ((protocol === 2 || protocol === 3) && Number(lastDestroyAt) > 0) {
+    const elapsed = Date.now() - Number(lastDestroyAt);
+    if (elapsed >= 0 && elapsed < 950) {
+      await new Promise((resolve) => setTimeout(resolve, 950 - elapsed));
+    }
   }
   // Use the official empty bytecast_config default, not forced server/USB flags.
   const optionConfigs = [{ castmateOptionType: 15, optionConfig: '{}' }];
@@ -121,7 +130,12 @@ async function createMobileCast(callMediaSdk, visualUniAttr, payload = {}) {
     });
   }
   const volume = Number(payload.volume);
-  const monitorType = Number(payload.monitorType);
+  const mtRaw = Number(payload.monitorType);
+  // Default to AUDIO_MONITOR_ALL (3 = Stream + PC): iOS/Android screen casting routes phone
+  // speaker audio into PC, so muting local monitor by default leaves the user with no sound.
+  // Users can pick a dedicated Monitoring Device (e.g. physical headphones instead of Voicemeeter)
+  // or switch between Stream+PC / PC Only / Stream Only in Audio Mixer or Properties.
+  const monitorType = Number.isInteger(mtRaw) && mtRaw >= 1 && mtRaw <= 3 ? mtRaw : 3;
   return callMediaSdk('ls_bytelink.Create', {
     visualUniAttr,
     createParam: {
@@ -130,13 +144,16 @@ async function createMobileCast(callMediaSdk, visualUniAttr, payload = {}) {
       format: 3, // PIXEL_FORMAT_NV12
       bufferType: 1, // AV_BUFFER_MEMORY
       latency: 100,
+      colorConfig: { colorSpace: 1, colorRange: 1 }, // COLOR_SPACE_BT709 (1), VIDEO_RANGE_PARTIAL (1)
       optionConfigs,
       audioTrack: 1,
       audioSetting: {
         volume: Number.isFinite(volume) ? Math.max(0, Math.min(2, volume)) : 1,
         mute: Boolean(payload.muted),
         syncOffset: 0,
-        monitorType: Number.isInteger(monitorType) ? monitorType : 3,
+        downMixMono: false,
+        balanceing: 0.5,
+        monitorType,
       },
     },
   });

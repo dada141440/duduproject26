@@ -9,11 +9,7 @@ pub(super) struct ExtensionHub {
     pub wishes_pending: bool,
     pub mobile_pending: bool,
     pub camera_active: bool,
-    pub camera_pending: bool,
     pub camera_busy: bool,
-    pub camera_fraction: f32,
-    pub camera_message: String,
-    camera_cancel: Arc<AtomicBool>,
     pub wishes_busy: bool,
     pub message: String,
     pub restart: bool,
@@ -77,7 +73,6 @@ impl StudioLiteApp {
         match kind {
             LayerKind::ViewerWishes => self.hub.wishes_active,
             LayerKind::MobileCast => self.mobile_cast_installed,
-            LayerKind::Camera => self.hub.camera_active,
             _ => true,
         }
     }
@@ -87,26 +82,6 @@ impl StudioLiteApp {
         let mut layers = flatten_scene_layers(&self.profile.scenes, idx);
         layers.retain(|layer| self.source_available(layer.kind));
         layers
-    }
-
-    fn start_camera_download(&mut self, ctx: &egui::Context) {
-        self.hub.camera_busy = true;
-        self.hub.camera_message.clear();
-        self.hub.camera_fraction = 0.0;
-        self.hub.camera_cancel.store(false, Ordering::SeqCst);
-        let cancel = self.hub.camera_cancel.clone();
-        let root = self.project_root.clone();
-        let tx = self.tx.clone();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let result =
-                studio_core::engine_updater::install_camera_support(&root, &cancel, |prog| {
-                    let _ = tx.send(WorkerMsg::CameraProgress(prog));
-                    ctx.request_repaint();
-                });
-            let _ = tx.send(WorkerMsg::CameraInstalled(result));
-            ctx.request_repaint();
-        });
     }
 
     fn start_wishes_download(&mut self, ctx: &egui::Context) {
@@ -198,42 +173,6 @@ impl StudioLiteApp {
                 );
                 addon_card(
                     ui,
-                    "Camera Support",
-                    "Use a webcam or USB video capture device as a source.",
-                    self.hub.camera_active,
-                    self.hub.camera_pending,
-                    |ui| {
-                        if self.hub.camera_busy {
-                            ui.add(
-                                egui::ProgressBar::new(self.hub.camera_fraction.clamp(0.0, 1.0))
-                                    .show_percentage(),
-                            );
-                            if ui.button("Cancel").clicked() {
-                                self.hub.camera_cancel.store(true, Ordering::SeqCst);
-                            }
-                        } else if !self.hub.camera_active {
-                            if !self.engine_standalone {
-                                ui.small(
-                                    "Install the standalone engine first in Settings > Stream.",
-                                );
-                            } else if ui
-                                .add_enabled(
-                                    idle && !self.mobile_cast_inflight,
-                                    egui::Button::new("Download Camera Support")
-                                        .fill(OBS_BLUE_SELECTED),
-                                )
-                                .clicked()
-                            {
-                                self.start_camera_download(ctx);
-                            }
-                            if !self.hub.camera_message.is_empty() {
-                                ui.small(&self.hub.camera_message);
-                            }
-                        }
-                    },
-                );
-                addon_card(
-                    ui,
                     "Mobile Casting",
                     "Share an iPhone or Android screen over USB or Wi-Fi.",
                     self.mobile_cast_installed,
@@ -298,9 +237,7 @@ impl StudioLiteApp {
                     ui.small("Finish streaming, recording or device setup before making changes.");
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if (self.hub.mobile_pending
-                        || self.hub.wishes_pending
-                        || self.hub.camera_pending)
+                    if (self.hub.mobile_pending || self.hub.wishes_pending)
                         && ui
                             .add_enabled(
                                 idle && !self.mobile_cast_inflight

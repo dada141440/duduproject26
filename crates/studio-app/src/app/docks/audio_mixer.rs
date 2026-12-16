@@ -423,15 +423,15 @@ impl StudioLiteApp {
                         });
                     }
 
-                    // Dedicated Audio Mixer strip for any Mobile Cast (iOS / Android) source in the active scene
+                    // Dedicated Audio Mixer strip for Mobile Cast and Media sources in the active scene
                     let active_scene_idx = self
                         .profile
                         .active_scene_idx
                         .min(self.profile.scenes.len().saturating_sub(1));
-                    let mut updated_mobile_audio: Option<(String, f32, bool, u8)> = None;
+                    let mut updated_visual_audio: Option<(String, f32, bool, u8)> = None;
                     if let Some(scene) = self.profile.scenes.get_mut(active_scene_idx) {
                         for layer in &mut scene.layers {
-                            if layer.kind != LayerKind::MobileCast {
+                            if !matches!(layer.kind, LayerKind::MobileCast | LayerKind::Media) {
                                 continue;
                             }
                             if rendered_any {
@@ -446,21 +446,32 @@ impl StudioLiteApp {
                                 ui.add_space(4.0);
                             }
                             rendered_any = true;
-                            let mut vol = layer
-                                .payload
-                                .get("volume")
-                                .and_then(Value::as_f64)
-                                .unwrap_or(1.0) as f32;
-                            let mut muted = layer
-                                .payload
-                                .get("muted")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
+                            let is_media = layer.kind == LayerKind::Media;
+                            let mut vol = if is_media {
+                                layer.media_volume
+                            } else {
+                                layer
+                                    .payload
+                                    .get("volume")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(1.0) as f32
+                            };
+                            let mut muted = if is_media {
+                                layer.media_muted
+                            } else {
+                                layer
+                                    .payload
+                                    .get("muted")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                            };
+                            let default_mon = if is_media { 1_u8 } else { 3_u8 };
                             let mut mon = layer
                                 .payload
                                 .get("monitorType")
                                 .and_then(Value::as_u64)
-                                .unwrap_or(3) as u8;
+                                .map(|v| v.clamp(1, 3) as u8)
+                                .unwrap_or(default_mon);
                             let mut changed = false;
 
                             ui.vertical(|ui| {
@@ -482,13 +493,13 @@ impl StudioLiteApp {
                                     if ui
                                         .small_button(mon_lbl)
                                         .on_hover_text(
-                                            "Click to switch Mobile Cast audio monitoring",
+                                            "Audio monitoring: Stream+PC, PC Only (avoids echo if Desktop Audio captures your monitoring output), or Stream Only",
                                         )
                                         .clicked()
                                     {
                                         mon = match mon {
-                                            3 => 1,
-                                            1 => 2,
+                                            3 => 2,
+                                            2 => 1,
                                             _ => 3,
                                         };
                                         changed = true;
@@ -529,16 +540,23 @@ impl StudioLiteApp {
                             });
 
                             if changed {
+                                if is_media {
+                                    layer.media_volume = vol;
+                                    layer.media_muted = muted;
+                                }
+                                if !layer.payload.is_object() {
+                                    layer.payload = json!({});
+                                }
                                 if let Some(obj) = layer.payload.as_object_mut() {
                                     obj.insert("volume".into(), json!(vol));
                                     obj.insert("muted".into(), json!(muted));
                                     obj.insert("monitorType".into(), json!(mon));
                                 }
-                                updated_mobile_audio = Some((layer.id.clone(), vol, muted, mon));
+                                updated_visual_audio = Some((layer.id.clone(), vol, muted, mon));
                             }
                         }
                     }
-                    if let Some((lid, vol, muted, mon)) = updated_mobile_audio {
+                    if let Some((lid, vol, muted, mon)) = updated_visual_audio {
                         if let Some(client) = self.bridge.clone() {
                             thread::spawn(move || {
                                 let _ = client.call(

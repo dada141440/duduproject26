@@ -104,8 +104,12 @@ impl Artwork<'_> {
         if !ui.is_rect_visible(rect) {
             return;
         }
+        let canon = crate::obs_model::canonical_avatar_key(&g.icon);
         if self.enabled
-            && let Some(tex) = self.textures.get(&g.icon)
+            && let Some(tex) = self
+                .textures
+                .get(canon)
+                .or_else(|| self.textures.get(&g.icon))
         {
             ui.painter().image(
                 tex.id(),
@@ -116,6 +120,7 @@ impl Artwork<'_> {
         } else {
             if self.enabled
                 && !g.icon.is_empty()
+                && !self.pending.contains(canon)
                 && !self.pending.contains(&g.icon)
                 && !self.missing.contains(&g.icon)
             {
