@@ -140,14 +140,75 @@ impl Artwork<'_> {
     }
 }
 
-fn primary(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+const INCOMPLETE_REWARD_HINT: &str = "Fill in each gift reward or click Select template";
+const DISABLED_REWARD_HOVER: &str = "Fill in each gift reward or click Select template first";
+const STARTER_FALLBACK_ACTIONS: [&str; 6] = [
+    "Finger Dance",
+    "Freestyle",
+    "Dance with chat",
+    "Sing a song",
+    "Shoutout",
+    "Viewer choice",
+];
+
+fn has_filled_wish_actions(rows: &[ViewerWish]) -> bool {
+    rows.iter().any(|r| !r.action.trim().is_empty())
+}
+
+fn starter_template_index(game: bool) -> usize {
+    if game { 4 } else { 1 }
+}
+
+fn wish_incomplete_hint(rows: &[ViewerWish]) -> Option<&'static str> {
+    if valid_wishes(rows) {
+        return None;
+    }
+    if !(2..=6).contains(&rows.len()) {
+        return Some("Add 2–6 gifts or click Select template");
+    }
+    if rows.iter().any(|r| r.gift.trim().is_empty()) {
+        return Some("Enter a gift name or ID for each row");
+    }
+    if rows.iter().any(|r| r.action.trim().is_empty()) {
+        return Some(INCOMPLETE_REWARD_HINT);
+    }
+    Some("Choose different gifts for each row")
+}
+
+fn wish_disabled_hover_text(
+    rows: &[ViewerWish],
+    is_live: bool,
+    for_start_now: bool,
+) -> &'static str {
+    if !valid_wishes(rows) {
+        if !(2..=6).contains(&rows.len()) {
+            return "Add 2–6 gifts or click Select template first";
+        }
+        if rows.iter().any(|r| r.gift.trim().is_empty()) {
+            return "Enter a gift name or ID for each row first";
+        }
+        if rows.iter().any(|r| r.action.trim().is_empty()) {
+            return DISABLED_REWARD_HOVER;
+        }
+        return "Choose different gifts for each row first";
+    }
+    if for_start_now && !is_live {
+        return "Go LIVE first, or click Add source";
+    }
+    DISABLED_REWARD_HOVER
+}
+
+fn primary_btn(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
             .fill(PINK)
             .min_size(Vec2::new(92.0, 30.0)),
     )
-    .clicked()
+}
+
+fn primary(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    primary_btn(ui, label, enabled).clicked()
 }
 
 fn preview(
@@ -506,7 +567,7 @@ impl WishEditor {
                                 });
                             }
                             if primary(ui, "Apply", true) {
-                                if self.rows.is_empty() {
+                                if !has_filled_wish_actions(&self.rows) {
                                     self.apply(i);
                                 } else {
                                     self.page = Page::Replace(i);
@@ -533,16 +594,51 @@ impl WishEditor {
         self.page = Page::Settings;
     }
 
-    fn settings(&mut self, ui: &mut egui::Ui, portrait: bool, art: &mut Artwork<'_>) {
-        if ui
-            .add_sized(
-                [ui.available_width(), 32.0],
-                egui::Button::new("Select template").fill(TILE),
-            )
-            .clicked()
+    fn apply_starter(&mut self) {
+        let preset_idx = starter_template_index(self.game);
+        if (2..=6).contains(&self.rows.len())
+            && has_filled_wish_actions(&self.rows)
+            && self.rows.iter().any(|r| r.action.trim().is_empty())
         {
-            self.page = Page::Templates;
+            for (i, row) in self.rows.iter_mut().enumerate() {
+                if row.action.trim().is_empty() {
+                    row.action =
+                        STARTER_FALLBACK_ACTIONS[i % STARTER_FALLBACK_ACTIONS.len()].into();
+                }
+            }
+            if valid_wishes(&self.rows) {
+                self.page = Page::Settings;
+                return;
+            }
         }
+        self.apply(preset_idx);
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui, portrait: bool, art: &mut Artwork<'_>) {
+        ui.horizontal(|ui| {
+            let total_w = ui.available_width();
+            let quick_w = 112.0_f32;
+            let select_w = (total_w - quick_w - ui.spacing().item_spacing.x).max(140.0);
+            if ui
+                .add_sized(
+                    [select_w, 32.0],
+                    egui::Button::new("Select template").fill(TILE),
+                )
+                .clicked()
+            {
+                self.page = Page::Templates;
+            }
+            if ui
+                .add_sized(
+                    [quick_w, 32.0],
+                    egui::Button::new("Quick starter").fill(TILE),
+                )
+                .on_hover_text("Fill starter gifts and rewards")
+                .clicked()
+            {
+                self.apply_starter();
+            }
+        });
         ui.horizontal(|ui| {
             ui.strong(format!("Viewer Wishes ({})", self.rows.len()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -614,13 +710,40 @@ impl WishEditor {
                                     Some(i)
                                 };
                             }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut row.action)
-                                    .desired_width((ui.available_width() - 88.0).max(90.0))
-                                    .hint_text("Enter LIVE content type")
-                                    .char_limit(32)
-                                    .margin(Margin::symmetric(8, 6)),
+                            let amber_idle = Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    STATE_AMBER.r(),
+                                    STATE_AMBER.g(),
+                                    STATE_AMBER.b(),
+                                    165,
+                                ),
                             );
+                            let action_blank = row.action.trim().is_empty();
+                            let edit_resp = ui
+                                .scope(|ui| {
+                                    if action_blank {
+                                        ui.visuals_mut().widgets.inactive.bg_stroke = amber_idle;
+                                        ui.visuals_mut().widgets.hovered.bg_stroke =
+                                            Stroke::new(1.2_f32, STATE_AMBER);
+                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut row.action)
+                                            .desired_width((ui.available_width() - 88.0).max(90.0))
+                                            .hint_text("Enter gift reward")
+                                            .char_limit(32)
+                                            .margin(Margin::symmetric(8, 6)),
+                                    )
+                                })
+                                .inner;
+                            if action_blank && !edit_resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    edit_resp.rect,
+                                    CornerRadius::same(5),
+                                    amber_idle,
+                                    StrokeKind::Inside,
+                                );
+                            }
                             if ui.small_button("−").on_hover_text("Remove").clicked() {
                                 remove = Some(i);
                             }
@@ -644,13 +767,41 @@ impl WishEditor {
                             }
                         });
                         if row.gift.is_empty() || self.editing == Some(i) {
+                            let amber_gift = Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    STATE_AMBER.r(),
+                                    STATE_AMBER.g(),
+                                    STATE_AMBER.b(),
+                                    165,
+                                ),
+                            );
+                            let gift_blank = row.gift.trim().is_empty();
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut row.gift)
-                                        .desired_width(116.0)
-                                        .hint_text("Gift or ID")
-                                        .char_limit(48),
-                                );
+                                let gift_resp = ui
+                                    .scope(|ui| {
+                                        if gift_blank {
+                                            ui.visuals_mut().widgets.inactive.bg_stroke =
+                                                amber_gift;
+                                            ui.visuals_mut().widgets.hovered.bg_stroke =
+                                                Stroke::new(1.2_f32, STATE_AMBER);
+                                        }
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut row.gift)
+                                                .desired_width(116.0)
+                                                .hint_text("Gift or ID")
+                                                .char_limit(48),
+                                        )
+                                    })
+                                    .inner;
+                                if gift_blank && !gift_resp.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        gift_resp.rect,
+                                        CornerRadius::same(5),
+                                        amber_gift,
+                                        StrokeKind::Inside,
+                                    );
+                                }
                                 ui.add(
                                     egui::TextEdit::singleline(&mut row.icon)
                                         .desired_width(178.0)
@@ -851,12 +1002,8 @@ impl StudioLiteApp {
                     });
                 ui.separator();
                 let valid = valid_wishes(&editor.rows);
-                if !valid {
-                    ui.label(
-                        RichText::new("Choose 2–6 different Gifts and enter content for each one.")
-                            .size(11.5)
-                            .color(TEXT_SECONDARY),
-                    );
+                if let Some(hint) = wish_incomplete_hint(&editor.rows) {
+                    ui.label(RichText::new(hint).size(11.5).color(TEXT_MUTED));
                 } else if !self.is_live {
                     ui.label(
                         RichText::new("Save the overlay now. Go LIVE to start counting Gifts.")
@@ -868,12 +1015,18 @@ impl StudioLiteApp {
                     if round.is_some() {
                         stop = primary(ui, "Stop & reset", true);
                     } else {
-                        start = primary(ui, "Start now", valid && self.is_live);
+                        let start_tip = wish_disabled_hover_text(&editor.rows, self.is_live, true);
+                        let save_tip = wish_disabled_hover_text(&editor.rows, self.is_live, false);
+                        start = primary_btn(ui, "Start now", valid && self.is_live)
+                            .on_disabled_hover_text(start_tip)
+                            .clicked();
                         save = ui
                             .add_enabled(
                                 valid,
-                                egui::Button::new(if adding { "Add source" } else { "Save" }),
+                                egui::Button::new(if adding { "Add source" } else { "Save" })
+                                    .min_size(Vec2::new(88.0, 30.0)),
                             )
+                            .on_disabled_hover_text(save_tip)
                             .clicked()
                             || start;
                     }
@@ -963,5 +1116,113 @@ impl StudioLiteApp {
             self.edit_source_layer_id = None;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_default_rows_report_clear_hint_and_disabled_hover_reason() {
+        let rows: Vec<ViewerWish> = ["Finger Heart", "Paper Crane", "Corgi"]
+            .map(|gift| ViewerWish {
+                gift: gift.into(),
+                ..Default::default()
+            })
+            .into();
+        assert!(!valid_wishes(&rows));
+        assert!(!has_filled_wish_actions(&rows));
+        assert_eq!(
+            wish_incomplete_hint(&rows),
+            Some("Fill in each gift reward or click Select template")
+        );
+        assert_eq!(
+            wish_disabled_hover_text(&rows, false, false),
+            "Fill in each gift reward or click Select template first"
+        );
+        assert_eq!(
+            wish_disabled_hover_text(&rows, true, true),
+            "Fill in each gift reward or click Select template first"
+        );
+
+        let too_few = vec![ViewerWish {
+            gift: "Rose".into(),
+            action: "Dance".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            wish_incomplete_hint(&too_few),
+            Some("Add 2–6 gifts or click Select template")
+        );
+
+        let dup = vec![
+            ViewerWish {
+                gift: "Rose".into(),
+                action: "Dance".into(),
+                ..Default::default()
+            },
+            ViewerWish {
+                gift: "5655".into(),
+                action: "Sing".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            wish_incomplete_hint(&dup),
+            Some("Choose different gifts for each row")
+        );
+    }
+
+    #[test]
+    fn quick_starter_and_all_templates_produce_valid_wishes_in_one_click() {
+        for (i, _) in TEMPLATES.iter().enumerate() {
+            let mut ed = WishEditor::default();
+            ed.apply(i);
+            assert!(
+                valid_wishes(&ed.rows),
+                "template #{i} should produce valid wishes"
+            );
+            assert!(has_filled_wish_actions(&ed.rows));
+            assert_eq!(wish_incomplete_hint(&ed.rows), None);
+        }
+
+        // Fresh default rows -> one-click starter fills complete valid preset
+        let mut ed = WishEditor {
+            rows: ["Finger Heart", "Paper Crane", "Corgi"]
+                .map(|gift| ViewerWish {
+                    gift: gift.into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        };
+        ed.apply_starter();
+        assert!(valid_wishes(&ed.rows));
+        assert_eq!(
+            wish_disabled_hover_text(&ed.rows, false, true),
+            "Go LIVE first, or click Add source"
+        );
+
+        // Partially filled custom gifts -> preserves user's custom action while filling blanks
+        let mut partial = WishEditor {
+            rows: vec![
+                ViewerWish {
+                    gift: "Rose".into(),
+                    action: "Custom dance".into(),
+                    ..Default::default()
+                },
+                ViewerWish {
+                    gift: "Corgi".into(),
+                    action: String::new(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        partial.apply_starter();
+        assert!(valid_wishes(&partial.rows));
+        assert_eq!(partial.rows[0].action, "Custom dance");
+        assert!(!partial.rows[1].action.trim().is_empty());
     }
 }

@@ -84,6 +84,7 @@ const {
   resolveLiveCameraDevice,
   describeCameraCreateFailure,
   buildCameraCreateParam,
+  shouldRestartMediaOnActive,
   buildFavCreateParam,
   buildRecordStreamConfig,
   buildCanvasTransitionFilterPayload,
@@ -1337,6 +1338,9 @@ function visualTypeForKind(kind) {
     case 'color':
     case 'text':
     case 'slideshow':
+    case 'alert_box':
+    case 'viewer_wishes':
+    case 'stream_alert':
     case 'browser':
       return 5; // VISUAL_IMAGE
     case 'camera':
@@ -2120,7 +2124,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       sourceHeight: hasVideo ? size.y : Number(layer.sourceHeight) || canvasH,
     };
     const uniAttr = buildVisualUniAttrForEntry(media, layer, canvasW, canvasH, fps);
-    const { visualId } = await callMediaSdk('ls_fav.Create', {
+    const { visualId, sourceId } = await callMediaSdk('ls_fav.Create', {
       visualUniAttr: uniAttr,
       createParam,
     });
@@ -2128,9 +2132,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       throw new Error('MediaSDK could not decode this file. Check the format or turn off Hardware Decoding.');
     }
     if (state.lastRenderDeviceId) {
-      await applyMonitorDeviceToVisualAudio(visualId, state.lastRenderDeviceId);
+      await applyMonitorDeviceToVisualAudio(sourceId || visualId, state.lastRenderDeviceId);
     }
-    return { ...media, visualId, uniAttr };
+    return { ...media, visualId, sourceId: sourceId || undefined, uniAttr };
   }
 
   if (
@@ -2138,7 +2142,9 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     kind === 'color' ||
     kind === 'text' ||
     kind === 'slideshow' ||
-    kind === 'alert_box'
+    kind === 'alert_box' ||
+    kind === 'viewer_wishes' ||
+    kind === 'stream_alert'
   ) {
     const filePath = String(layer.imagePath || payload.path || '');
     if (!filePath || !fs.existsSync(filePath)) {
@@ -2453,9 +2459,15 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
     await flushAllDeferredTransitionScenes();
     const oldCanvas = String(state.activeCanvasId);
     const wasLayoutScene = state.usingLayoutScene;
-    const hasLiveBytelink =
+    const hasLiveClonable =
       wasLayoutScene &&
-      [...state.visualLayerMap.values()].some((e) => e && e.backend === 'ls_bytelink');
+      [...state.visualLayerMap.values()].some(
+        (e) =>
+          e &&
+          (e.backend === 'ls_bytelink' ||
+            ((e.backend === 'ls_fav' || e.backend === 'ls_media' || e.kind === 'media') &&
+              !shouldRestartMediaOnActive(e.layer)))
+      );
     state.pendingTransitionCleanups.set(oldCanvas, {
       canvasId: state.activeCanvasId,
       sceneId: wasLayoutScene ? state.activeSceneId : null,
@@ -2463,9 +2475,9 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
       visualEntries: new Map(state.visualLayerMap),
       filterId: state.activeCanvasTransitionFilterId,
     });
-    if (hasLiveBytelink) {
-      // Keep the outgoing layout canvas alive briefly until syncObsScene clones the active
-      // Bytelink visual onto the new orientation canvas, preserving USB/AirPlay session refcount.
+    if (hasLiveClonable) {
+      // Keep the outgoing layout canvas alive briefly until syncObsScene clones active
+      // Bytelink / Media visuals onto the new orientation canvas, preserving session refcount.
       state.deferredModeSwitchCanvasId = oldCanvas;
     } else {
       state.deferredModeSwitchCanvasId = null;
@@ -2603,6 +2615,14 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
       activeSourceIds.add(String(cur.sourceId));
     }
   }
+  const otherPendingSourceIds = new Set();
+  for (const pending of state.pendingTransitionCleanups.values()) {
+    for (const [, pEntry] of pending?.visualEntries || []) {
+      if (pEntry && pEntry.sourceId) {
+        otherPendingSourceIds.add(String(pEntry.sourceId));
+      }
+    }
+  }
   const detachVisualIds = [];
   const removeVisualIds = [];
   for (const [clientId, vEntry] of entry.visualEntries || []) {
@@ -2610,7 +2630,10 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
       (vEntry.clonedToVisualId && activeVisualIdSet.has(String(vEntry.clonedToVisualId))) ||
         (vEntry.sourceId && activeSourceIds.has(String(vEntry.sourceId)))
     );
-    if (vEntry.backend === 'ls_bytelink' && !sharedWithActive) {
+    const sharedWithOtherPending = Boolean(
+      vEntry.sourceId && otherPendingSourceIds.has(String(vEntry.sourceId))
+    );
+    if (vEntry.backend === 'ls_bytelink' && !sharedWithActive && !sharedWithOtherPending) {
       state.lastBytelinkDestroyAt = Date.now();
       state.lastMobileCastStatus = null;
     }
@@ -2627,11 +2650,15 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
     });
     state.visualRuntimeState.delete(vEntry.visualId);
     if (vEntry.visualId) {
+      state.rawAudioPeaks.delete(String(vEntry.visualId));
       detachVisualIds.push(vEntry.visualId);
-      // Once a CloneVisual target is attached to the new canvas, BytelinkVisualSource holds
-      // both [oldVisualId, targetVisualId], so removing oldVisualId frees the old layer wrapper
-      // without dropping the shared Bytelink source refcount to zero.
+      // Once a CloneVisual target is attached to the new canvas, BytelinkVisualSource / FAVVisualSource
+      // holds both [oldVisualId, targetVisualId], so removing oldVisualId frees the old layer wrapper
+      // without dropping the shared source refcount to zero.
       removeVisualIds.push(vEntry.visualId);
+    }
+    if (vEntry.sourceId && !sharedWithActive && !sharedWithOtherPending) {
+      state.rawAudioPeaks.delete(String(vEntry.sourceId));
     }
   }
   if (detachVisualIds.length > 0 && entry.canvasId) {
@@ -3271,6 +3298,18 @@ async function gracefulShutdown() {
     debugBridgeCatch('shutdown.finishRoom', err)
   );
   destroyAllBrowserSources();
+  if (state.appealWindows instanceof Set) {
+    for (const win of Array.from(state.appealWindows)) {
+      try {
+        if (win && (typeof win.isDestroyed !== 'function' || !win.isDestroyed())) {
+          win.destroy();
+        }
+      } catch {
+        // Best-effort cleanup of open appeal windows on shutdown.
+      }
+    }
+    state.appealWindows.clear();
+  }
   if (state.avatarDecoderWin && !state.avatarDecoderWin.isDestroyed()) {
     try {
       state.avatarDecoderWin.destroy();

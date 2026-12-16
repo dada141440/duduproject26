@@ -1230,11 +1230,20 @@ function buildCameraCreateParam(layer = {}, formats = [], resolvedDevice = null)
   };
 }
 
+function shouldRestartMediaOnActive(layer) {
+  if (!layer || typeof layer !== 'object') return false;
+  const payload = layer.payload && typeof layer.payload === 'object' ? layer.payload : null;
+  return (
+    layer.mediaRestartOnActive === true ||
+    Boolean(payload && (payload.restartOnActive === true || payload.mediaRestartOnActive === true))
+  );
+}
+
 function buildFavCreateParam(layer = {}) {
   const filePath = String(layer.mediaPath || layer.payload?.path || layer.imagePath || '').trim();
   const loop = layer.mediaLoop !== false;
   const hardDecode = layer.mediaHardDecode !== false;
-  const restart = Boolean(layer.mediaRestartOnActive);
+  const restart = shouldRestartMediaOnActive(layer);
   const volume = clampFinite(layer.mediaVolume !== undefined ? layer.mediaVolume : 1, 0, 2, 1);
   const mute = Boolean(layer.mediaMuted);
   const mtRaw = Number(layer.payload?.monitorType);
@@ -1636,6 +1645,7 @@ module.exports = {
   describeChromiumCameraError,
   CAMERA_RESIZE_PREFIX,
   buildCameraCaptureHtml,
+  shouldRestartMediaOnActive,
   buildFavCreateParam,
   buildCanvasTransitionFilterPayload,
   layoutCanvasId,

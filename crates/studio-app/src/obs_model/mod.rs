@@ -1319,19 +1319,32 @@ mod tests {
         assert!(eco_live.drop_preview_buffers);
         assert!(eco_live.preview_paused_by_eco);
 
-        // A fullscreen game in the foreground hands the GPU back: offline the preview pauses
-        // like minimize (with a 1s repaint to recover on alt-tab), live only the editor
-        // preview copy is throttled while the encoder keeps its cadence.
+        // A fullscreen game in the foreground with Eco mode OFF throttles offline preview to
+        // 500ms without dropping buffers; with Eco mode ON it pauses and drops buffers.
         let game_offline = compute_runtime_cadence(RuntimePowerInput {
             fullscreen_game_foreground: true,
             focused: false,
             ..base
         });
-        assert_eq!(game_offline.preview_interval_ms, None);
-        assert_eq!(game_offline.peaks_interval_ms, None);
-        assert_eq!(game_offline.repaint_interval_ms, Some(1000));
-        assert!(!game_offline.allow_mediasdk_snapshot);
-        assert!(game_offline.drop_preview_buffers);
+        assert_eq!(game_offline.preview_interval_ms, Some(500));
+        assert_eq!(game_offline.peaks_interval_ms, Some(500));
+        assert_eq!(game_offline.repaint_interval_ms, Some(500));
+        assert!(game_offline.allow_mediasdk_snapshot);
+        assert!(!game_offline.drop_preview_buffers);
+        assert!(!game_offline.preview_paused_by_eco);
+
+        let game_offline_eco = compute_runtime_cadence(RuntimePowerInput {
+            fullscreen_game_foreground: true,
+            focused: false,
+            eco_mode: true,
+            ..base
+        });
+        assert_eq!(game_offline_eco.preview_interval_ms, None);
+        assert_eq!(game_offline_eco.peaks_interval_ms, None);
+        assert_eq!(game_offline_eco.repaint_interval_ms, Some(1000));
+        assert!(!game_offline_eco.allow_mediasdk_snapshot);
+        assert!(game_offline_eco.drop_preview_buffers);
+        assert!(game_offline_eco.preview_paused_by_eco);
 
         let game_live = compute_runtime_cadence(RuntimePowerInput {
             fullscreen_game_foreground: true,

@@ -2,6 +2,63 @@
 
 const visuals = require('../runtime/visual_sources.js');
 const capture = require('../runtime/audio_capture.js');
+const ipcBrowser = require('../protocol/ipc_browser.js');
+const sceneVisual = require('../protocol/scene_visual.js');
+
+function resolveImageLayerPath(layer) {
+  if (!layer || typeof layer !== 'object') return '';
+  const payload = layer.payload && typeof layer.payload === 'object' ? layer.payload : null;
+  return String(layer.imagePath || (payload && payload.path) || '').trim();
+}
+
+function readImageFileStat(fsMod, filePath) {
+  if (!filePath || !fsMod || typeof fsMod.statSync !== 'function') return null;
+  try {
+    const st = fsMod.statSync(filePath);
+    if (!st || (typeof st.isFile === 'function' && !st.isFile())) return null;
+    return {
+      mtimeMs: Number(st.mtimeMs) || 0,
+      size: Number(st.size) || 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function didImageStatChange(prevStat, nextStat) {
+  if (!nextStat) return false;
+  if (!prevStat) return true;
+  return prevStat.mtimeMs !== nextStat.mtimeMs || prevStat.size !== nextStat.size;
+}
+
+function buildLayerFilterSignature(filters) {
+  return JSON.stringify(Array.isArray(filters) ? filters : []);
+}
+
+function isMediaVisualEntry(entry) {
+  return Boolean(
+    entry &&
+      (entry.backend === 'ls_fav' || entry.backend === 'ls_media' || entry.kind === 'media')
+  );
+}
+
+function isSourceIdReferencedInState(stateObj, sourceId) {
+  const target = String(sourceId || '').trim();
+  if (!target || target === '0' || !stateObj) return false;
+  if (stateObj.visualLayerMap) {
+    for (const cur of stateObj.visualLayerMap.values()) {
+      if (cur && String(cur.sourceId || '') === target) return true;
+    }
+  }
+  if (stateObj.pendingTransitionCleanups) {
+    for (const pending of stateObj.pendingTransitionCleanups.values()) {
+      for (const [, vEntry] of pending?.visualEntries || []) {
+        if (vEntry && String(vEntry.sourceId || '') === target) return true;
+      }
+    }
+  }
+  return false;
+}
 
 module.exports = function createSceneRpcHandlers(ctx) {
   const {
@@ -318,6 +375,11 @@ module.exports = function createSceneRpcHandlers(ctx) {
     const discardIncomingScene = async () => {
       if (!pendingSceneSwitchTransition) return;
       const { outgoing } = pendingSceneSwitchTransition;
+      for (const [, vEntry] of outgoing.visualEntries || []) {
+        if (vEntry && vEntry.clonedToVisualId) {
+          vEntry.clonedToVisualId = null;
+        }
+      }
       const failed = String(state.activeCanvasId);
       state.pendingTransitionCleanups.set(failed, {
         sceneId: state.activeSceneId, canvasId: state.activeCanvasId,
@@ -340,6 +402,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
 
     // 1. Remove layers no longer in the active scene (only when updating the same canvas in-place)
     const toRemoveVisuals = [];
+    const removedSourceIds = [];
     for (const [clientId, entry] of state.visualLayerMap.entries()) {
       if (!desiredIds.has(clientId)) {
         if (entry.backend === 'ls_bytelink') {
@@ -352,7 +415,20 @@ module.exports = function createSceneRpcHandlers(ctx) {
         toRemoveVisuals.push(entry.visualId);
         destroyBrowserSource(clientId, { deleteFiles: entry.kind === 'browser' });
         state.visualRuntimeState.delete(entry.visualId);
+        if (state.rawAudioPeaks && entry.visualId) {
+          state.rawAudioPeaks.delete(String(entry.visualId));
+        }
+        if (entry.sourceId) {
+          removedSourceIds.push(String(entry.sourceId));
+        }
         state.visualLayerMap.delete(clientId);
+      }
+    }
+    if (state.rawAudioPeaks && removedSourceIds.length > 0) {
+      for (const sid of removedSourceIds) {
+        if (!isSourceIdReferencedInState(state, sid)) {
+          state.rawAudioPeaks.delete(sid);
+        }
       }
     }
     if (toRemoveVisuals.length > 0 && state.activeCanvasId) {
@@ -434,6 +510,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     // 2. Create or update each layer in Z-order (bottom to top)
     const orderedVisualIds = [];
     const newlyAddedVisuals = [];
+    const claimedCloneOriginVisualIds = new Set();
     const sourceFailures = new Map();
     const sourceFailed = (layer, err) => {
       sourceFailures.set(String(layer.id), new Error(`${layer.name || layer.kind}: ${err.message || err}`));
@@ -452,7 +529,60 @@ module.exports = function createSceneRpcHandlers(ctx) {
       const reopened = existing && target?.matchedLive &&
         (String(existing.windowParam?.hwnd) !== String(target.windowParam.hwnd) ||
          String(existing.windowParam?.pid) !== String(target.windowParam.pid));
+
+      const isImageKind = ipcBrowser.isImageBackedLayerKind(normKind);
+      const resolvedImagePath = isImageKind ? resolveImageLayerPath(layer) : '';
+      const nextImageStat = resolvedImagePath ? readImageFileStat(fs, resolvedImagePath) : null;
+      const canReloadImageInPlace = Boolean(
+        existing &&
+          existing.backend === 'ls_image' &&
+          existing.kind !== 'browser' &&
+          existing.kind === normKind &&
+          isImageKind &&
+          existing.visualId &&
+          existing.sourceId &&
+          existing.sourceId !== '0' &&
+          resolvedImagePath &&
+          buildLayerFilterSignature(existing.layer && existing.layer.filters) ===
+            buildLayerFilterSignature(layer.filters) &&
+          !unavailable &&
+          !reopened
+      );
+      const imageChangedOnDisk =
+        canReloadImageInPlace &&
+        existing.signature === sig &&
+        didImageStatChange(existing.imageStat, nextImageStat);
+
+      if (existing && canReloadImageInPlace && (existing.signature !== sig || imageChangedOnDisk)) {
+        try {
+          if (
+            !nextImageStat &&
+            fs &&
+            typeof fs.existsSync === 'function' &&
+            !fs.existsSync(resolvedImagePath)
+          ) {
+            throw new Error(`Image file not found: ${resolvedImagePath}`);
+          }
+          // Swap the image source in-place via replaceImageSource (CreateSource + UpdateLayerSource +
+          // DestorySource) rather than ls_image.SetFile, which MediaSDK 1.41.2 acknowledges even when
+          // MediaSourceResetFile skips/fails on overwritten same-path PNGs (text_<id>.png, color_<id>.png).
+          await visuals.replaceImageSource(callMediaSdk, existing, resolvedImagePath);
+          existing.signature = sig;
+          existing.imageStat = readImageFileStat(fs, resolvedImagePath) || nextImageStat;
+          if (Number(layer.sourceWidth) > 0) {
+            existing.sourceWidth = Number(layer.sourceWidth);
+          }
+          if (Number(layer.sourceHeight) > 0) {
+            existing.sourceHeight = Number(layer.sourceHeight);
+          }
+        } catch {
+          // Force clean destroy + recreate fallback below when in-place reload fails.
+          existing.signature = '';
+        }
+      }
+
       if (existing && (existing.signature !== sig || unavailable || reopened)) {
+        const oldSourceId = existing.sourceId ? String(existing.sourceId) : '';
         if (existing.backend === 'ls_bytelink') {
           state.lastBytelinkDestroyAt = Date.now();
           state.lastMobileCastStatus = null;
@@ -473,7 +603,13 @@ module.exports = function createSceneRpcHandlers(ctx) {
         });
         destroyBrowserSource(clientId);
         state.visualRuntimeState.delete(existing.visualId);
+        if (state.rawAudioPeaks && existing.visualId) {
+          state.rawAudioPeaks.delete(String(existing.visualId));
+        }
         state.visualLayerMap.delete(clientId);
+        if (state.rawAudioPeaks && oldSourceId && !isSourceIdReferencedInState(state, oldSourceId)) {
+          state.rawAudioPeaks.delete(oldSourceId);
+        }
         existing = null;
       }
 
@@ -570,6 +706,71 @@ module.exports = function createSceneRpcHandlers(ctx) {
             if (!created && state.deferredModeSwitchCanvasId) {
               await flushDeferredModeSwitch();
             }
+          } else if (
+            normKind === 'media' &&
+            state.usingLayoutScene &&
+            !sceneVisual.shouldRestartMediaOnActive(layer)
+          ) {
+            let reusableMedia = null;
+            const searchPools = [];
+            if (pendingSceneSwitchTransition?.outgoing?.visualEntries) {
+              searchPools.push(pendingSceneSwitchTransition.outgoing.visualEntries);
+            }
+            if (state.pendingTransitionCleanups) {
+              for (const pending of state.pendingTransitionCleanups.values()) {
+                if (pending?.visualEntries) searchPools.push(pending.visualEntries);
+              }
+            }
+            for (const pool of searchPools) {
+              for (const [, cand] of pool) {
+                if (
+                  isMediaVisualEntry(cand) &&
+                  cand.signature === sig &&
+                  cand.visualId &&
+                  !sceneVisual.shouldRestartMediaOnActive(cand.layer) &&
+                  !claimedCloneOriginVisualIds.has(String(cand.visualId))
+                ) {
+                  reusableMedia = cand;
+                  break;
+                }
+              }
+              if (reusableMedia) break;
+            }
+            if (reusableMedia) {
+              const cloneAttr = buildVisualUniAttrForEntry(
+                { ...reusableMedia, layer },
+                layer,
+                width,
+                height,
+                fps
+              );
+              const cloned = await callMediaSdk('ls_layout.CloneVisual', {
+                originVisualId: reusableMedia.visualId,
+                visualUniAttr: cloneAttr,
+              }).catch(() => null);
+              const clonedVid =
+                cloned && cloned.targetVisualId ? String(cloned.targetVisualId).trim() : '';
+              if (clonedVid && clonedVid !== '0') {
+                claimedCloneOriginVisualIds.add(String(reusableMedia.visualId));
+                reusableMedia.clonedToVisualId = clonedVid;
+                created = {
+                  visualId: clonedVid,
+                  sourceId: reusableMedia.sourceId,
+                  audioOnly: reusableMedia.audioOnly,
+                  effectiveType: Number(reusableMedia.effectiveType) || 4,
+                  backend: reusableMedia.backend || 'ls_fav',
+                  method: reusableMedia.method || 'media',
+                  windowParam: null,
+                  matchedLive: true,
+                  appliedMonitorType: reusableMedia.appliedMonitorType,
+                  sourceWidth:
+                    Number(reusableMedia.sourceWidth) || Number(layer.sourceWidth) || width,
+                  sourceHeight:
+                    Number(reusableMedia.sourceHeight) || Number(layer.sourceHeight) || height,
+                  uniAttr: cloneAttr,
+                };
+              }
+            }
           }
           if (!created) {
             created = await createVisualForLayer(layer, width, height, fps, target ? { target } : liveSources);
@@ -583,6 +784,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
               effectiveType: created.effectiveType,
               backend: created.backend,
               monitorType: created.monitorType,
+              appliedMonitorType: created.appliedMonitorType,
               method: created.method || normKind,
               windowParam: created.windowParam,
               matchedLive: created.matchedLive,
@@ -590,6 +792,10 @@ module.exports = function createSceneRpcHandlers(ctx) {
               lastCropFrameKey: '',
               customUniAttrApplied: false,
               filterMap: new Map(),
+              imageStat:
+                created.backend === 'ls_image' && resolvedImagePath
+                  ? nextImageStat || readImageFileStat(fs, resolvedImagePath)
+                  : null,
               sourceWidth:
                 Number(created.sourceWidth) ||
                 Number(created.windowParam && created.windowParam.windowSize && created.windowParam.windowSize.x) ||
@@ -1073,11 +1279,12 @@ module.exports = function createSceneRpcHandlers(ctx) {
     }
     if (entry.backend !== 'ls_image' || entry.kind === 'browser') return { updated: false };
     await visuals.replaceImageSource(callMediaSdk, entry, filePath);
+    entry.imageStat = readImageFileStat(fs, filePath);
     if (entry.layer) {
       entry.layer.imagePath = filePath;
       if (entry.kind === 'alert_box') {
         entry.layer.sourceKey = filePath;
-        entry.layer.payload = { path: filePath };
+        entry.layer.payload = { ...(entry.layer.payload || {}), path: filePath };
       }
       entry.signature = buildSceneLayerSignature(entry.layer);
     }

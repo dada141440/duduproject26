@@ -31,6 +31,66 @@ pub enum AddSourceChoice {
     Audio(AudioChannelKind),
 }
 
+pub fn source_add_menu_label(choice: AddSourceChoice) -> &'static str {
+    match choice {
+        AddSourceChoice::Layer(LayerKind::Camera) => "Camera / Capture Card",
+        AddSourceChoice::Layer(LayerKind::MobileCast) => "Mobile Cast (USB / AirPlay)",
+        AddSourceChoice::Layer(k) => k.obs_name(),
+        AddSourceChoice::Audio(AudioChannelKind::Mic) => "Audio Input Capture (Microphone)",
+        AddSourceChoice::Audio(AudioChannelKind::Speaker) => "Audio Output Capture (Desktop)",
+        AddSourceChoice::Audio(AudioChannelKind::App) => "App Audio Capture",
+    }
+}
+
+fn source_add_menu_keywords(choice: AddSourceChoice) -> &'static [&'static str] {
+    match choice {
+        AddSourceChoice::Layer(LayerKind::Camera) => &[
+            "capture", "card", "hdmi", "elgato", "webcam", "camera", "video",
+        ],
+        AddSourceChoice::Layer(LayerKind::MobileCast) => &[
+            "usb",
+            "mirror",
+            "mirroring",
+            "iphone",
+            "ios",
+            "android",
+            "airplay",
+            "phone",
+            "hp",
+            "cast",
+            "casting",
+            "mobile",
+        ],
+        _ => &[],
+    }
+}
+
+pub fn source_add_menu_visible(
+    choice: AddSourceChoice,
+    available: impl Fn(LayerKind) -> bool,
+) -> bool {
+    match choice {
+        AddSourceChoice::Layer(LayerKind::MobileCast) => true,
+        AddSourceChoice::Layer(kind) => available(kind),
+        AddSourceChoice::Audio(_) => true,
+    }
+}
+
+pub fn source_add_menu_matches(choice: AddSourceChoice, section: &str, query: &str) -> bool {
+    let filter = query.trim().to_ascii_lowercase();
+    if filter.is_empty() {
+        return true;
+    }
+    let label = source_add_menu_label(choice).to_ascii_lowercase();
+    let section_lower = section.to_ascii_lowercase();
+    let keywords = source_add_menu_keywords(choice);
+    filter.split_whitespace().all(|token| {
+        label.contains(token)
+            || section_lower.contains(token)
+            || keywords.iter().any(|kw| kw.contains(token))
+    })
+}
+
 pub fn sources_add_popup_menu(
     ui: &mut egui::Ui,
     available: impl Fn(LayerKind) -> bool,
@@ -78,7 +138,7 @@ pub fn sources_add_popup_menu(
     if last + 1 < frame {
         query.clear();
     }
-    ui.set_width(258.0);
+    ui.set_width(272.0);
     ui.spacing_mut().item_spacing.y = 1.0;
     ui.add(
         egui::TextEdit::singleline(&mut query)
@@ -95,25 +155,17 @@ pub fn sources_add_popup_menu(
             for &(section, items) in GROUPS {
                 let mut header = false;
                 for &choice in items {
-                    if let Layer(kind) = choice
-                        && !available(kind)
-                    {
+                    if !source_add_menu_visible(choice, &available) {
                         continue;
                     }
-                    let (icon, label) = match choice {
-                        Layer(k) => (ObsIcon::for_layer(k), k.obs_name()),
-                        Audio(AudioChannelKind::Mic) => {
-                            (ObsIcon::Mic, "Audio Input Capture (Microphone)")
-                        }
-                        Audio(AudioChannelKind::Speaker) => {
-                            (ObsIcon::SpeakerOn, "Audio Output Capture (Desktop)")
-                        }
-                        Audio(AudioChannelKind::App) => (ObsIcon::AppAudio, "App Audio Capture"),
+                    let icon = match choice {
+                        Layer(k) => ObsIcon::for_layer(k),
+                        Audio(AudioChannelKind::Mic) => ObsIcon::Mic,
+                        Audio(AudioChannelKind::Speaker) => ObsIcon::SpeakerOn,
+                        Audio(AudioChannelKind::App) => ObsIcon::AppAudio,
                     };
-                    if !filter.is_empty()
-                        && !label.to_ascii_lowercase().contains(&filter)
-                        && !section.to_ascii_lowercase().contains(&filter)
-                    {
+                    let label = source_add_menu_label(choice);
+                    if !source_add_menu_matches(choice, section, &filter) {
                         continue;
                     }
                     if !header {
@@ -127,9 +179,12 @@ pub fn sources_add_popup_menu(
                         header = true;
                         any = true;
                     }
+                    let needs_install =
+                        matches!(choice, Layer(MobileCast)) && !available(MobileCast);
                     let (r, resp) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
-                    if resp.hovered() || resp.has_focus() {
+                    let highlighted = resp.hovered() || resp.has_focus();
+                    if highlighted {
                         ui.painter()
                             .rect_filled(r, CornerRadius::same(3), OBS_BLUE_SELECTED);
                     }
@@ -150,6 +205,54 @@ pub fn sources_add_popup_menu(
                         FontId::proportional(12.5),
                         fg,
                     );
+                    if needs_install {
+                        let pill_fg = if highlighted {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(172, 204, 255)
+                        };
+                        let galley = ui.painter().layout_no_wrap(
+                            "Install".to_string(),
+                            FontId::proportional(10.0),
+                            pill_fg,
+                        );
+                        let pill_w = galley.size().x + 12.0;
+                        let pill_rect = Rect::from_center_size(
+                            Pos2::new(r.right() - pill_w * 0.5 - 6.0, r.center().y),
+                            Vec2::new(pill_w, 16.0),
+                        );
+                        let (pill_bg, pill_border) = if highlighted {
+                            (
+                                Color32::from_rgba_unmultiplied(15, 23, 42, 170),
+                                Color32::from_rgba_unmultiplied(214, 230, 255, 185),
+                            )
+                        } else {
+                            (
+                                Color32::from_rgb(28, 39, 60),
+                                Color32::from_rgb(66, 98, 156),
+                            )
+                        };
+                        ui.painter().rect(
+                            pill_rect,
+                            CornerRadius::same(8),
+                            pill_bg,
+                            Stroke::new(1.0_f32, pill_border),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            Pos2::new(
+                                pill_rect.center().x - galley.size().x * 0.5,
+                                pill_rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            pill_fg,
+                        );
+                    }
+                    let resp = if needs_install {
+                        resp.on_hover_text("Install in Extension Hub")
+                    } else {
+                        resp
+                    };
                     if resp.clicked() {
                         picked = Some(choice);
                         ui.close_menu();
@@ -175,7 +278,7 @@ pub fn audio_dots_menu_items(
     hidden_count: usize,
     vertical_layout: bool,
 ) -> Option<AudioMenuAction> {
-    ui.set_min_width(188.0);
+    ui.set_min_width(218.0);
     let mut picked = None;
 
     let item = |ui: &mut egui::Ui, label: &str, enabled: bool, checked: Option<bool>| -> bool {
@@ -218,10 +321,10 @@ pub fn audio_dots_menu_items(
         picked = Some(AudioMenuAction::ToggleVerticalLayout);
     }
     ui.separator();
-    if item(ui, "Filters", true, None) {
+    if item(ui, "Filters (Noise Suppression)", true, None) {
         picked = Some(AudioMenuAction::OpenFilters);
     }
-    if item(ui, "Properties", true, None) {
+    if item(ui, "Properties (Select Device)", true, None) {
         picked = Some(AudioMenuAction::OpenProperties);
     }
     if item(ui, "Advanced Audio Properties", true, None) {
@@ -583,4 +686,136 @@ pub fn obs_vertical_fader(
         StrokeKind::Outside,
     );
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_and_mobile_cast_labels_visibility_and_search_aliases() {
+        let cam = AddSourceChoice::Layer(LayerKind::Camera);
+        let cast = AddSourceChoice::Layer(LayerKind::MobileCast);
+        let wishes = AddSourceChoice::Layer(LayerKind::ViewerWishes);
+
+        assert_eq!(source_add_menu_label(cam), "Camera / Capture Card");
+        assert_eq!(source_add_menu_label(cast), "Mobile Cast (USB / AirPlay)");
+
+        assert!(source_add_menu_visible(cast, |_| false));
+        assert!(!source_add_menu_visible(wishes, |_| false));
+        assert!(source_add_menu_visible(wishes, |_| true));
+
+        for q in [
+            "capture",
+            "card",
+            "hdmi",
+            "elgato",
+            "webcam",
+            "camera",
+            "ELGATO HDMI",
+        ] {
+            assert!(
+                source_add_menu_matches(cam, "CAPTURE", q),
+                "Camera / Capture Card should match query `{q}`"
+            );
+        }
+
+        for q in [
+            "usb",
+            "mirror",
+            "iphone",
+            "android",
+            "airplay",
+            "phone",
+            "hp",
+            "cast",
+            "usb hp",
+            "iphone mirror",
+        ] {
+            assert!(
+                source_add_menu_matches(cast, "CAPTURE", q),
+                "Mobile Cast should match query `{q}`"
+            );
+        }
+
+        assert!(!source_add_menu_matches(cam, "CAPTURE", "nonexistent_xyz"));
+    }
+
+    #[test]
+    fn popup_renders_install_pill_when_mobile_cast_unavailable_and_audio_menu_labels_fit() {
+        let ctx = egui::Context::default();
+        let mut saw_mobile_cast = false;
+        let mut saw_install_pill = false;
+        let mut saw_camera_card = false;
+        let mut saw_filters_noise = false;
+        let mut saw_props_device = false;
+
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = sources_add_popup_menu(ui, |k| {
+                    !matches!(k, LayerKind::MobileCast | LayerKind::ViewerWishes)
+                });
+                let ch = ObsAudioChannel::default();
+                let _ = audio_dots_menu_items(ui, &ch, false, 0, false);
+            });
+        });
+
+        fn walk_shapes(
+            shape: &egui::Shape,
+            saw_mobile_cast: &mut bool,
+            saw_install_pill: &mut bool,
+            saw_camera_card: &mut bool,
+            saw_filters_noise: &mut bool,
+            saw_props_device: &mut bool,
+        ) {
+            match shape {
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk_shapes(
+                            s,
+                            saw_mobile_cast,
+                            saw_install_pill,
+                            saw_camera_card,
+                            saw_filters_noise,
+                            saw_props_device,
+                        );
+                    }
+                }
+                egui::Shape::Text(t) => {
+                    let txt = t.galley.text();
+                    if txt == "Mobile Cast (USB / AirPlay)" {
+                        *saw_mobile_cast = true;
+                    } else if txt == "Install" {
+                        *saw_install_pill = true;
+                    } else if txt == "Camera / Capture Card" {
+                        *saw_camera_card = true;
+                    } else if txt == "Filters (Noise Suppression)" {
+                        assert_eq!(t.galley.rows.len(), 1, "Filters label must not wrap");
+                        *saw_filters_noise = true;
+                    } else if txt == "Properties (Select Device)" {
+                        assert_eq!(t.galley.rows.len(), 1, "Properties label must not wrap");
+                        *saw_props_device = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for clipped in &out.shapes {
+            walk_shapes(
+                &clipped.shape,
+                &mut saw_mobile_cast,
+                &mut saw_install_pill,
+                &mut saw_camera_card,
+                &mut saw_filters_noise,
+                &mut saw_props_device,
+            );
+        }
+
+        assert!(saw_camera_card);
+        assert!(saw_mobile_cast);
+        assert!(saw_install_pill);
+        assert!(saw_filters_noise);
+        assert!(saw_props_device);
+    }
 }

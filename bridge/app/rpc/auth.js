@@ -1,5 +1,7 @@
 'use strict';
 
+const ipcBrowser = require('../protocol/ipc_browser.js');
+
 module.exports = function createAuthRpcHandlers(ctx) {
   const {
     BrowserWindow,
@@ -243,6 +245,76 @@ module.exports = function createAuthRpcHandlers(ctx) {
       });
       win.loadURL('https://www.tiktok.com/login');
     });
+  },
+
+  'auth.openAppealPage': async (params = {}) => {
+    const targetUrl = ipcBrowser.resolveTikTokAppealUrl(params && params.url);
+    const defSession = session && session.defaultSession ? session.defaultSession : undefined;
+    if (defSession && typeof defSession.setPermissionRequestHandler === 'function') {
+      defSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+    }
+    if (defSession && typeof defSession.setPermissionCheckHandler === 'function') {
+      defSession.setPermissionCheckHandler(() => false);
+    }
+    if (typeof syncSessionCookiesAcrossDomains === 'function') {
+      await syncSessionCookiesAcrossDomains().catch(() => {});
+    }
+
+    const win = new BrowserWindow({
+      show: true,
+      width: 1080,
+      height: 760,
+      autoHideMenuBar: true,
+      title: 'TikTok LIVE Center — Appeal',
+      webPreferences: {
+        session: defSession,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    });
+
+    if (state && typeof state === 'object') {
+      if (!(state.appealWindows instanceof Set)) {
+        state.appealWindows = new Set();
+      }
+      state.appealWindows.add(win);
+    }
+
+    if (typeof win.on === 'function') {
+      win.on('closed', () => {
+        if (state && state.appealWindows instanceof Set) {
+          state.appealWindows.delete(win);
+        }
+      });
+    }
+
+    if (win.webContents) {
+      if (typeof win.webContents.setWindowOpenHandler === 'function') {
+        win.webContents.setWindowOpenHandler(({ url: popupUrl } = {}) => {
+          if (ipcBrowser.isAllowedBrowserNavigationUrl(popupUrl)) {
+            if (typeof win.isDestroyed !== 'function' || !win.isDestroyed()) {
+              Promise.resolve(win.loadURL(popupUrl)).catch(() => {});
+            }
+          }
+          return { action: 'deny' };
+        });
+      }
+      if (typeof win.webContents.on === 'function') {
+        const guardNavigation = (event, navUrl) => {
+          if (!ipcBrowser.isAllowedBrowserNavigationUrl(navUrl)) {
+            if (event && typeof event.preventDefault === 'function') {
+              event.preventDefault();
+            }
+          }
+        };
+        win.webContents.on('will-navigate', guardNavigation);
+        win.webContents.on('will-redirect', guardNavigation);
+      }
+    }
+
+    Promise.resolve(win.loadURL(targetUrl)).catch(() => {});
+    return { ok: true, url: targetUrl };
   },
 
   };

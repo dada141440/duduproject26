@@ -561,3 +561,120 @@ test('im.fetchAvatar decodes AVIF/WebP via offscreen Chromium canvas fallback an
   assert.equal(warnings[0].data.url, 'https://p16-sign-sg.tiktokcdn.com/avt/fail.avif');
   assert.ok(!warnings[0].data.url.includes('topsecret'));
 });
+
+test('hostNotice extracts validated *.tiktok.com appealUrl and isViolation across Perception, Control, PunishEvent, and Notice messages', () => {
+  const {
+    extractTikTokAppealUrl,
+    hostNotice,
+  } = require('../app/protocol_core.js');
+  const codec = createWebcastImCodec();
+
+  // Direct, deep-link encoded, and JSON-escaped TikTok appeal URLs are extracted; non-TikTok & asset URLs are rejected
+  assert.equal(
+    extractTikTokAppealUrl('Appeal at https://livecenter.tiktok.com/appeal?punish_id=881.'),
+    'https://livecenter.tiktok.com/appeal?punish_id=881'
+  );
+  assert.equal(
+    extractTikTokAppealUrl(
+      'sslocal://webview?url=https%3A%2F%2Flivecenter.tiktok.com%2Fproducer%2Fviolation%3Fid%3D77'
+    ),
+    'https://livecenter.tiktok.com/producer/violation?id=77'
+  );
+  assert.equal(
+    extractTikTokAppealUrl('{"detail_url":"https:\\/\\/www.tiktok.com\\/falcon\\/appeal"}'),
+    'https://www.tiktok.com/falcon/appeal'
+  );
+  assert.equal(extractTikTokAppealUrl('https://evil-tiktok.com/appeal'), '');
+  assert.equal(extractTikTokAppealUrl('http://livecenter.tiktok.com/appeal'), '');
+  assert.equal(extractTikTokAppealUrl('https://www.tiktok.com/static/icon.png'), '');
+
+  // 1) WebcastPerceptionMessage with extra protobuf string field carrying appeal link + punish_id
+  const Perception = codec.root.lookupType('webcast.im.PerceptionMessage');
+  const baseBytes = Buffer.from(
+    Perception.encode({
+      common: { msg_id: '501', room_id: '42' },
+      dialog: {
+        title: { key: 't_viol', default_pattern: 'LIVE restricted' },
+        sub_title: { key: 'b_viol', default_pattern: 'Community Guidelines notice' },
+      },
+      punish_info: { punish_id: '9981', punish_type: 'ban_live', punish_reason: 'secret_code' },
+    }).finish()
+  );
+  // Append an unknown protobuf string field (field 15, wire type 2) containing a livecenter appeal URL
+  const appealStrBuf = Buffer.from(
+    'https://livecenter.tiktok.com/appeal/detail?punish_id=9981',
+    'utf8'
+  );
+  const rawWithExtraField = Buffer.concat([
+    baseBytes,
+    Buffer.from([(15 << 3) | 2, appealStrBuf.length]),
+    appealStrBuf,
+  ]);
+
+  const normPerception = codec.normalizeImMessages([
+    { method: 'WebcastPerceptionMessage', msg_id: '501', payload: rawWithExtraField },
+  ]);
+  assert.equal(normPerception.events.length, 1);
+  assert.equal(normPerception.events[0].kind, 'hostNotice');
+  assert.equal(normPerception.events[0].roomId, '42');
+  assert.equal(normPerception.events[0].punishId, '9981');
+  assert.equal(normPerception.events[0].title, 'LIVE restricted');
+  assert.equal(
+    normPerception.events[0].appealUrl,
+    'https://livecenter.tiktok.com/appeal/detail?punish_id=9981'
+  );
+  assert.equal(normPerception.events[0].isViolation, true);
+  assert.equal(JSON.stringify(normPerception).includes('secret_code'), false);
+
+  // 2) WebcastControlMessage stream suspend/cut action with violation tips emits violation hostNotice
+  const Control = codec.root.lookupType('webcast.im.ControlMessage');
+  const ctrlBytes = Control.encode({
+    common: { msg_id: '502', room_id: '42' },
+    action: '3',
+    tips: 'Your LIVE was suspended due to a violation. Appeal at https://livecenter.tiktok.com/violation',
+    punish_info: { punish_id: '7712' },
+  }).finish();
+  const normCtrl = codec.normalizeImMessages([
+    { method: 'WebcastControlMessage', msg_id: '502', payload: ctrlBytes },
+  ]);
+  const ctrlNotice = normCtrl.events.find((e) => e.kind === 'hostNotice');
+  assert.ok(ctrlNotice);
+  assert.equal(ctrlNotice.punishId, '7712');
+  assert.equal(ctrlNotice.isViolation, true);
+  assert.equal(ctrlNotice.appealUrl, 'https://livecenter.tiktok.com/violation');
+
+  // 3) WebcastPunishEventMessage (JSON & protobuf Common) sets isViolation: true and extracts appealUrl
+  const punishJsonPayload = Buffer.from(
+    JSON.stringify({
+      common: { msg_id: '503', room_id: '42' },
+      punish_id: '3301',
+      title: 'Pelanggaran LIVE',
+      body: 'Siaran dibatasi sementara.',
+      appeal_url: 'https://livecenter.tiktok.com/producer/appeal?id=3301',
+    }),
+    'utf8'
+  );
+  const normPunish = codec.normalizeImMessages([
+    { method: 'WebcastPunishEventMessage', msg_id: '503', payload: punishJsonPayload },
+  ]);
+  assert.equal(normPunish.events.length, 1);
+  assert.equal(normPunish.events[0].isViolation, true);
+  assert.equal(normPunish.events[0].punishId, '3301');
+  assert.equal(
+    normPunish.events[0].appealUrl,
+    'https://livecenter.tiktok.com/producer/appeal?id=3301'
+  );
+
+  // 4) Non-violation informational NoticeMessage keeps isViolation: false and no appealUrl
+  const infoNotice = hostNotice(
+    'WebcastNoticeMessage',
+    {
+      common: { msg_id: '504', room_id: '42' },
+      title: { default_pattern: 'Weekly Creator Tip' },
+      notice_content: { default_pattern: 'Add a clear title before going LIVE.' },
+    },
+    '504'
+  );
+  assert.equal(infoNotice.isViolation, false);
+  assert.equal(infoNotice.appealUrl, undefined);
+});

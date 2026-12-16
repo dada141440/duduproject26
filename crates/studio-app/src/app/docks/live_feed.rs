@@ -717,6 +717,162 @@ fn feed_background(light: bool) -> Color32 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeedHeaderGlyph {
+    PopOut,
+    Pin,
+}
+
+fn paint_popout_glyph(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let b = rect.shrink(1.2);
+    let s = Stroke::new(1.35_f32, color);
+    let mid_x = b.min.x + b.width() * 0.52;
+    let mid_y = b.min.y + b.height() * 0.48;
+    // Box outline with open top-right corner
+    painter.line_segment(
+        [
+            Pos2::new(b.min.x, b.min.y + 2.0),
+            Pos2::new(b.min.x, b.max.y),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(b.min.x, b.max.y),
+            Pos2::new(b.max.x - 2.0, b.max.y),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(b.min.x, b.min.y + 2.0),
+            Pos2::new(mid_x, b.min.y + 2.0),
+        ],
+        s,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(b.max.x - 2.0, mid_y),
+            Pos2::new(b.max.x - 2.0, b.max.y),
+        ],
+        s,
+    );
+    // Diagonal arrow pointing out top-right
+    let tip = Pos2::new(b.max.x, b.min.y);
+    painter.line_segment([Pos2::new(b.min.x + 3.2, b.max.y - 3.2), tip], s);
+    painter.line_segment([Pos2::new(tip.x - 4.2, tip.y), tip], s);
+    painter.line_segment([Pos2::new(tip.x, tip.y + 4.2), tip], s);
+}
+
+fn paint_pin_glyph(painter: &egui::Painter, rect: Rect, color: Color32, pinned: bool) {
+    let b = rect.shrink(1.0);
+    let cx = b.center().x;
+    let s = Stroke::new(1.35_f32, color);
+    // Top cap
+    painter.line_segment(
+        [
+            Pos2::new(cx - 3.2, b.min.y + 1.0),
+            Pos2::new(cx + 3.2, b.min.y + 1.0),
+        ],
+        s,
+    );
+    // Tapered body + base flange
+    let body_top = b.min.y + 1.2;
+    let body_bot = b.min.y + b.height() * 0.58;
+    let poly = vec![
+        Pos2::new(cx - 2.1, body_top),
+        Pos2::new(cx + 2.1, body_top),
+        Pos2::new(cx + 3.6, body_bot),
+        Pos2::new(cx - 3.6, body_bot),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        poly,
+        if pinned { color } else { Color32::TRANSPARENT },
+        s,
+    ));
+    // Lower needle
+    painter.line_segment([Pos2::new(cx, body_bot), Pos2::new(cx, b.max.y)], s);
+}
+
+fn feed_header_action_pill(
+    ui: &mut egui::Ui,
+    glyph: Option<FeedHeaderGlyph>,
+    label: Option<&str>,
+    active: bool,
+    emphasize: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let font = FontId::proportional(10.5);
+    let base_fg = if active {
+        Color32::WHITE
+    } else if emphasize {
+        TEXT_PRIMARY
+    } else {
+        TEXT_SECONDARY
+    };
+    let text_galley = label.map(|txt| ui.painter().layout_no_wrap(txt.to_string(), font, base_fg));
+    let icon_w = if glyph.is_some() { 11.5 } else { 0.0 };
+    let gap = if glyph.is_some() && text_galley.is_some() {
+        4.5
+    } else {
+        0.0
+    };
+    let text_w = text_galley.as_ref().map_or(0.0, |g| g.size().x);
+    let pad_x = if text_galley.is_some() { 7.0 } else { 6.5 };
+    let total_w = (pad_x * 2.0 + icon_w + gap + text_w).ceil().max(24.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, 24.0), Sense::click());
+    let hovered = resp.hovered() || resp.has_focus();
+    let fill = if active {
+        OBS_BLUE_SELECTED
+    } else if hovered {
+        Color32::from_rgb(38, 47, 66)
+    } else {
+        BG_SURFACE
+    };
+    let stroke_col = if active {
+        OBS_BLUE_ACCENT
+    } else if hovered {
+        Color32::from_rgb(86, 108, 146)
+    } else {
+        BORDER_CONTROL
+    };
+    let fg = if active || hovered {
+        Color32::WHITE
+    } else {
+        base_fg
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0_f32, stroke_col),
+        StrokeKind::Inside,
+    );
+    let mut x = rect.min.x + pad_x;
+    if let Some(g) = glyph {
+        let ic_rect = Rect::from_center_size(
+            Pos2::new(x + icon_w * 0.5, rect.center().y),
+            Vec2::splat(11.5),
+        );
+        match g {
+            FeedHeaderGlyph::PopOut => paint_popout_glyph(ui.painter(), ic_rect, fg),
+            FeedHeaderGlyph::Pin => paint_pin_glyph(ui.painter(), ic_rect, fg, active),
+        }
+        x += icon_w + gap;
+    }
+    if let Some(txt) = label {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(txt.to_string(), FontId::proportional(10.5), fg);
+        ui.painter().galley(
+            Pos2::new(x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
+        );
+    }
+    resp.on_hover_text(tooltip)
+}
+
 impl StudioLiteApp {
     fn edit_feed_css(&mut self, ctx: &egui::Context) -> bool {
         let Some(editor) = self.feed_css_editor.as_mut() else {
@@ -895,7 +1051,9 @@ impl StudioLiteApp {
         {
             let inner_w = ui.available_width();
 
-            // Clean header row: status dot + title + compact counters + Gear Settings button
+            let mut pin_from_dock = false;
+
+            // Row 1: status dot + title on left, clearly labeled Pop Out / Pin / Gear controls on right
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let dot_col = if self.live_feed.connected {
@@ -927,23 +1085,8 @@ impl StudioLiteApp {
                         .size(12.5),
                 );
 
-                if self.profile.live_feed_settings.filter != LiveFeedFilter::All {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(28, 38, 62))
-                        .stroke(Stroke::new(1.0_f32, OBS_BLUE_ACCENT))
-                        .corner_radius(CornerRadius::same(3))
-                        .inner_margin(Margin::symmetric(5, 1))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(self.profile.live_feed_settings.filter.label())
-                                    .color(Color32::from_rgb(191, 219, 254))
-                                    .size(9.5),
-                            );
-                        });
-                }
-
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 5.0;
 
                     // Collapsible Gear Settings icon button
                     let gear_fg = if self.live_feed_settings_open {
@@ -954,7 +1097,7 @@ impl StudioLiteApp {
                     let gear_resp = icon_button(
                         ui,
                         ObsIcon::Gear,
-                        26.0,
+                        24.0,
                         gear_fg,
                         BG_SURFACE,
                         "Live Feed Settings",
@@ -979,80 +1122,43 @@ impl StudioLiteApp {
                         self.live_feed_settings_open = !self.live_feed_settings_open;
                     }
 
-                    // Pop Out (detach to separate OS window) / Dock (re-attach to main window)
+                    // Pop Out / Dock + Pin (Always on Top) + Glass (in pop-out)
                     if is_popout {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Dock").color(TEXT_PRIMARY).size(10.5),
-                                )
-                                .fill(BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
-                                .corner_radius(CornerRadius::same(4)),
-                            )
-                            .on_hover_text("Dock Live Feed back into main window")
-                            .clicked()
+                        if feed_header_action_pill(
+                            ui,
+                            None,
+                            Some("Dock"),
+                            false,
+                            true,
+                            "Dock Live Chat back into main window",
+                        )
+                        .clicked()
                         {
                             toggle_popout = true;
                         }
-                        let pin_btn = egui::Button::new(
-                            RichText::new("Pin")
-                                .color(if self.live_feed_always_on_top {
-                                    Color32::WHITE
-                                } else {
-                                    TEXT_SECONDARY
-                                })
-                                .size(10.5),
+                        let pin_lbl = (inner_w >= 235.0).then_some("Pin");
+                        if feed_header_action_pill(
+                            ui,
+                            Some(FeedHeaderGlyph::Pin),
+                            pin_lbl,
+                            self.live_feed_always_on_top,
+                            false,
+                            "Pin on top of all windows",
                         )
-                        .fill(if self.live_feed_always_on_top {
-                            OBS_BLUE_SELECTED
-                        } else {
-                            BG_SURFACE
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if self.live_feed_always_on_top {
-                                OBS_BLUE_ACCENT
-                            } else {
-                                BORDER_CONTROL
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(4));
-                        if ui
-                            .add(pin_btn)
-                            .on_hover_text("Keep Live Feed floating above other windows")
-                            .clicked()
+                        .clicked()
                         {
                             toggle_pin = true;
                         }
                         let glass_on = self.profile.live_feed_settings.popout_transparent;
-                        let glass_btn = egui::Button::new(
-                            RichText::new("Glass")
-                                .color(if glass_on {
-                                    Color32::WHITE
-                                } else {
-                                    TEXT_SECONDARY
-                                })
-                                .size(10.5),
+                        if feed_header_action_pill(
+                            ui,
+                            None,
+                            Some("Glass"),
+                            glass_on,
+                            false,
+                            "Transparent background",
                         )
-                        .fill(if glass_on {
-                            OBS_BLUE_SELECTED
-                        } else {
-                            BG_SURFACE
-                        })
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if glass_on {
-                                OBS_BLUE_ACCENT
-                            } else {
-                                BORDER_CONTROL
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(4));
-                        if ui
-                            .add(glass_btn)
-                            .on_hover_text("Transparent background")
-                            .clicked()
+                        .clicked()
                         {
                             self.profile.live_feed_settings.popout_transparent = !glass_on;
                             if self.profile.live_feed_settings.popout_transparent
@@ -1063,60 +1169,107 @@ impl StudioLiteApp {
                             }
                             settings_changed = true;
                         }
-                    } else if icon_button(
-                        ui,
-                        ObsIcon::Window,
-                        24.0,
-                        ICON_IDLE,
-                        BG_SURFACE,
-                        "Pop out Live Feed into a separate window",
-                    )
-                    .clicked()
-                    {
-                        toggle_popout = true;
+                    } else {
+                        let show_pin_label = inner_w >= 236.0;
+                        if feed_header_action_pill(
+                            ui,
+                            Some(FeedHeaderGlyph::Pin),
+                            show_pin_label.then_some("Pin"),
+                            false,
+                            false,
+                            "Pin on top of all windows",
+                        )
+                        .clicked()
+                        {
+                            pin_from_dock = true;
+                        }
+                        let show_pop_label = inner_w >= 210.0;
+                        if feed_header_action_pill(
+                            ui,
+                            Some(FeedHeaderGlyph::PopOut),
+                            show_pop_label.then_some("Pop Out"),
+                            false,
+                            true,
+                            "Pop out Live Chat (stays above games)",
+                        )
+                        .clicked()
+                        {
+                            toggle_popout = true;
+                        }
                     }
-
-                    // Diamonds counter
-                    let dia_txt = format_compact_count(self.live_feed.total_diamonds);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let (dr, dresp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                        paint_faceted_gold_diamond(ui.painter(), dr.center(), 6.0);
-                        ui.label(
-                            RichText::new(dia_txt)
-                                .color(Color32::from_rgb(252, 211, 77))
-                                .size(11.5),
-                        )
-                        .on_hover_text("Diamonds");
-                        dresp.on_hover_text("Diamonds");
-                    });
-
-                    // Likes counter
-                    let like_txt = format_compact_count(self.live_feed.total_likes);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let (hr, hresp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                        paint_faceted_gem_heart(ui.painter(), hr.center(), 5.8);
-                        ui.label(
-                            RichText::new(like_txt)
-                                .color(Color32::from_rgb(253, 164, 175))
-                                .size(11.5),
-                        )
-                        .on_hover_text("Likes");
-                        hresp.on_hover_text("Likes");
-                    });
-
-                    // Viewers counter
-                    let view_txt = format_compact_count(self.live_feed.viewer_count);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let (er, eresp) = ui.allocate_exact_size(Vec2::splat(15.5), Sense::hover());
-                        paint_icon(ui.painter(), er, ObsIcon::EyeOpen, ICON_IDLE);
-                        ui.label(RichText::new(view_txt).color(TEXT_PRIMARY).size(11.5))
-                            .on_hover_text("Viewers");
-                        eresp.on_hover_text("Viewers");
-                    });
                 });
+            });
+
+            if pin_from_dock {
+                self.profile.live_feed_settings.popout_always_on_top = true;
+                self.live_feed_always_on_top = true;
+                settings_changed = true;
+                toggle_popout = true;
+            }
+
+            ui.add_space(3.0);
+
+            // Row 2: compact Viewers / Likes / Diamonds counters + active filter pill
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+
+                // Viewers counter
+                let view_txt = format_compact_count(self.live_feed.viewer_count);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (er, eresp) = ui.allocate_exact_size(Vec2::splat(14.5), Sense::hover());
+                    paint_icon(ui.painter(), er, ObsIcon::EyeOpen, ICON_IDLE);
+                    ui.label(RichText::new(view_txt).color(TEXT_PRIMARY).size(11.0))
+                        .on_hover_text("Viewers");
+                    eresp.on_hover_text("Viewers");
+                });
+
+                // Likes counter
+                let like_txt = format_compact_count(self.live_feed.total_likes);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (hr, hresp) = ui.allocate_exact_size(Vec2::splat(14.5), Sense::hover());
+                    paint_faceted_gem_heart(ui.painter(), hr.center(), 5.4);
+                    ui.label(
+                        RichText::new(like_txt)
+                            .color(Color32::from_rgb(253, 164, 175))
+                            .size(11.0),
+                    )
+                    .on_hover_text("Likes");
+                    hresp.on_hover_text("Likes");
+                });
+
+                // Diamonds counter
+                let dia_txt = format_compact_count(self.live_feed.total_diamonds);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (dr, dresp) = ui.allocate_exact_size(Vec2::splat(14.5), Sense::hover());
+                    paint_faceted_gold_diamond(ui.painter(), dr.center(), 5.6);
+                    ui.label(
+                        RichText::new(dia_txt)
+                            .color(Color32::from_rgb(252, 211, 77))
+                            .size(11.0),
+                    )
+                    .on_hover_text("Diamonds");
+                    dresp.on_hover_text("Diamonds");
+                });
+
+                if self.profile.live_feed_settings.filter != LiveFeedFilter::All {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(28, 38, 62))
+                            .stroke(Stroke::new(1.0_f32, OBS_BLUE_ACCENT))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(self.profile.live_feed_settings.filter.label())
+                                        .color(Color32::from_rgb(191, 219, 254))
+                                        .size(9.5),
+                                );
+                            });
+                    });
+                }
             });
 
             if is_popout && self.profile.live_feed_settings.popout_transparent {
@@ -1736,5 +1889,55 @@ mod tests {
         assert_eq!(scale_alpha(255, 255), 255);
         assert!(text_contrast_shadow(Color32::WHITE, 255).is_none());
         assert!(text_contrast_shadow(Color32::WHITE, 80).is_some());
+    }
+
+    #[test]
+    fn live_feed_header_action_pills_fit_narrow_dock_without_overlapping() {
+        let ctx = egui::Context::default();
+        let mut pop_rect = Rect::NOTHING;
+        let mut pin_rect = Rect::NOTHING;
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(248.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Live Feed").strong().size(12.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let _ = icon_button(
+                            ui,
+                            ObsIcon::Gear,
+                            24.0,
+                            ICON_IDLE,
+                            BG_SURFACE,
+                            "Live Feed Settings",
+                        );
+                        pin_rect = feed_header_action_pill(
+                            ui,
+                            Some(FeedHeaderGlyph::Pin),
+                            Some("Pin"),
+                            true,
+                            false,
+                            "Pin on top of all windows",
+                        )
+                        .rect;
+                        pop_rect = feed_header_action_pill(
+                            ui,
+                            Some(FeedHeaderGlyph::PopOut),
+                            Some("Pop Out"),
+                            false,
+                            true,
+                            "Pop out Live Chat (stays above games)",
+                        )
+                        .rect;
+                    });
+                });
+            });
+        });
+        assert!(pop_rect.width() >= 50.0 && pin_rect.width() >= 36.0);
+        assert!(
+            pop_rect.max.x <= pin_rect.min.x,
+            "Pop Out and Pin buttons must not overlap at min dock width"
+        );
+        assert!(!out.shapes.is_empty());
     }
 }

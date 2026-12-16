@@ -1809,6 +1809,11 @@ pub fn snap_layer_to_guides(
     guides
 }
 
+/// OBS-style canvas handle resize rule: proportional by default, free stretch while `Shift` is held.
+pub fn canvas_resize_preserves_aspect(shift_held: bool) -> bool {
+    !shift_held
+}
+
 /// One drag frame. `raw` accumulates the unsnapped geometry so slow drags can leave a snap
 /// line; `target` receives the raw geometry and is then snapped when moving.
 pub fn apply_drag_step(
@@ -1818,15 +1823,16 @@ pub fn apply_drag_step(
     delta_canvas: Vec2,
     canvas: Vec2,
     snap_threshold: f32,
-    ctrl: bool,
+    preserve_aspect: bool,
 ) -> SnapGuides {
     let (canvas_w, canvas_h) = (canvas.x, canvas.y);
     if !target.allows_drag(handle) {
         return SnapGuides::default();
     }
     raw.locked = target.locked;
-    // Only the scratch layer carries the temporary Ctrl constraint.
-    raw.ratio_locked = target.ratio_locked || ctrl;
+    // Only the scratch layer carries the canvas aspect constraint so Shift+Drag can stretch
+    // freely without mutating the persistent `target.ratio_locked` setting.
+    raw.ratio_locked = preserve_aspect;
     apply_handle_drag(raw, handle, delta_canvas, canvas_w, canvas_h, 0.0);
     if !target.locked {
         target.x = raw.x;
@@ -2107,4 +2113,93 @@ pub fn apply_runtime_layer_resize(
         layer.crop_bottom,
     );
     (true, new_geom != prev_geom)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_canvas_drag_step_preserves_aspect_across_corners_and_edges() {
+        let canvas = Vec2::new(1920.0, 1080.0);
+        for (handle, delta) in [
+            (DragHandle::BottomRight, Vec2::new(160.0, 10.0)),
+            (DragHandle::TopLeft, Vec2::new(-160.0, -20.0)),
+            (DragHandle::TopRight, Vec2::new(160.0, -30.0)),
+            (DragHandle::BottomLeft, Vec2::new(-160.0, 25.0)),
+            (DragHandle::Left, Vec2::new(-160.0, 0.0)),
+            (DragHandle::Right, Vec2::new(160.0, 0.0)),
+            (DragHandle::Top, Vec2::new(0.0, -90.0)),
+            (DragHandle::Bottom, Vec2::new(0.0, 90.0)),
+        ] {
+            let mut target = ObsLayer {
+                kind: LayerKind::Monitor,
+                x: 200.0,
+                y: 150.0,
+                width: 640.0,
+                height: 360.0,
+                ratio_locked: false,
+                ..ObsLayer::default()
+            };
+            let mut raw = target.clone();
+            apply_drag_step(
+                &mut raw,
+                &mut target,
+                handle,
+                delta,
+                canvas,
+                12.0,
+                canvas_resize_preserves_aspect(false),
+            );
+            assert!(
+                (target.width / target.height - 16.0 / 9.0).abs() < 1e-4,
+                "handle {handle:?} distorted aspect to {}x{}",
+                target.width,
+                target.height
+            );
+            assert_eq!((target.width, target.height), (800.0, 450.0));
+            assert!(!target.ratio_locked);
+        }
+    }
+
+    #[test]
+    fn shift_canvas_drag_step_stretches_freely_even_when_layer_ratio_locked() {
+        let canvas = Vec2::new(1920.0, 1080.0);
+        let mut cam = ObsLayer {
+            kind: LayerKind::Camera,
+            x: 100.0,
+            y: 80.0,
+            width: 480.0,
+            height: 270.0,
+            ratio_locked: true,
+            ..ObsLayer::default()
+        };
+        let mut raw = cam.clone();
+        apply_drag_step(
+            &mut raw,
+            &mut cam,
+            DragHandle::Right,
+            Vec2::new(120.0, 0.0),
+            canvas,
+            12.0,
+            canvas_resize_preserves_aspect(true),
+        );
+        assert_eq!((cam.width, cam.height), (600.0, 270.0));
+        assert!(cam.ratio_locked);
+
+        apply_drag_step(
+            &mut raw,
+            &mut cam,
+            DragHandle::TopLeft,
+            Vec2::new(-40.0, 30.0),
+            canvas,
+            12.0,
+            canvas_resize_preserves_aspect(true),
+        );
+        assert_eq!(
+            (cam.x, cam.y, cam.width, cam.height),
+            (60.0, 110.0, 640.0, 240.0)
+        );
+        assert!(cam.ratio_locked);
+    }
 }

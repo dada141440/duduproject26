@@ -92,6 +92,85 @@ fn resize_snapshots(
     }
 }
 
+fn bump_generated_asset_payload(payload: &mut Value, path: &str) -> u64 {
+    let next_rev = payload
+        .get("assetRev")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(1);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("path".into(), Value::String(path.to_owned()));
+        obj.insert("assetRev".into(), json!(next_rev));
+    } else {
+        *payload = json!({
+            "path": path,
+            "assetRev": next_rev,
+        });
+    }
+    next_rev
+}
+
+fn apply_generated_color_asset(layer: &mut ObsLayer, path: &str, rw: u32, rh: u32) -> u64 {
+    layer.image_path = path.to_owned();
+    layer.source_key = path.to_owned();
+    let rev = bump_generated_asset_payload(&mut layer.payload, path);
+    layer.source_width = rw as f32;
+    layer.source_height = rh as f32;
+    rev
+}
+
+fn apply_generated_text_asset(
+    layer: &mut ObsLayer,
+    path: &str,
+    rw: u32,
+    rh: u32,
+    resize: bool,
+) -> u64 {
+    let old_sw = layer.source_width;
+    let old_sh = layer.source_height;
+    let new_sw = rw as f32;
+    let new_sh = rh as f32;
+
+    layer.image_path = path.to_owned();
+    layer.source_key = path.to_owned();
+    let rev = bump_generated_asset_payload(&mut layer.payload, path);
+    layer.source_width = new_sw;
+    layer.source_height = new_sh;
+
+    if resize && !layer.locked {
+        if layer.ratio_locked {
+            let scale = if old_sh.is_finite()
+                && layer.height.is_finite()
+                && old_sh > 1.0
+                && layer.height > 1.0
+            {
+                (layer.height / old_sh).clamp(0.05, 32.0)
+            } else if old_sw.is_finite()
+                && layer.width.is_finite()
+                && old_sw > 1.0
+                && layer.width > 1.0
+            {
+                (layer.width / old_sw).clamp(0.05, 32.0)
+            } else {
+                1.0
+            };
+            let min_dim = layer.kind.min_display_size();
+            let min_scale = if new_sw > 0.0 && new_sh > 0.0 {
+                min_dim / new_sw.min(new_sh)
+            } else {
+                1.0
+            };
+            let eff_scale = scale.max(min_scale);
+            layer.width = (new_sw * eff_scale).max(min_dim);
+            layer.height = (new_sh * eff_scale).max(min_dim);
+        } else {
+            layer.width = new_sw;
+            layer.height = new_sh;
+        }
+    }
+    rev
+}
+
 impl StudioLiteApp {
     /// Reads `.runtime/resources/app/package.json` (and optional `bridge.ready` version) and
     /// verifies it against `SUPPORTED_RUNTIME_VERSIONS`. Opens a clear dialog and blocks
@@ -839,22 +918,18 @@ impl StudioLiteApp {
         else {
             return false;
         };
-        match layer.kind {
+        let old_image_path = layer.image_path.clone();
+        let updated_path = match layer.kind {
             LayerKind::Color => {
                 let w = layer.source_width.round().clamp(16.0, 1920.0) as u32;
                 let h = layer.source_height.round().clamp(16.0, 1920.0) as u32;
-                if let Ok((path, rw, rh)) =
-                    render_color_source_png(&gen_dir, &layer.id, layer.color_rgba, w, h)
-                {
-                    let p_str = path.to_string_lossy().into_owned();
-                    layer.image_path = p_str.clone();
-                    layer.source_key = p_str.clone();
-                    layer.payload = json!({ "path": p_str });
-                    layer.source_width = rw as f32;
-                    layer.source_height = rh as f32;
-                    self.preview_worker.invalidate_image(&p_str);
-                    return true;
-                }
+                render_color_source_png(&gen_dir, &layer.id, layer.color_rgba, w, h)
+                    .ok()
+                    .map(|(path, rw, rh)| {
+                        let p_str = path.to_string_lossy().into_owned();
+                        apply_generated_color_asset(layer, &p_str, rw, rh);
+                        p_str
+                    })
             }
             LayerKind::Text => {
                 let spec = TextRenderSpec {
@@ -868,24 +943,28 @@ impl StudioLiteApp {
                     outline: layer.text_outline,
                     outline_color: layer.text_outline_color,
                 };
-                if let Ok((path, rw, rh)) = render_text_gdi_png(&gen_dir, &layer.id, &spec) {
-                    let p_str = path.to_string_lossy().into_owned();
-                    layer.image_path = p_str.clone();
-                    layer.source_key = p_str.clone();
-                    layer.payload = json!({ "path": p_str });
-                    layer.source_width = rw as f32;
-                    layer.source_height = rh as f32;
-                    if resize && !layer.ratio_locked && !layer.locked {
-                        layer.width = rw as f32;
-                        layer.height = rh as f32;
-                    }
-                    self.preview_worker.invalidate_image(&p_str);
-                    return true;
-                }
+                render_text_gdi_png(&gen_dir, &layer.id, &spec)
+                    .ok()
+                    .map(|(path, rw, rh)| {
+                        let p_str = path.to_string_lossy().into_owned();
+                        apply_generated_text_asset(layer, &p_str, rw, rh, resize);
+                        p_str
+                    })
             }
-            _ => {}
+            _ => None,
+        };
+        let Some(p_str) = updated_path else {
+            return false;
+        };
+        if !old_image_path.is_empty() && old_image_path != p_str {
+            self.preview_worker.invalidate_image(&old_image_path);
         }
-        false
+        self.preview_worker.invalidate_image(&p_str);
+        self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+        self.last_preview_tick = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        true
     }
 
     pub(in crate::app) fn sample_alert_item(kind: LiveFeedKind) -> LiveFeedItem {
@@ -1934,5 +2013,112 @@ mod tests {
         let current = history.redo(before).unwrap();
         let after = history.redo(current).unwrap();
         assert_eq!(after.scenes[0].layers[0].x, 420.0);
+    }
+
+    #[test]
+    fn generated_text_ratio_locked_expands_multiline_without_squashing() {
+        let mut layer = ObsLayer {
+            id: "text_1".into(),
+            kind: LayerKind::Text,
+            x: 80.0,
+            y: 60.0,
+            width: 359.0,
+            height: 148.0,
+            source_width: 359.0,
+            source_height: 148.0,
+            ratio_locked: true,
+            ..ObsLayer::default()
+        };
+
+        let rev = apply_generated_text_asset(&mut layer, "C:\\gen\\text_1.png", 410, 740, true);
+        assert_eq!(rev, 1);
+        assert_eq!(layer.payload["assetRev"], json!(1));
+        assert_eq!(layer.payload["path"], json!("C:\\gen\\text_1.png"));
+        assert_eq!((layer.source_width, layer.source_height), (410.0, 740.0));
+        assert_eq!((layer.width, layer.height), (410.0, 740.0));
+        assert_eq!((layer.x, layer.y), (80.0, 60.0));
+    }
+
+    #[test]
+    fn generated_text_ratio_locked_preserves_user_scale_across_line_edits() {
+        let mut layer = ObsLayer {
+            id: "text_scaled".into(),
+            kind: LayerKind::Text,
+            x: 120.0,
+            y: 90.0,
+            source_width: 200.0,
+            source_height: 50.0,
+            width: 300.0,
+            height: 75.0,
+            ratio_locked: true,
+            ..ObsLayer::default()
+        };
+
+        let rev =
+            apply_generated_text_asset(&mut layer, "C:\\gen\\text_scaled.png", 240, 150, true);
+        assert_eq!(rev, 1);
+        assert_eq!((layer.source_width, layer.source_height), (240.0, 150.0));
+        assert!((layer.width - 360.0).abs() < 1e-3);
+        assert!((layer.height - 225.0).abs() < 1e-3);
+        assert!((layer.width / layer.height - 240.0 / 150.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn generated_text_locked_layer_keeps_position_and_display_size() {
+        let mut layer = ObsLayer {
+            id: "text_locked".into(),
+            kind: LayerKind::Text,
+            x: 140.0,
+            y: 220.0,
+            width: 320.0,
+            height: 90.0,
+            source_width: 320.0,
+            source_height: 90.0,
+            locked: true,
+            ratio_locked: true,
+            ..ObsLayer::default()
+        };
+
+        let rev =
+            apply_generated_text_asset(&mut layer, "C:\\gen\\text_locked.png", 500, 450, true);
+        assert_eq!(rev, 1);
+        assert_eq!((layer.source_width, layer.source_height), (500.0, 450.0));
+        assert_eq!(
+            (layer.x, layer.y, layer.width, layer.height),
+            (140.0, 220.0, 320.0, 90.0)
+        );
+    }
+
+    #[test]
+    fn generated_asset_rev_increments_monotonically_for_text_and_color() {
+        let mut text = ObsLayer {
+            id: "text_rev".into(),
+            kind: LayerKind::Text,
+            width: 200.0,
+            height: 60.0,
+            source_width: 200.0,
+            source_height: 60.0,
+            ..ObsLayer::default()
+        };
+        for expected in 1..=4_u64 {
+            let rev = apply_generated_text_asset(&mut text, "C:\\gen\\text_rev.png", 200, 60, true);
+            assert_eq!(rev, expected);
+            assert_eq!(text.payload["assetRev"], json!(expected));
+            assert_eq!(
+                text.to_bridge_json()["payload"]["assetRev"],
+                json!(expected)
+            );
+        }
+
+        let mut color = ObsLayer {
+            id: "color_rev".into(),
+            kind: LayerKind::Color,
+            ..ObsLayer::default()
+        };
+        for expected in 1..=3_u64 {
+            let rev = apply_generated_color_asset(&mut color, "C:\\gen\\color_rev.png", 640, 360);
+            assert_eq!(rev, expected);
+            assert_eq!(color.payload["assetRev"], json!(expected));
+        }
     }
 }

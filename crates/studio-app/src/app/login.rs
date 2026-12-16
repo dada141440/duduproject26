@@ -85,8 +85,53 @@ fn parse_auth_status_fields(auth: &Value) -> ParsedAuthFields {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AccountEngineActions {
+    can_retry_engine: bool,
+    can_import_session: bool,
+    can_bridge_login: bool,
+}
+
+fn compute_account_engine_actions(
+    bridge_connected: bool,
+    busy: bool,
+    engine_download_inflight: bool,
+    is_live: bool,
+    is_recording: bool,
+) -> AccountEngineActions {
+    let can_act = !busy && !engine_download_inflight && !is_live;
+    AccountEngineActions {
+        can_retry_engine: !bridge_connected && can_act && !is_recording,
+        can_import_session: can_act && !is_recording,
+        can_bridge_login: bridge_connected && can_act,
+    }
+}
+
 impl StudioLiteApp {
+    pub(in crate::app) fn retry_engine_connection(&mut self) {
+        if self.engine_download_inflight
+            || self.busy_label.is_some()
+            || self.is_live
+            || self.is_recording
+        {
+            return;
+        }
+        if let Some(old) = self.bridge.take() {
+            old.shutdown();
+        }
+        self.mediasdk_ready = false;
+        self.ttnet_ready = false;
+        self.metasec_ready = false;
+        self.scene_synced_once = false;
+        self.error_banner = None;
+        self.busy_label = Some("Reconnecting streaming engine...".into());
+        Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+    }
+
     pub(super) fn import_original_session(&mut self) {
+        if self.engine_download_inflight || self.busy_label.is_some() {
+            return;
+        }
         let own_pid = self.bridge.as_ref().map_or(0, |b| b.child_pid());
         let allowed = if own_pid > 0 { vec![own_pid] } else { vec![] };
         if let Err(e) = check_no_conflicting_tiktok_studio(&allowed) {
@@ -100,6 +145,10 @@ impl StudioLiteApp {
         if let Some(old) = self.bridge.take() {
             old.shutdown();
         }
+        self.mediasdk_ready = false;
+        self.ttnet_ready = false;
+        self.metasec_ready = false;
+        self.scene_synced_once = false;
         let dst = self.userdata_dir();
         match copy_original_session_storage(&orig_dir, &dst) {
             Ok(_) => {
@@ -302,6 +351,94 @@ impl StudioLiteApp {
             390.0,
             &mut open,
             |ui, _inner_w| {
+                let actions = compute_account_engine_actions(
+                    self.bridge.is_some(),
+                    self.busy_label.is_some(),
+                    self.engine_download_inflight,
+                    self.is_live,
+                    self.is_recording,
+                );
+
+                if self.bridge.is_none() {
+                    let status_text = if self.engine_download_inflight {
+                        "Installing streaming engine..."
+                    } else {
+                        self.busy_label
+                            .as_deref()
+                            .unwrap_or("Streaming engine offline")
+                    };
+                    let is_busy = self.engine_download_inflight || self.busy_label.is_some();
+                    let (dot_col, bg_col, border_col) = if is_busy {
+                        (
+                            STATE_AMBER,
+                            Color32::from_rgb(36, 29, 16),
+                            Color32::from_rgb(66, 51, 24),
+                        )
+                    } else {
+                        (
+                            STATE_RED,
+                            Color32::from_rgb(38, 19, 24),
+                            Color32::from_rgb(72, 32, 40),
+                        )
+                    };
+                    let mut retry_clicked = false;
+                    egui::Frame::new()
+                        .fill(bg_col)
+                        .stroke(Stroke::new(1.0_f32, border_col))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                paint_status_pill(
+                                    ui,
+                                    dot_col,
+                                    BG_STAGE,
+                                    border_col,
+                                    dot_col,
+                                    status_text,
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let fill = if actions.can_retry_engine {
+                                        OBS_BLUE_SELECTED
+                                    } else {
+                                        Color32::from_rgb(36, 44, 62)
+                                    };
+                                    let fg = if actions.can_retry_engine {
+                                        Color32::WHITE
+                                    } else {
+                                        TEXT_MUTED
+                                    };
+                                    let stroke_col = if actions.can_retry_engine {
+                                        OBS_BLUE_ACCENT
+                                    } else {
+                                        BORDER_SUBTLE
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            actions.can_retry_engine,
+                                            egui::Button::new(
+                                                RichText::new("Retry Engine")
+                                                    .color(fg)
+                                                    .strong()
+                                                    .size(12.0),
+                                            )
+                                            .fill(fill)
+                                            .stroke(Stroke::new(1.0_f32, stroke_col))
+                                            .corner_radius(CornerRadius::same(5)),
+                                        )
+                                        .clicked()
+                                    {
+                                        retry_clicked = true;
+                                    }
+                                });
+                            });
+                        });
+                    if retry_clicked {
+                        self.retry_engine_connection();
+                    }
+                    ui.add_space(8.0);
+                }
+
                 if self.logged_in {
                     egui::Frame::new()
                         .fill(BG_STAGE)
@@ -350,25 +487,25 @@ impl StudioLiteApp {
                         self.logout_account();
                     }
                 } else {
-                    let can_act = self.busy_label.is_none() && !self.is_live;
-
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
-                                can_act && !self.is_recording,
+                                actions.can_import_session,
                                 egui::Button::new("Import Session"),
                             )
                             .clicked()
                         {
                             self.import_original_session();
                         }
-                        if ui
-                            .add_enabled(
-                                can_act && self.bridge.is_some(),
-                                egui::Button::new("Browser Login"),
-                            )
-                            .clicked()
-                        {
+                        let browser_resp = ui.add_enabled(
+                            actions.can_bridge_login,
+                            egui::Button::new("Browser Login"),
+                        );
+                        let browser_clicked = browser_resp.clicked();
+                        if self.bridge.is_none() {
+                            browser_resp.on_disabled_hover_text("Click Retry Engine first");
+                        }
+                        if browser_clicked {
                             self.start_browser_login();
                         }
                         let qr_btn_lbl = if self.qr_texture.is_some() {
@@ -376,13 +513,13 @@ impl StudioLiteApp {
                         } else {
                             "QR Code"
                         };
-                        if ui
-                            .add_enabled(
-                                can_act && self.bridge.is_some(),
-                                egui::Button::new(qr_btn_lbl),
-                            )
-                            .clicked()
-                        {
+                        let qr_resp =
+                            ui.add_enabled(actions.can_bridge_login, egui::Button::new(qr_btn_lbl));
+                        let qr_clicked = qr_resp.clicked();
+                        if self.bridge.is_none() {
+                            qr_resp.on_disabled_hover_text("Click Retry Engine first");
+                        }
+                        if qr_clicked {
                             self.request_qr_login();
                         }
                     });
@@ -481,5 +618,31 @@ mod tests {
         assert!(!signed_out.logged_in);
         assert!(signed_out.uid.is_empty());
         assert!(signed_out.nickname.is_empty());
+    }
+
+    #[test]
+    fn account_engine_actions_keep_retry_and_import_session_unlocked_when_bridge_is_none() {
+        // Bridge disconnected, idle: Retry Engine and Import Session enabled; Browser/QR disabled.
+        let offline = compute_account_engine_actions(false, false, false, false, false);
+        assert!(offline.can_retry_engine);
+        assert!(offline.can_import_session);
+        assert!(!offline.can_bridge_login);
+
+        // Busy reconnecting or downloading engine: all actions guarded against double-boot.
+        let reconnecting = compute_account_engine_actions(false, true, false, false, false);
+        assert!(!reconnecting.can_retry_engine);
+        assert!(!reconnecting.can_import_session);
+        assert!(!reconnecting.can_bridge_login);
+
+        let downloading = compute_account_engine_actions(false, false, true, false, false);
+        assert!(!downloading.can_retry_engine);
+        assert!(!downloading.can_import_session);
+        assert!(!downloading.can_bridge_login);
+
+        // Bridge connected, idle: Browser/QR and Import Session enabled; Retry hidden/disabled.
+        let connected = compute_account_engine_actions(true, false, false, false, false);
+        assert!(!connected.can_retry_engine);
+        assert!(connected.can_import_session);
+        assert!(connected.can_bridge_login);
     }
 }

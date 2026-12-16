@@ -1715,3 +1715,524 @@ test('syncObsScene clones live Mobile Cast across deferred layout switches witho
   const removeOldIdx = sdkCalls.findIndex(([m]) => m === 'ls_visual.Remove');
   assert.ok(cloneIdx >= 0 && addIdx > cloneIdx && removeOldIdx > addIdx);
 });
+
+test('buildSceneLayerSignature hashes payload.assetRev for image-backed layer kinds and ignores it on non-image layers', () => {
+  for (const kind of [
+    'text',
+    'color',
+    'image',
+    'viewer_wishes',
+    'stream_alert',
+    'alert_box',
+    'slideshow',
+  ]) {
+    const base = {
+      id: `${kind}_1`,
+      kind,
+      sourceKey: `${kind}_1.png`,
+      imagePath: `C:\\userdata\\${kind}_1.png`,
+      payload: { text: 'Hello' },
+    };
+    const rev1 = { ...base, payload: { ...base.payload, assetRev: 1 } };
+    const rev2 = { ...base, payload: { ...base.payload, assetRev: 2 } };
+    assert.notEqual(buildSceneLayerSignature(base), buildSceneLayerSignature(rev1));
+    assert.notEqual(buildSceneLayerSignature(rev1), buildSceneLayerSignature(rev2));
+  }
+
+  const monA = { id: 'mon_1', kind: 'monitor', sourceKey: 'disp_0', payload: {} };
+  const monB = { id: 'mon_1', kind: 'monitor', sourceKey: 'disp_0', payload: { assetRev: 5 } };
+  assert.equal(buildSceneLayerSignature(monA), buildSceneLayerSignature(monB));
+});
+
+test('syncObsScene reloads regenerated ls_image PNGs in-place on assetRev bump or disk mtime/size change and falls back on swap error', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-img-reload-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const textPng = path.join(tmpDir, 'text_1.png');
+  fs.writeFileSync(textPng, Buffer.from('PNG_LINE_1'));
+
+  const sdkCalls = [];
+  let sourceSeq = 10;
+  let visualSeq = 1;
+  let failNextUpdateSource = false;
+
+  const state = {
+    mediaSdkReady: true,
+    mediaServerPid: 4001,
+    usingLayoutScene: true,
+    activeLayoutMode: 0,
+    activeSceneId: 'obs_program_0_1',
+    activeCanvasId: 'canvas_main',
+    activeClientSceneId: 'scene_1',
+    activeTransitionConfig: { kind: 'cut', durationMs: 300 },
+    activeVisualIds: [],
+    activeAudioIds: [],
+    visualLayerMap: new Map(),
+    visualRuntimeState: new Map(),
+    audioChannelMap: new Map(),
+    browserWindows: new Map(),
+    pendingTransitionCleanups: new Map(),
+    rawAudioPeaks: new Map(),
+    deferredModeSwitchCanvasId: null,
+    canvasWidth: 1920,
+    canvasHeight: 1080,
+    canvasFps: 60,
+    sceneSwitchSeq: 1,
+  };
+
+  const handlers = require('../app/rpc/scene.js')({
+    analyzeBitmapPixels,
+    app: {},
+    applyLayoutCanvasViewport: async () => {},
+    buildSceneLayerSignature,
+    buildVisualUniAttrForEntry: (entry, layer, cw, ch, fps) =>
+      composeLayerTransformWithClientCrop(
+        {
+          ...layer,
+          sourceWidth: Number(entry?.sourceWidth) || Number(layer.sourceWidth) || cw,
+          sourceHeight: Number(entry?.sourceHeight) || Number(layer.sourceHeight) || ch,
+        },
+        cw,
+        ch,
+        fps,
+        5
+      ),
+    callMediaSdk: async (method, params) => {
+      sdkCalls.push([method, params]);
+      if (method === 'ls_layout.AddVisuals') return { failedVisualIds: [] };
+      if (method === 'ls_source.CreateSource') return { sourceId: `src_img_${++sourceSeq}` };
+      if (method === 'ls_layer.UpdateLayerSource' && failNextUpdateSource) {
+        failNextUpdateSource = false;
+        throw new Error('simulated UpdateLayerSource failure');
+      }
+      return {};
+    },
+    cleanupDeferredTransitionScene: async () => {},
+    clearGameFallbackTimer() {},
+    clearVisualResyncTimer() {},
+    createVisualForLayer: async (layer) => ({
+      visualId: `vis_text_${visualSeq++}`,
+      sourceId: `src_img_${++sourceSeq}`,
+      effectiveType: 5,
+      backend: 'ls_image',
+      method: 'text',
+      matchedLive: true,
+      sourceWidth: Number(layer.sourceWidth) || 359,
+      sourceHeight: Number(layer.sourceHeight) || 148,
+    }),
+    destroyBrowserSource() {},
+    destroyEntryVisualFilters: async () => {},
+    electron: {},
+    elevateMediaProcessPriorities() {},
+    ensureCanvasReady: async () => {},
+    ensureCanvasTransitionFilter: async () => null,
+    ensureHeadlessSharedTextureSurface: async () => false,
+    enumerateMediaEncoders: async () => ({ audioEncoders: [], videoEncoders: [] }),
+    fallbackStuckGameVisualsToWindowWgc: async () => {},
+    filterEnumeratedAppAudios,
+    flushAllDeferredTransitionScenes: async () => {},
+    fs,
+    initMediaSdk: async () => {},
+    isDefaultAudioDeviceId,
+    isProcessPidAlive: () => true,
+    layoutCanvasId,
+    mergeCaptureWindows,
+    nativeImage: {},
+    normalizeAecOption,
+    normalizeAudioOptions,
+    orderVisualIdsTopToBottom,
+    path,
+    recordAppliedVisualUniAttr() {},
+    refreshVisualClientCrop: async () => {},
+    resolveAppAudioTarget,
+    resolveAndSyncMonitorDevice: async () => {},
+    resolveAudioDeviceForChannel,
+    resolveLiveWindowParam,
+    scheduleWindowFallback() {},
+    sendEvent() {},
+    shouldUseMediaSdkSceneTransition,
+    state,
+    syncVisualFiltersForEntry: async () => {},
+    takeMediaSdkSnapshot: async () => null,
+    userDataDir: tmpDir,
+    waitForActiveVisualTextures: async () => {},
+  });
+
+  const baseLayer = {
+    id: 'txt_1',
+    name: 'Headline',
+    kind: 'text',
+    sourceKey: textPng,
+    imagePath: textPng,
+    x: 100,
+    y: 80,
+    width: 359,
+    height: 148,
+    sourceWidth: 359,
+    sourceHeight: 148,
+    visible: true,
+    payload: { text: 'Line 1', assetRev: 1 },
+  };
+
+  // Initial creation records visualId, sourceId, and disk imageStat
+  await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_1',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    layers: [baseLayer],
+  });
+  const entry = state.visualLayerMap.get('txt_1');
+  assert.equal(entry.visualId, 'vis_text_1');
+  assert.equal(entry.sourceId, 'src_img_11');
+  assert.ok(entry.imageStat && entry.imageStat.size === Buffer.byteLength('PNG_LINE_1'));
+
+  // Steady-state sync with unchanged assetRev and unchanged disk file makes zero reload calls
+  sdkCalls.length = 0;
+  await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_1',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    layers: [baseLayer],
+  });
+  assert.equal(sdkCalls.some(([m]) => m === 'ls_source.CreateSource'), false);
+  assert.equal(sdkCalls.some(([m]) => m === 'ls_visual.Remove'), false);
+
+  // 1) Overwrite text_1.png in-place + bump assetRev (1-line -> 5-line resize): reloads in-place without RemoveLayers flicker
+  fs.writeFileSync(textPng, Buffer.from('PNG_FIVE_LINES_REGENERATED_CONTENT'));
+  sdkCalls.length = 0;
+  const fiveLineLayer = {
+    ...baseLayer,
+    width: 359,
+    height: 740,
+    sourceWidth: 359,
+    sourceHeight: 740,
+    payload: { text: '1\n2\n3\n4\n5', assetRev: 2 },
+  };
+  const resReload = await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_1',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    layers: [fiveLineLayer],
+  });
+  assert.equal(resReload.layers[0].sourceHeight, 740);
+  assert.equal(state.visualLayerMap.get('txt_1').visualId, 'vis_text_1');
+  assert.equal(state.visualLayerMap.get('txt_1').sourceId, 'src_img_12');
+  assert.equal(sdkCalls.some(([m]) => m === 'ls_canvas.RemoveLayers'), false);
+  assert.equal(sdkCalls.some(([m]) => m === 'ls_visual.Remove'), false);
+  assert.ok(sdkCalls.some(([m]) => m === 'ls_layer.UpdateLayerSource'));
+  assert.deepEqual(
+    sdkCalls.find(([m]) => m === 'ls_source.DestorySource')[1],
+    { sourceIds: ['src_img_11'] }
+  );
+
+  // 2) Disk-only overwrite (same assetRev / same signature, changed file size & mtime) also reloads in-place
+  sdkCalls.length = 0;
+  fs.writeFileSync(textPng, Buffer.from('PNG_EXTERNAL_OVERWRITE_WITHOUT_ASSET_REV_BUMP_12345'));
+  const futureDate = new Date(Date.now() + 5000);
+  fs.utimesSync(textPng, futureDate, futureDate);
+  await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_1',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    layers: [fiveLineLayer],
+  });
+  assert.equal(state.visualLayerMap.get('txt_1').visualId, 'vis_text_1');
+  assert.equal(state.visualLayerMap.get('txt_1').sourceId, 'src_img_13');
+  assert.equal(sdkCalls.some(([m]) => m === 'ls_visual.Remove'), false);
+  assert.ok(sdkCalls.some(([m]) => m === 'ls_layer.UpdateLayerSource'));
+
+  // 3) If in-place reload throws, syncObsScene falls back cleanly to destroy + recreate
+  sdkCalls.length = 0;
+  failNextUpdateSource = true;
+  const rev3Layer = {
+    ...fiveLineLayer,
+    payload: { text: 'Fallback recreate', assetRev: 3 },
+  };
+  await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_1',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    layers: [rev3Layer],
+  });
+  assert.ok(sdkCalls.some(([m]) => m === 'ls_visual.Remove'));
+  assert.equal(state.visualLayerMap.get('txt_1').visualId, 'vis_text_2');
+});
+
+test('syncObsScene clones playing Media Source across dual-scene transitions without cold decode, honors restartOnActive, falls back on CloneVisual failure, and cleans up orphaned sources', async () => {
+  const sdkCalls = [];
+  let createMediaCalls = 0;
+  let cloneMode = 'ok'; // 'ok' | 'zero' | 'empty' | 'throw'
+
+  const mediaScene1 = {
+    id: 'media_s1',
+    name: 'Intro Loop',
+    kind: 'media',
+    sourceKey: 'C:\\videos\\loop.mp4',
+    mediaPath: 'C:\\videos\\loop.mp4',
+    mediaLoop: true,
+    mediaHardDecode: true,
+    mediaRestartOnActive: false,
+    mediaVolume: 0.8,
+    mediaMuted: false,
+    x: 0,
+    y: 0,
+    width: 1920,
+    height: 1080,
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    visible: true,
+    payload: { monitorType: 1 },
+  };
+
+  const state = {
+    mediaSdkReady: true,
+    mediaServerPid: 5120,
+    usingLayoutScene: true,
+    activeLayoutMode: 0,
+    activeSceneId: 'obs_scene_0_1',
+    activeCanvasId: 'canvas_s1',
+    activeClientSceneId: 'scene_1',
+    activeTransitionConfig: { kind: 'fade', durationMs: 300, direction: 0, color: 0 },
+    activeVisualIds: ['vis_media_orig'],
+    activeAudioIds: [],
+    visualLayerMap: new Map([
+      [
+        'media_s1',
+        {
+          visualId: 'vis_media_orig',
+          sourceId: 'src_media_shared',
+          kind: 'media',
+          backend: 'ls_fav',
+          effectiveType: 4,
+          method: 'media',
+          matchedLive: true,
+          sourceWidth: 1920,
+          sourceHeight: 1080,
+          layer: mediaScene1,
+          signature: buildSceneLayerSignature(mediaScene1),
+          filterMap: new Map(),
+        },
+      ],
+    ]),
+    visualRuntimeState: new Map(),
+    audioChannelMap: new Map(),
+    browserWindows: new Map(),
+    pendingTransitionCleanups: new Map(),
+    rawAudioPeaks: new Map([
+      ['vis_media_orig', { left: 0.6, right: 0.6, updatedAt: Date.now() }],
+      ['src_media_shared', { left: 0.6, right: 0.6, updatedAt: Date.now() }],
+    ]),
+    deferredModeSwitchCanvasId: null,
+    canvasWidth: 1920,
+    canvasHeight: 1080,
+    canvasFps: 60,
+    sceneSwitchSeq: 1,
+  };
+
+  let sceneCanvasSeq = 1;
+  const cleanupDeferredTransitionScene = async (oldCid) => {
+    const key = String(oldCid || '');
+    const entry = state.pendingTransitionCleanups.get(key);
+    if (!entry) return;
+    state.pendingTransitionCleanups.delete(key);
+    if (entry.timer) clearTimeout(entry.timer);
+    const activeSourceIds = new Set();
+    const activeVisualIds = new Set();
+    for (const cur of state.visualLayerMap.values()) {
+      if (cur?.visualId) activeVisualIds.add(String(cur.visualId));
+      if (cur?.sourceId) activeSourceIds.add(String(cur.sourceId));
+    }
+    const ids = [];
+    for (const [, vEntry] of entry.visualEntries || []) {
+      const shared = Boolean(
+        (vEntry.clonedToVisualId && activeVisualIds.has(String(vEntry.clonedToVisualId))) ||
+          (vEntry.sourceId && activeSourceIds.has(String(vEntry.sourceId)))
+      );
+      if (vEntry.visualId) {
+        state.rawAudioPeaks.delete(String(vEntry.visualId));
+        ids.push(vEntry.visualId);
+      }
+      if (vEntry.sourceId && !shared) {
+        state.rawAudioPeaks.delete(String(vEntry.sourceId));
+      }
+    }
+    if (ids.length) {
+      sdkCalls.push(['ls_canvas.RemoveLayers', { canvasId: entry.canvasId, layerIds: ids }]);
+      sdkCalls.push(['ls_visual.Remove', { visualIds: ids }]);
+    }
+  };
+
+  const handlers = require('../app/rpc/scene.js')({
+    analyzeBitmapPixels,
+    app: {},
+    applyLayoutCanvasViewport: async () => {},
+    buildSceneLayerSignature,
+    buildVisualUniAttrForEntry: (_entry, layer, cw, ch, fps) =>
+      composeLayerTransformWithClientCrop(layer, cw, ch, fps, 4),
+    callMediaSdk: async (method, params) => {
+      sdkCalls.push([method, params]);
+      if (method === 'ls_layout.CreateScene') {
+        const cid = `canvas_s${++sceneCanvasSeq}`;
+        return { sceneId: params.sceneInfo.sceneId, canvasIds: [cid, '0'] };
+      }
+      if (method === 'ls_layout.CloneVisual') {
+        if (cloneMode === 'throw') throw new Error('CloneVisual unsupported');
+        if (cloneMode === 'zero') return { targetVisualId: '0' };
+        if (cloneMode === 'empty') return {};
+        return { targetVisualId: `vis_media_clone_${sceneCanvasSeq}` };
+      }
+      if (method === 'ls_layout.AddVisuals') return { failedVisualIds: [] };
+      return {};
+    },
+    cleanupDeferredTransitionScene,
+    clearGameFallbackTimer() {},
+    clearVisualResyncTimer() {},
+    createVisualForLayer: async (layer) => {
+      createMediaCalls += 1;
+      return {
+        visualId: `vis_media_fresh_${createMediaCalls}`,
+        sourceId: `src_media_fresh_${createMediaCalls}`,
+        effectiveType: 4,
+        backend: 'ls_media',
+        method: 'media',
+        matchedLive: true,
+        sourceWidth: Number(layer.sourceWidth) || 1920,
+        sourceHeight: Number(layer.sourceHeight) || 1080,
+      };
+    },
+    destroyBrowserSource() {},
+    destroyEntryVisualFilters: async () => {},
+    electron: {},
+    elevateMediaProcessPriorities() {},
+    ensureCanvasReady: async () => {},
+    ensureCanvasTransitionFilter: async () => 'flt_fade_1',
+    ensureHeadlessSharedTextureSurface: async () => false,
+    enumerateMediaEncoders: async () => ({ audioEncoders: [], videoEncoders: [] }),
+    fallbackStuckGameVisualsToWindowWgc: async () => {},
+    filterEnumeratedAppAudios,
+    flushAllDeferredTransitionScenes: async () => {
+      for (const k of [...state.pendingTransitionCleanups.keys()]) {
+        await cleanupDeferredTransitionScene(k);
+      }
+    },
+    fs,
+    initMediaSdk: async () => {},
+    isDefaultAudioDeviceId,
+    isProcessPidAlive: () => true,
+    layoutCanvasId,
+    mergeCaptureWindows,
+    nativeImage: {},
+    normalizeAecOption,
+    normalizeAudioOptions,
+    orderVisualIdsTopToBottom,
+    path,
+    recordAppliedVisualUniAttr() {},
+    refreshVisualClientCrop: async () => {},
+    resolveAppAudioTarget,
+    resolveAndSyncMonitorDevice: async () => {},
+    resolveAudioDeviceForChannel,
+    resolveLiveWindowParam,
+    scheduleWindowFallback() {},
+    sendEvent() {},
+    shouldUseMediaSdkSceneTransition,
+    state,
+    syncVisualFiltersForEntry: async () => {},
+    takeMediaSdkSnapshot: async () => null,
+    userDataDir: os.tmpdir(),
+    waitForActiveVisualTextures: async () => {},
+  });
+
+  // 1) Scene 1 -> Scene 2 (PiP framing, same media signature, no restartOnActive): clones via ls_layout.CloneVisual!
+  const mediaScene2 = {
+    ...mediaScene1,
+    id: 'media_s2',
+    x: 80,
+    y: 40,
+    width: 640,
+    height: 360,
+  };
+  await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_2',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    layers: [mediaScene2],
+  });
+  assert.equal(createMediaCalls, 0);
+  const clonedEntry = state.visualLayerMap.get('media_s2');
+  assert.equal(clonedEntry.visualId, 'vis_media_clone_2');
+  assert.equal(clonedEntry.sourceId, 'src_media_shared');
+  const cloneCall = sdkCalls.find(([m]) => m === 'ls_layout.CloneVisual');
+  assert.ok(cloneCall);
+  assert.equal(cloneCall[1].originVisualId, 'vis_media_orig');
+  assert.deepEqual(cloneCall[1].visualUniAttr.transform.translate, { x: 80, y: 40 });
+
+  // Finish Scene 1 outgoing transition cleanup: origin visual removed, shared sourceId peaks retained
+  await cleanupDeferredTransitionScene('canvas_s1');
+  assert.equal(state.rawAudioPeaks.has('vis_media_orig'), false);
+  assert.equal(state.rawAudioPeaks.has('src_media_shared'), true);
+
+  // 2) Scene 2 -> Scene 3 with payload.restartOnActive = true: skips CloneVisual and cold-creates from 0:00
+  sdkCalls.length = 0;
+  const restartLayer = {
+    ...mediaScene2,
+    id: 'media_s3_restart',
+    payload: { ...mediaScene2.payload, restartOnActive: true },
+  };
+  await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_3',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    layers: [restartLayer],
+  });
+  assert.equal(sdkCalls.some(([m]) => m === 'ls_layout.CloneVisual'), false);
+  assert.equal(createMediaCalls, 1);
+  // Cleanup Scene 2 outgoing scene: shared sourceId is no longer referenced by Scene 3 -> freed!
+  await cleanupDeferredTransitionScene('canvas_s2');
+  assert.equal(state.rawAudioPeaks.has('src_media_shared'), false);
+
+  // 3) Scene 3 -> Scene 4 with normal media (backend='ls_media'), then test CloneVisual returning '0' & throwing fallback
+  const nonRestartS4 = { ...mediaScene1, id: 'media_s4' };
+  await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_4',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    layers: [nonRestartS4],
+  });
+  assert.equal(createMediaCalls, 2);
+  assert.equal(state.visualLayerMap.get('media_s4').backend, 'ls_media');
+
+  // CloneVisual works for backend === 'ls_media' too
+  sdkCalls.length = 0;
+  await handlers['mediasdk.syncObsScene']({
+    sceneId: 'scene_5',
+    width: 1920,
+    height: 1080,
+    fps: 60,
+    layers: [{ ...nonRestartS4, id: 'media_s5' }],
+  });
+  assert.equal(sdkCalls.some(([m]) => m === 'ls_layout.CloneVisual'), true);
+  assert.equal(createMediaCalls, 2);
+
+  // If CloneVisual returns '0' or throws, syncObsScene falls back cleanly to createVisualForLayer
+  for (const [idx, badMode] of ['zero', 'throw'].entries()) {
+    cloneMode = badMode;
+    sdkCalls.length = 0;
+    const prevCreates = createMediaCalls;
+    await handlers['mediasdk.syncObsScene']({
+      sceneId: `scene_fb_${idx}`,
+      width: 1920,
+      height: 1080,
+      fps: 60,
+      layers: [{ ...nonRestartS4, id: `media_fb_${idx}` }],
+    });
+    assert.equal(sdkCalls.some(([m]) => m === 'ls_layout.CloneVisual'), true);
+    assert.equal(createMediaCalls, prevCreates + 1);
+  }
+});

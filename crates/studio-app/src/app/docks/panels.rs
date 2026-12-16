@@ -1218,7 +1218,16 @@ impl StudioLiteApp {
         );
         if let Some(choice) = picked_source_choice {
             footer_ui.memory_mut(|m| m.close_popup());
-            self.choose_source(choice);
+            if choice == AddSourceChoice::Layer(LayerKind::MobileCast)
+                && (!self.mobile_cast_installed || !is_mobile_casting_installed(&self.project_root))
+            {
+                if !is_mobile_casting_installed(&self.project_root) {
+                    self.mobile_cast_installed = false;
+                }
+                self.hub.open = true;
+            } else {
+                self.choose_source(choice);
+            }
         }
 
         let sel_id = self

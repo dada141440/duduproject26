@@ -4,6 +4,59 @@ struct Notice {
     id: String,
     title: String,
     body: String,
+    appeal_url: String,
+    is_violation: bool,
+}
+
+const VIOLATION_SUBSTRINGS: &[&str] = &[
+    "violation",
+    "suspended",
+    "suspension",
+    "restricted",
+    "restriction",
+    "terminated",
+    "pelanggaran",
+    "dibatasi",
+    "dihentikan",
+    "dibekukan",
+];
+
+fn contains_ascii_word_ignore_case(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let target = word.as_bytes();
+    if target.is_empty() || bytes.len() < target.len() {
+        return false;
+    }
+    bytes
+        .windows(target.len())
+        .enumerate()
+        .any(|(idx, window)| {
+            let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let end = idx + target.len();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            left_ok && right_ok && window.eq_ignore_ascii_case(target)
+        })
+}
+
+fn detect_violation_notice(data: &Value, id: &str, title: &str, body: &str) -> bool {
+    if data["isViolation"] == true || !id.is_empty() {
+        return true;
+    }
+    for text in [title, body] {
+        if text.is_empty() {
+            continue;
+        }
+        let lower = text.to_lowercase();
+        if VIOLATION_SUBSTRINGS.iter().any(|kw| lower.contains(kw)) {
+            return true;
+        }
+        if contains_ascii_word_ignore_case(text, "ban")
+            || contains_ascii_word_ignore_case(text, "banned")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -12,6 +65,7 @@ pub(super) struct HostNotices {
     room: String,
     dialogs: VecDeque<Notice>,
     toast: Option<(String, Instant)>,
+    pending_appeal: Option<(String, String)>,
 }
 
 impl HostNotices {
@@ -20,6 +74,9 @@ impl HostNotices {
         self.room.push_str(room);
         self.dialogs.clear();
         self.toast = None;
+        if room.is_empty() {
+            self.pending_appeal = None;
+        }
     }
 
     pub(super) fn receive(&mut self, data: &Value) {
@@ -34,17 +91,29 @@ impl HostNotices {
             }
             return;
         }
-        let (title, body, toast) = (field("title"), field("body"), field("toast"));
+        let (title, body, toast, appeal_url) = (
+            field("title"),
+            field("body"),
+            field("toast"),
+            field("appealUrl"),
+        );
         if !title.is_empty() || !body.is_empty() {
+            let is_violation = detect_violation_notice(data, id, title, body);
             self.dialogs.push_back(Notice {
                 id: id.into(),
                 title: title.into(),
                 body: body.into(),
+                appeal_url: appeal_url.into(),
+                is_violation,
             });
         }
         if !toast.is_empty() {
             self.toast = Some((toast.into(), Instant::now()));
         }
+    }
+
+    pub(super) fn take_appeal_request(&mut self) -> Option<(String, String)> {
+        self.pending_appeal.take()
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -85,8 +154,12 @@ impl HostNotices {
         let Some(notice) = self.dialogs.front() else {
             return;
         };
+        let show_appeal = notice.is_violation || !notice.appeal_url.is_empty();
+        let notice_id = notice.id.clone();
+        let notice_appeal_url = notice.appeal_url.clone();
         let mut open = true;
         let mut dismiss = false;
+        let mut appeal = false;
         show_studio_modal(
             ctx,
             "host_notice",
@@ -111,9 +184,17 @@ impl HostNotices {
                         }
                     });
                 modal_footer_sep(ui, width);
-                dismiss = modal_primary_button(ui, "OK", true).clicked();
+                ui.horizontal(|ui| {
+                    dismiss = modal_primary_button(ui, "OK", true).clicked();
+                    if show_appeal && modal_secondary_button(ui, "Appeal...").clicked() {
+                        appeal = true;
+                    }
+                });
             },
         );
+        if appeal {
+            self.pending_appeal = Some((notice_id, notice_appeal_url));
+        }
         if !open || dismiss {
             self.dismiss();
         }
@@ -144,5 +225,78 @@ mod tests {
         notices.receive(&msg);
         notices.begin_room("44");
         assert!(!notices.is_open() && notices.toast.is_none());
+    }
+
+    #[test]
+    fn violation_detection_and_appeal_request_cover_punish_id_url_and_en_id_keywords() {
+        let mut notices = HostNotices::default();
+        notices.begin_room("99");
+
+        // Non-violation notice (including words containing "ban" like "bandwidth") stays plain.
+        notices.receive(&json!({
+            "roomId": "99",
+            "title": "Network tip",
+            "body": "Low bandwidth detected on your connection."
+        }));
+        let plain = notices.dialogs.front().expect("plain dialog");
+        assert!(!plain.is_violation);
+        assert!(plain.appeal_url.is_empty());
+        notices.dismiss();
+
+        // Explicit punishId + appealUrl
+        notices.receive(&json!({
+            "roomId": "99",
+            "punishId": "7399123",
+            "title": "Notice",
+            "body": "Stream ended.",
+            "appealUrl": " https://livecenter.tiktok.com/appeal?id=7399123 "
+        }));
+        let with_id = notices.dialogs.front().expect("punishId dialog");
+        assert!(with_id.is_violation);
+        assert_eq!(
+            with_id.appeal_url,
+            "https://livecenter.tiktok.com/appeal?id=7399123"
+        );
+        notices.dismiss();
+
+        // English & Indonesian moderation keywords without punishId
+        for (title, body) in [
+            ("LIVE Suspended", "Community Guidelines violation"),
+            ("Access Restricted", "Your LIVE was terminated"),
+            ("Account Ban", "Temporary LIVE ban applied"),
+            ("Akses LIVE Dibatasi", "Terdeteksi pelanggaran panduan"),
+            ("Siaran Dihentikan", "Akun Anda dibatasi sementara"),
+        ] {
+            notices.receive(&json!({
+                "roomId": "99",
+                "title": title,
+                "body": body,
+            }));
+            let d = notices.dialogs.back().expect("violation dialog");
+            assert!(d.is_violation, "expected violation for {title} / {body}");
+        }
+        notices.begin_room("99");
+
+        // Explicit boolean flag from bridge
+        notices.receive(&json!({
+            "roomId": "99",
+            "title": "Moderation",
+            "body": "Action taken",
+            "isViolation": true,
+            "punishId": "p_55",
+            "appealUrl": "https://livecenter.tiktok.com/"
+        }));
+        assert_eq!(notices.take_appeal_request(), None);
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            notices.show(ctx);
+        });
+        assert!(notices.is_open());
+        notices.pending_appeal = Some(("p_55".into(), "https://livecenter.tiktok.com/".into()));
+        assert_eq!(
+            notices.take_appeal_request(),
+            Some(("p_55".into(), "https://livecenter.tiktok.com/".into()))
+        );
+        assert_eq!(notices.take_appeal_request(), None);
     }
 }

@@ -30,6 +30,74 @@ pub fn foreground_fullscreen_other_process() -> bool {
     }
 }
 
+const WS_EX_TRANSPARENT_FLAG: u32 = 0x0000_0020;
+const WS_EX_TOOLWINDOW_FLAG: u32 = 0x0000_0080;
+const WS_EX_LAYERED_FLAG: u32 = 0x0008_0000;
+const WS_EX_NOACTIVATE_FLAG: u32 = 0x0800_0000;
+
+const NON_GAME_WINDOW_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "XamlExplorerHostIslandWindow",
+    "Windows.UI.Core.CoreWindow",
+];
+
+const NON_GAME_SHELL_EXECUTABLES: &[&str] = &[
+    "explorer.exe",
+    "screenclippinghost.exe",
+    "snippingtool.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "applicationframehost.exe",
+];
+
+/// Rejects tool/no-activate/click-through overlays, desktop/shell window classes, and non-game
+/// shell or Snipping Tool executables (`Win+Shift+S`, Start/Search, Lock screen) whose monitor-sized
+/// bounds would otherwise look like a fullscreen game.
+pub(crate) fn is_fullscreen_game_window_candidate(
+    ex_style: u32,
+    class_name: &str,
+    exe_name: &str,
+) -> bool {
+    if (ex_style & (WS_EX_TOOLWINDOW_FLAG | WS_EX_NOACTIVATE_FLAG)) != 0 {
+        return false;
+    }
+    if (ex_style & (WS_EX_LAYERED_FLAG | WS_EX_TRANSPARENT_FLAG))
+        == (WS_EX_LAYERED_FLAG | WS_EX_TRANSPARENT_FLAG)
+    {
+        return false;
+    }
+    let cls = class_name.trim();
+    if !cls.is_empty()
+        && NON_GAME_WINDOW_CLASSES
+            .iter()
+            .any(|blocked| cls.eq_ignore_ascii_case(blocked))
+    {
+        return false;
+    }
+    let exe_base = exe_name
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if !exe_base.is_empty()
+        && (is_self_studio_window("", exe_base)
+            || NON_GAME_SHELL_EXECUTABLES
+                .iter()
+                .any(|blocked| exe_base.eq_ignore_ascii_case(blocked)))
+    {
+        return false;
+    }
+    true
+}
+
 /// Keeps Windows multimedia scheduler at 1ms resolution for low-jitter audio & frame pacing.
 /// Automatically restores the default timer period on Drop.
 pub struct WinMultimediaTimerGuard {
@@ -1130,16 +1198,32 @@ pub(super) mod win32_gdi {
         }
     }
 
-    /// True when the foreground window belongs to another process and its window rectangle
-    /// exactly covers the full monitor rectangle — a fullscreen-exclusive or borderless game.
-    /// A minimized window reports a placeholder rect far off-screen and never matches.
+    /// True when the foreground window belongs to another process, passes shell/overlay filtering,
+    /// and its window rectangle covers the full monitor rectangle — a fullscreen-exclusive or
+    /// borderless game. A minimized window reports a placeholder rect far off-screen and never matches.
     pub fn foreground_fullscreen_other_process() -> bool {
         const MONITOR_DEFAULTTONULL: u32 = 0;
-        // SAFETY: all Win32 calls take plain handles/pointers into locally owned records;
-        // `MonitorInfo`/`WinRect` are zeroable Win32 output records initialized before use.
+        // SAFETY: all Win32 calls take plain handles/pointers into locally owned stack records
+        // (`cloaked`, `pid`, `info`, `rect`, `cls_buf`); `MonitorInfo` has `size` initialized
+        // before `GetMonitorInfoW` and `cls_buf` matches the UTF-16 capacity passed to `GetClassNameW`.
         unsafe {
             let fg = GetForegroundWindow();
-            if fg == 0 {
+            if fg == 0 || IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+                return false;
+            }
+            let ex_style = GetWindowLongW(fg, GWL_EXSTYLE) as u32;
+            if !super::is_fullscreen_game_window_candidate(ex_style, "", "") {
+                return false;
+            }
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                fg,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            ) == 0
+                && cloaked != 0
+            {
                 return false;
             }
             let mut pid = 0u32;
@@ -1165,10 +1249,22 @@ pub(super) mod win32_gdi {
             if GetWindowRect(fg, &mut rect) == 0 {
                 return false;
             }
-            rect.left == info.monitor.left
+            let covers_monitor = rect.left == info.monitor.left
                 && rect.top == info.monitor.top
                 && rect.right == info.monitor.right
-                && rect.bottom == info.monitor.bottom
+                && rect.bottom == info.monitor.bottom;
+            if !covers_monitor {
+                return false;
+            }
+            let mut cls_buf = [0u16; 128];
+            let clen = GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            let class_name = if clen > 0 && (clen as usize) <= cls_buf.len() {
+                String::from_utf16_lossy(&cls_buf[..clen as usize])
+            } else {
+                String::new()
+            };
+            let exe_name = query_process_exe_basename(pid);
+            super::is_fullscreen_game_window_candidate(ex_style, &class_name, &exe_name)
         }
     }
 
@@ -2052,6 +2148,88 @@ pub(super) mod win32_gdi {
             }
 
             captured
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_game_candidate_filter_accepts_games_and_rejects_shell_snipping_and_tool_overlays()
+    {
+        // Real fullscreen/borderless games pass (including elevated games whose exe query is empty).
+        assert!(is_fullscreen_game_window_candidate(
+            0,
+            "UnrealWindow",
+            "VALORANT-Win64-Shipping.exe"
+        ));
+        assert!(is_fullscreen_game_window_candidate(
+            0,
+            "GLFW30",
+            r"C:\Program Files\Java\bin\javaw.exe"
+        ));
+        assert!(is_fullscreen_game_window_candidate(0, "SDL_app", "cs2.exe"));
+        assert!(is_fullscreen_game_window_candidate(0, "UnityWndClass", ""));
+        // Layered non-transparent window (e.g. game with custom alpha/HDR flags) still passes.
+        assert!(is_fullscreen_game_window_candidate(
+            WS_EX_LAYERED_FLAG,
+            "UnrealWindow",
+            "eldenring.exe"
+        ));
+
+        // Extended style overlays (`WS_EX_TOOLWINDOW`, `WS_EX_NOACTIVATE`, click-through) rejected.
+        assert!(!is_fullscreen_game_window_candidate(
+            WS_EX_TOOLWINDOW_FLAG,
+            "UnrealWindow",
+            "game.exe"
+        ));
+        assert!(!is_fullscreen_game_window_candidate(
+            WS_EX_NOACTIVATE_FLAG,
+            "OverlayCls",
+            "overlay.exe"
+        ));
+        assert!(!is_fullscreen_game_window_candidate(
+            WS_EX_LAYERED_FLAG | WS_EX_TRANSPARENT_FLAG,
+            "OverlayCls",
+            "hud.exe"
+        ));
+
+        // Desktop & shell window classes rejected case-insensitively.
+        for cls in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "XamlExplorerHostIslandWindow",
+            "Windows.UI.Core.CoreWindow",
+            "windows.ui.core.corewindow",
+        ] {
+            assert!(
+                !is_fullscreen_game_window_candidate(0, cls, "game.exe"),
+                "expected class {cls} to be rejected"
+            );
+        }
+
+        // Snipping Tool (`Win+Shift+S`), Explorer, and shell host executables rejected case-insensitively.
+        for exe in [
+            "explorer.exe",
+            "Explorer.EXE",
+            r"C:\Windows\SystemApps\MicrosoftWindows.Client.CBS\ScreenClippingHost.exe",
+            "SnippingTool.exe",
+            "ShellExperienceHost.exe",
+            "SearchHost.exe",
+            "StartMenuExperienceHost.exe",
+            "TextInputHost.exe",
+            "LockApp.exe",
+            "ApplicationFrameHost.exe",
+            "tiktok-studio-lite.exe",
+        ] {
+            assert!(
+                !is_fullscreen_game_window_candidate(0, "NormalWindowClass", exe),
+                "expected executable {exe} to be rejected"
+            );
         }
     }
 }

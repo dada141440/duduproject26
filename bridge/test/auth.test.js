@@ -359,3 +359,157 @@ test('auth.logout never acknowledges a retained session, failed cache wipe or un
     await assert.rejects(handlers['auth.logout'](), /Account storage|flush failed/);
   }
 });
+
+test('validateTikTokAppealUrl and auth.openAppealPage enforce https *.tiktok.com allowlist and open hardened defaultSession BrowserWindow', async () => {
+  const {
+    DEFAULT_TIKTOK_APPEAL_URL,
+    validateTikTokAppealUrl,
+    resolveTikTokAppealUrl,
+  } = require('../app/protocol_core.js');
+  const createAuthRpcHandlers = require('../app/rpc/auth.js');
+
+  assert.equal(DEFAULT_TIKTOK_APPEAL_URL, 'https://livecenter.tiktok.com/');
+  assert.equal(
+    validateTikTokAppealUrl('https://livecenter.tiktok.com/appeal?punish_id=123'),
+    'https://livecenter.tiktok.com/appeal?punish_id=123'
+  );
+  assert.equal(
+    validateTikTokAppealUrl('https://tiktok.com/legal/report/feedback'),
+    'https://tiktok.com/legal/report/feedback'
+  );
+  assert.equal(validateTikTokAppealUrl('http://livecenter.tiktok.com/appeal'), null);
+  assert.equal(validateTikTokAppealUrl('https://eviltiktok.com/appeal'), null);
+  assert.equal(validateTikTokAppealUrl('https://tiktok.com.evil.org/appeal'), null);
+  assert.equal(validateTikTokAppealUrl('https://user:pass@livecenter.tiktok.com/'), null);
+  assert.equal(validateTikTokAppealUrl('javascript:alert(1)'), null);
+  assert.equal(validateTikTokAppealUrl(''), null);
+
+  assert.equal(resolveTikTokAppealUrl('https://evil.org/phish'), 'https://livecenter.tiktok.com/');
+  assert.equal(resolveTikTokAppealUrl(undefined), 'https://livecenter.tiktok.com/');
+
+  const createdWindows = [];
+  let permHandler = null;
+  let syncedCookies = 0;
+  const defaultSession = {
+    setPermissionRequestHandler(fn) {
+      permHandler = fn;
+    },
+  };
+
+  class MockAppealWindow {
+    constructor(opts) {
+      this.opts = opts;
+      this.loadedUrls = [];
+      this.destroyed = false;
+      this.windowListeners = new Map();
+      this.navListeners = new Map();
+      this.windowOpenHandler = null;
+      this.webContents = {
+        setWindowOpenHandler: (fn) => {
+          this.windowOpenHandler = fn;
+        },
+        on: (evt, fn) => {
+          this.navListeners.set(evt, fn);
+        },
+      };
+      createdWindows.push(this);
+    }
+    on(evt, fn) {
+      this.windowListeners.set(evt, fn);
+    }
+    isDestroyed() {
+      return this.destroyed;
+    }
+    async loadURL(url) {
+      this.loadedUrls.push(url);
+    }
+  }
+
+  const state = {};
+  const handlers = createAuthRpcHandlers({
+    BrowserWindow: MockAppealWindow,
+    QR_ASSURANCE_DOMAINS: [],
+    buildAuthStatus: async () => ({ loggedIn: true }),
+    generateClientSecret: () => '',
+    http: null,
+    https: null,
+    injectClientSecretIntoQrUrl: (u) => u,
+    liveIm: { stop() {} },
+    path,
+    qrStatusPriority: () => 0,
+    session: { defaultSession },
+    state,
+    syncSessionCookiesAcrossDomains: async () => {
+      syncedCookies += 1;
+    },
+    ttFetchJson: async () => ({}),
+    ttFetchWithMeta: async () => ({}),
+  });
+
+  // 1) Valid *.tiktok.com appeal URL opens directly in hardened visible BrowserWindow
+  const okSpecific = await handlers['auth.openAppealPage']({
+    url: 'https://livecenter.tiktok.com/appeal/detail?punish_id=77',
+    punishId: '77',
+  });
+  assert.deepEqual(okSpecific, {
+    ok: true,
+    url: 'https://livecenter.tiktok.com/appeal/detail?punish_id=77',
+  });
+  assert.equal(syncedCookies, 1);
+  assert.equal(createdWindows.length, 1);
+  const win1 = createdWindows[0];
+  assert.equal(win1.opts.show, true);
+  assert.equal(win1.opts.width, 1080);
+  assert.equal(win1.opts.height, 760);
+  assert.equal(win1.opts.autoHideMenuBar, true);
+  assert.equal(win1.opts.title, 'TikTok LIVE Center — Appeal');
+  assert.equal(win1.opts.webPreferences.session, defaultSession);
+  assert.equal(win1.opts.webPreferences.contextIsolation, true);
+  assert.equal(win1.opts.webPreferences.nodeIntegration, false);
+  assert.equal(win1.opts.webPreferences.sandbox, true);
+  assert.deepEqual(win1.loadedUrls, ['https://livecenter.tiktok.com/appeal/detail?punish_id=77']);
+
+  // Permission requests are denied
+  let permAllowed = true;
+  permHandler({}, 'media', (granted) => {
+    permAllowed = granted;
+  });
+  assert.equal(permAllowed, false);
+
+  // Navigation and windowOpen guards block unsafe schemes while allowing https: in-window
+  let prevented = false;
+  win1.navListeners.get('will-navigate')(
+    { preventDefault: () => { prevented = true; } },
+    'javascript:alert(1)'
+  );
+  assert.equal(prevented, true);
+
+  let httpsPrevented = false;
+  win1.navListeners.get('will-redirect')(
+    { preventDefault: () => { httpsPrevented = true; } },
+    'https://www.tiktok.com/login'
+  );
+  assert.equal(httpsPrevented, false);
+
+  assert.deepEqual(win1.windowOpenHandler({ url: 'file:///C:/Windows/win.ini' }), { action: 'deny' });
+  assert.equal(win1.loadedUrls.length, 1);
+  assert.deepEqual(win1.windowOpenHandler({ url: 'https://livecenter.tiktok.com/producer/appeal' }), {
+    action: 'deny',
+  });
+  assert.equal(win1.loadedUrls.at(-1), 'https://livecenter.tiktok.com/producer/appeal');
+
+  // Closing removes window from state.appealWindows
+  assert.equal(state.appealWindows.has(win1), true);
+  win1.windowListeners.get('closed')();
+  assert.equal(state.appealWindows.has(win1), false);
+
+  // 2) Untrusted or missing URL falls back safely to https://livecenter.tiktok.com/
+  const fallbackRes = await handlers['auth.openAppealPage']({
+    url: 'https://attacker.example.com/tiktok.com',
+  });
+  assert.deepEqual(fallbackRes, {
+    ok: true,
+    url: 'https://livecenter.tiktok.com/',
+  });
+  assert.deepEqual(createdWindows[1].loadedUrls, ['https://livecenter.tiktok.com/']);
+});

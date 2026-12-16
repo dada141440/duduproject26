@@ -94,6 +94,17 @@ impl ActiveCanvasDrag {
     }
 }
 
+const CANVAS_RESIZE_HINT: &str = "Drag to resize · Shift+Drag stretch · Alt+Drag crop";
+const CANVAS_RESIZE_NO_CROP_HINT: &str = "Drag to resize · Shift+Drag stretch";
+
+fn canvas_handle_hint(kind: LayerKind) -> &'static str {
+    if kind.supports_crop() {
+        CANVAS_RESIZE_HINT
+    } else {
+        CANVAS_RESIZE_NO_CROP_HINT
+    }
+}
+
 // Drag and snap the visible box, then invert its transform for the SDK. Never
 // resize the browser's viewport or persist a crop based on a transient alert.
 fn drag_selection(
@@ -102,13 +113,14 @@ fn drag_selection(
     delta: Vec2,
     cw: f32,
     ch: f32,
-    ctrl: bool,
+    shift: bool,
 ) -> SnapGuides {
     if drag.cropping {
         layer.drag_media_crop(drag.handle, delta);
         return SnapGuides::default();
     }
     let uv = drag.hit_uv;
+    let preserve_aspect = crate::obs_model::canvas_resize_preserves_aspect(shift);
     let guides = apply_drag_step(
         &mut drag.raw_layer,
         layer,
@@ -116,7 +128,7 @@ fn drag_selection(
         delta,
         Vec2::new(cw, ch),
         12.0,
-        ctrl,
+        preserve_aspect,
     );
     if uv != FULL_VIEWPORT {
         layer.width /= uv.width();
@@ -2327,6 +2339,19 @@ impl StudioLiteApp {
                                     if ui.small_button("Dismiss").clicked() {
                                         self.error_banner = None;
                                     }
+                                    if self.bridge.is_none()
+                                        && !self.engine_download_inflight
+                                        && self.busy_label.is_none()
+                                        && ui.small_button("Retry Engine").clicked()
+                                    {
+                                        self.error_banner = None;
+                                        self.busy_label =
+                                            Some("Reconnecting streaming engine...".into());
+                                        Self::spawn_bridge_boot(
+                                            self.project_root.clone(),
+                                            self.tx.clone(),
+                                        );
+                                    }
                                     let text_w = ui.available_width().max(80.0);
                                     ui.add_sized(
                                         [text_w, 18.0],
@@ -3038,7 +3063,7 @@ impl StudioLiteApp {
                             .and_then(|s| s.layers.iter_mut().find(|l| l.id == target_id))
                             && l.allows_drag(handle)
                         {
-                            guides = drag_selection(drag_state, l, delta_canvas, cw, ch, ui.input(|i| i.modifiers.ctrl));
+                            guides = drag_selection(drag_state, l, delta_canvas, cw, ch, ui.input(|i| i.modifiers.shift));
                             if should_push { updated_clone = Some(l.clone()); }
                         }
                         self.snap_guides = guides;
@@ -3102,12 +3127,52 @@ impl StudioLiteApp {
                             }
                         }
 
+                        if !overlay_card_btn_interacted
+                            && self.active_drag.is_none()
+                            && let Some(hover_pos) = vp_resp.hover_pos()
+                            && let Some(handle) = hit_test_handles(lr, hover_pos, 9.0)
+                            && handle != DragHandle::MoveInside
+                            && layer.allows_drag(handle)
+                        {
+                            let cursor = match handle {
+                                DragHandle::TopLeft | DragHandle::BottomRight => {
+                                    egui::CursorIcon::ResizeNwSe
+                                }
+                                DragHandle::TopRight | DragHandle::BottomLeft => {
+                                    egui::CursorIcon::ResizeNeSw
+                                }
+                                DragHandle::Left | DragHandle::Right => {
+                                    egui::CursorIcon::ResizeHorizontal
+                                }
+                                DragHandle::Top | DragHandle::Bottom => {
+                                    egui::CursorIcon::ResizeVertical
+                                }
+                                DragHandle::MoveInside => egui::CursorIcon::Default,
+                            };
+                            ui.ctx().set_cursor_icon(cursor);
+                            vp_resp.clone().on_hover_text(canvas_handle_hint(layer.kind));
+                        }
+
+                        let stretching = !cropping
+                            && !layer.locked
+                            && ui.input(|i| i.modifiers.shift)
+                            && self.active_drag.as_ref().is_none_or(|d| {
+                                d.layer_id == layer.id && d.handle != DragHandle::MoveInside
+                            });
                         let tag = format!(
                             "{}  {:.0}x{:.0}{}",
                             layer_display_name(&layer.name),
                             bounds.width(),
                             bounds.height(),
-                            if cropping { "  · Crop" } else if ui.input(|i| i.modifiers.ctrl) || layer.ratio_locked { "  · Ratio locked" } else { "" }
+                            if cropping {
+                                "  · Crop"
+                            } else if stretching {
+                                "  · Stretch"
+                            } else if layer.ratio_locked {
+                                "  · Ratio locked"
+                            } else {
+                                ""
+                            }
                         );
                         let galley =
                             painter.layout_no_wrap(tag, FontId::proportional(11.0), TEXT_PRIMARY);
@@ -3299,6 +3364,13 @@ impl StudioLiteApp {
                         }
                     });
 
+                let selected_hint = self
+                    .selected_layer_id
+                    .as_deref()
+                    .and_then(|id| self.active_scene().layers.iter().find(|l| l.id == id))
+                    .filter(|l| l.visible && l.kind.is_visual_renderable())
+                    .map(|l| canvas_handle_hint(l.kind));
+
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!(
@@ -3308,6 +3380,15 @@ impl StudioLiteApp {
                         .size(11.0)
                         .color(TEXT_MUTED),
                     );
+                    if let Some(hint) = selected_hint
+                        && ui.available_width() >= 260.0
+                    {
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(hint).size(11.0).color(TEXT_MUTED))
+                                .truncate(),
+                        );
+                    }
                 });
             },
         );
@@ -3487,7 +3568,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ctrl_drag_preserves_ratio_and_releases_without_changing_the_setting() {
+    fn default_canvas_drag_preserves_ratio_and_shift_drag_stretches_freely() {
         let mut l = ObsLayer {
             kind: LayerKind::Monitor,
             x: 0.,
@@ -3497,22 +3578,76 @@ mod tests {
             ..Default::default()
         };
         let mut drag = ActiveCanvasDrag::start(l.clone(), DragHandle::BottomRight, FULL_VIEWPORT);
+        // Default drag (Shift NOT held) preserves 16:9 aspect ratio cleanly.
         drag_selection(
             &mut drag,
             &mut l,
             Vec2::new(-240., -540.),
             1920.,
             1080.,
-            true,
+            false,
         );
         assert_eq!((l.width, l.height), (960., 540.));
         assert!(!l.ratio_locked);
-        drag_selection(&mut drag, &mut l, Vec2::new(40., 0.), 1920., 1080., false);
+
+        // Holding Shift allows free non-proportional width stretch.
+        drag_selection(&mut drag, &mut l, Vec2::new(40., 0.), 1920., 1080., true);
         assert_eq!((l.width, l.height), (1000., 540.));
-        l.ratio_locked = true;
+
+        // Releasing Shift resumes proportional scaling without mutating `ratio_locked`.
         drag_selection(&mut drag, &mut l, Vec2::new(100., 0.), 1920., 1080., false);
         assert_eq!((l.width, l.height), (1100., 594.));
+        assert!(!l.ratio_locked);
+
+        // Even when `layer.ratio_locked` is true (e.g. Camera), Shift+Drag temporarily stretches
+        // freely on canvas without clearing `layer.ratio_locked`.
+        l.ratio_locked = true;
+        let mut edge_drag = ActiveCanvasDrag::start(l.clone(), DragHandle::Bottom, FULL_VIEWPORT);
+        drag_selection(
+            &mut edge_drag,
+            &mut l,
+            Vec2::new(0., 106.),
+            1920.,
+            1080.,
+            true,
+        );
+        assert_eq!((l.width, l.height), (1100., 700.));
         assert!(l.ratio_locked);
+    }
+
+    #[test]
+    fn alt_drag_crops_cleanly_without_conflict_with_shift_and_hints_match_crop_support() {
+        let mut l = ObsLayer {
+            kind: LayerKind::Camera,
+            x: 20.,
+            y: 30.,
+            width: 640.,
+            height: 360.,
+            source_width: 1280.,
+            source_height: 720.,
+            ratio_locked: true,
+            ..Default::default()
+        };
+        let mut drag = ActiveCanvasDrag::start(l.clone(), DragHandle::TopLeft, FULL_VIEWPORT);
+        drag.cropping = true;
+        // Alt+Drag crops cleanly whether Shift is released or pressed during the drag.
+        drag_selection(&mut drag, &mut l, Vec2::new(40., 10.), 1920., 1080., false);
+        assert_eq!((l.x, l.y, l.width, l.height), (60., 40., 600., 350.));
+        assert_eq!(l.crop_edges(), [80., 20., 0., 0.]);
+
+        drag_selection(&mut drag, &mut l, Vec2::new(20., 15.), 1920., 1080., true);
+        assert_eq!((l.x, l.y, l.width, l.height), (80., 55., 580., 335.));
+        assert_eq!(l.crop_edges(), [120., 50., 0., 0.]);
+        assert!(l.ratio_locked);
+
+        assert_eq!(
+            canvas_handle_hint(LayerKind::Camera),
+            "Drag to resize · Shift+Drag stretch · Alt+Drag crop"
+        );
+        assert_eq!(
+            canvas_handle_hint(LayerKind::Color),
+            "Drag to resize · Shift+Drag stretch"
+        );
     }
 
     #[test]

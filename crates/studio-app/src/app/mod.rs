@@ -175,6 +175,11 @@ impl eframe::App for StudioLiteApp {
         }
 
         self.drain_worker_messages(ctx);
+        if self.busy_label.as_deref() == Some("Reconnecting streaming engine...")
+            && (self.bridge.is_some() || self.error_banner.is_some())
+        {
+            self.busy_label = None;
+        }
         #[cfg(windows)]
         if let Some(camera) = &mut self.virtual_camera {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -335,6 +340,27 @@ impl eframe::App for StudioLiteApp {
         self.ui_live_feed_dock(ctx);
         self.ui_central_obs_stage(ctx);
         self.ui_modals(ctx);
+        if let Some((punish_id, url)) = self.host_notices.take_appeal_request() {
+            const APPEAL_FALLBACK_URL: &str = "https://livecenter.tiktok.com/";
+            if let Some(client) = self.bridge.clone() {
+                let egui_ctx = ctx.clone();
+                thread::spawn(move || {
+                    let opened = client
+                        .call(
+                            "auth.openAppealPage",
+                            json!({ "url": url, "punishId": punish_id }),
+                            Duration::from_secs(15),
+                        )
+                        .is_ok_and(|res| res.get("ok").and_then(Value::as_bool) != Some(false));
+                    if !opened {
+                        egui_ctx.open_url(egui::OpenUrl::new_tab(APPEAL_FALLBACK_URL));
+                        egui_ctx.request_repaint();
+                    }
+                });
+            } else {
+                ctx.open_url(egui::OpenUrl::new_tab(APPEAL_FALLBACK_URL));
+            }
+        }
         paint_keyboard_focus_ring(ctx);
         self.history_tick(ctx);
         if Instant::now() < self.history_hold_until {

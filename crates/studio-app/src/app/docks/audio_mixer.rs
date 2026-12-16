@@ -267,7 +267,7 @@ impl StudioLiteApp {
                                 STRIP_BUTTON,
                                 ICON_IDLE,
                                 BG_ROW_HOVER,
-                                "Audio options",
+                                "Select Device & Noise Suppression",
                             );
                             if dots_resp.clicked() {
                                 ui.memory_mut(|m| m.toggle_popup(dots_id));
@@ -368,7 +368,7 @@ impl StudioLiteApp {
                                     24.0,
                                     ICON_IDLE,
                                     BG_ROW_HOVER,
-                                    "Audio options",
+                                    "Select Device & Noise Suppression",
                                 );
                                 if dots_resp.clicked() {
                                     ui.memory_mut(|m| m.toggle_popup(dots_id));

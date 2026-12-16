@@ -434,16 +434,20 @@ pub const MAX_PREVIEW_DIM: u32 = 1920;
 
 /// Focus is independent of visibility: a second monitor can show the live stage.
 pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
-    let preview_paused_by_eco =
-        input.eco_mode && input.preview_enabled && (input.is_live || input.is_recording);
+    let fullscreen_game_unfocused =
+        input.fullscreen_game_foreground && !input.focused && !input.minimized;
+    let preview_paused_by_eco = input.eco_mode
+        && input.preview_enabled
+        && (input.is_live || input.is_recording || fullscreen_game_unfocused);
     let drop_preview_buffers = !input.preview_enabled || preview_paused_by_eco;
 
-    // A fullscreen game owns the GPU while Lite is unfocused. Offline, hand the GPU back
-    // entirely: pause the preview snapshot and audio meters like minimize (with a 1s repaint
-    // so the cadence recovers as soon as the player alt-tabs back). While LIVE or recording,
-    // the encoder keeps its own cadence — only the editor preview copy on the same GPU is
-    // throttled to a low refresh so games like Valorant keep their frame rate.
-    if input.fullscreen_game_foreground && !input.focused && !input.minimized {
+    // A fullscreen game owns the GPU while Lite is unfocused. When Eco mode is ON (or preview is
+    // disabled), offline mode pauses preview snapshots and drops buffers entirely (with a 1s
+    // repaint to recover on alt-tab). When Eco mode is OFF and preview is enabled, keep the
+    // canvas texture alive at a gentle 500ms refresh so tab-switching or dual-monitor setup
+    // never blanks the stage into empty wireframes. While LIVE or recording, only the editor
+    // preview copy is throttled while the encoder keeps its own cadence.
+    if fullscreen_game_unfocused {
         if input.is_live || input.is_recording || input.busy_or_polling {
             let snapshot_active = input.has_visible_layers && !drop_preview_buffers;
             let game_ms = if input.under_load { 250 } else { 100 };
@@ -458,15 +462,28 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
                 max_preview_dim: 640,
             };
         }
+        if !input.preview_enabled || input.eco_mode {
+            return RuntimeCadence {
+                preview_interval_ms: None,
+                peaks_interval_ms: None,
+                repaint_interval_ms: Some(1000),
+                drop_preview_buffers: true,
+                preview_paused_by_eco,
+                allow_mediasdk_snapshot: false,
+                fast_preview_scale: true,
+                max_preview_dim: 0,
+            };
+        }
+        let snapshot_active = input.has_visible_layers;
         return RuntimeCadence {
-            preview_interval_ms: None,
-            peaks_interval_ms: None,
-            repaint_interval_ms: Some(1000),
-            drop_preview_buffers: true,
-            preview_paused_by_eco,
-            allow_mediasdk_snapshot: false,
+            preview_interval_ms: snapshot_active.then_some(500),
+            peaks_interval_ms: input.has_audio_channels.then_some(500),
+            repaint_interval_ms: Some(500),
+            drop_preview_buffers: false,
+            preview_paused_by_eco: false,
+            allow_mediasdk_snapshot: snapshot_active,
             fast_preview_scale: true,
-            max_preview_dim: 0,
+            max_preview_dim: 640,
         };
     }
 
@@ -1658,4 +1675,68 @@ fn orientation_lock_blocks_only_landscape_portrait_flips() {
     assert!(!profile.allows_canvas_size(1080, 1920));
     profile.lock_orientation = false;
     assert!(profile.allows_canvas_size(1080, 1920));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_unfocused_preview_never_drops_buffers_when_eco_mode_is_off() {
+        let base = RuntimePowerInput {
+            portrait: false,
+            minimized: false,
+            focused: false,
+            preview_enabled: true,
+            has_visible_layers: true,
+            has_audio_channels: true,
+            is_live: false,
+            is_recording: false,
+            eco_mode: false,
+            busy_or_polling: false,
+            fullscreen_game_foreground: false,
+            under_load: false,
+            low_power_preview: false,
+            live_feed_popped_out: false,
+        };
+
+        // Tab-switch / Win+Shift+S / second monitor with Eco mode OFF: keeps preview buffers alive.
+        let tab_switch = compute_runtime_cadence(base);
+        assert!(!tab_switch.drop_preview_buffers);
+        assert!(!tab_switch.preview_paused_by_eco);
+        assert!(tab_switch.preview_interval_ms.is_some());
+        assert!(tab_switch.allow_mediasdk_snapshot);
+
+        // Fullscreen game in foreground offline with Eco mode OFF: throttles to 500ms without dropping buffers.
+        let fullscreen_no_eco = compute_runtime_cadence(RuntimePowerInput {
+            fullscreen_game_foreground: true,
+            ..base
+        });
+        assert!(!fullscreen_no_eco.drop_preview_buffers);
+        assert!(!fullscreen_no_eco.preview_paused_by_eco);
+        assert_eq!(fullscreen_no_eco.preview_interval_ms, Some(500));
+        assert_eq!(fullscreen_no_eco.repaint_interval_ms, Some(500));
+        assert!(fullscreen_no_eco.allow_mediasdk_snapshot);
+
+        // Even with zero visible layers and Eco mode OFF, buffers are not marked dropped/paused.
+        let empty_scene_no_eco = compute_runtime_cadence(RuntimePowerInput {
+            fullscreen_game_foreground: true,
+            has_visible_layers: false,
+            ..base
+        });
+        assert!(!empty_scene_no_eco.drop_preview_buffers);
+        assert!(!empty_scene_no_eco.preview_paused_by_eco);
+        assert_eq!(empty_scene_no_eco.preview_interval_ms, None);
+
+        // Fullscreen game in foreground offline with Eco mode ON: pauses preview and drops buffers.
+        let fullscreen_eco = compute_runtime_cadence(RuntimePowerInput {
+            fullscreen_game_foreground: true,
+            eco_mode: true,
+            ..base
+        });
+        assert!(fullscreen_eco.drop_preview_buffers);
+        assert!(fullscreen_eco.preview_paused_by_eco);
+        assert_eq!(fullscreen_eco.preview_interval_ms, None);
+        assert!(!fullscreen_eco.allow_mediasdk_snapshot);
+    }
 }

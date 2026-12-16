@@ -672,8 +672,9 @@ fn open_pipe_with_retry(
     read_mode: bool,
     write_mode: bool,
     deadline: Instant,
+    child: &mut Child,
 ) -> Result<File, String> {
-    loop {
+    let build_opts = || {
         let mut opts = OpenOptions::new();
         if read_mode {
             opts.read(true);
@@ -681,9 +682,20 @@ fn open_pipe_with_retry(
         if write_mode {
             opts.write(true);
         }
-        match opts.open(path) {
+        opts
+    };
+    loop {
+        match build_opts().open(path) {
             Ok(file) => return Ok(file),
             Err(err) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    if let Ok(file) = build_opts().open(path) {
+                        return Ok(file);
+                    }
+                    return Err(format!(
+                        "Headless bridge exited early ({status}) before opening Named Pipe {path}: {err}"
+                    ));
+                }
                 if Instant::now() >= deadline {
                     return Err(format!("Timed out connecting to Named Pipe {path}: {err}"));
                 }
@@ -881,6 +893,31 @@ pub fn cleanup_stale_staged_runtime_processes(project_root: &Path) {
     let _ = project_root;
 }
 
+/// Cold-boot Named Pipe connection timeout accounting for first-run Windows Defender / SmartScreen
+/// scans of `.runtime` DLLs (`TikTok LIVE Studio.exe`, `ffmpeg.dll`, `MediaSDK_Client.node`) and slow HDDs.
+pub const COLD_BOOT_CONNECT_TIMEOUT: Duration = Duration::from_secs(35);
+const COLD_BOOT_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+
+fn spawn_with_cold_boot_retry<T, TryFn, CleanupFn>(
+    mut try_spawn: TryFn,
+    mut cleanup_before_retry: CleanupFn,
+) -> Result<T, String>
+where
+    TryFn: FnMut() -> Result<T, String>,
+    CleanupFn: FnMut(),
+{
+    match try_spawn() {
+        Ok(client) => Ok(client),
+        Err(first_err) => {
+            if first_err == ENGINE_NOT_INSTALLED_ERR {
+                return Err(first_err);
+            }
+            cleanup_before_retry();
+            try_spawn()
+        }
+    }
+}
+
 impl BridgeClient {
     pub fn spawn_official_headless(project_root: &Path) -> Result<Self, String> {
         if is_other_instance_running(project_root) {
@@ -924,15 +961,24 @@ impl BridgeClient {
             extra_env.push(("TTL_TIKTOK_VERSION".into(), detected_version));
         }
 
-        Self::spawn(BridgeSpawnConfig {
-            program: final_exe,
-            args: HEADLESS_ELECTRON_ARGS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            extra_env,
-            connect_timeout: Duration::from_secs(15),
-        })
+        let args: Vec<String> = HEADLESS_ELECTRON_ARGS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        spawn_with_cold_boot_retry(
+            || {
+                Self::spawn(BridgeSpawnConfig {
+                    program: final_exe.clone(),
+                    args: args.clone(),
+                    extra_env: extra_env.clone(),
+                    connect_timeout: COLD_BOOT_CONNECT_TIMEOUT,
+                })
+            },
+            || {
+                cleanup_stale_staged_runtime_processes(project_root);
+                thread::sleep(COLD_BOOT_RETRY_BACKOFF);
+            },
+        )
     }
 
     pub fn spawn(cfg: BridgeSpawnConfig) -> Result<Self, String> {
@@ -964,7 +1010,7 @@ impl BridgeClient {
         let child_pid = child.id();
 
         let deadline = Instant::now() + cfg.connect_timeout;
-        let mut res_file = match open_pipe_with_retry(&res_pipe, true, true, deadline) {
+        let mut res_file = match open_pipe_with_retry(&res_pipe, true, true, deadline, &mut child) {
             Ok(f) => f,
             Err(e) => {
                 let _ = child.kill();
@@ -978,7 +1024,8 @@ impl BridgeClient {
             return Err(e);
         }
 
-        let mut req_file = match open_pipe_with_retry(&req_pipe, false, true, deadline) {
+        let mut req_file = match open_pipe_with_retry(&req_pipe, false, true, deadline, &mut child)
+        {
             Ok(f) => f,
             Err(e) => {
                 let _ = child.kill();
@@ -1532,5 +1579,104 @@ mod tests {
         drop(lock1);
         let _lock2 =
             SingleInstanceLock::try_acquire(&root).expect("lock must be re-acquirable after drop");
+    }
+
+    #[test]
+    fn cold_boot_retry_recovers_after_initial_pipe_timeout_and_skips_retry_when_not_installed() {
+        assert!(COLD_BOOT_CONNECT_TIMEOUT >= Duration::from_secs(30));
+
+        // Immediate pass-through for ENGINE_NOT_INSTALLED_ERR without invoking cleanup or retry.
+        let mut attempts = 0usize;
+        let mut cleanups = 0usize;
+        let missing_res: Result<(), String> = spawn_with_cold_boot_retry(
+            || {
+                attempts += 1;
+                Err(ENGINE_NOT_INSTALLED_ERR.into())
+            },
+            || {
+                cleanups += 1;
+            },
+        );
+        assert_eq!(missing_res.unwrap_err(), ENGINE_NOT_INSTALLED_ERR);
+        assert_eq!(attempts, 1);
+        assert_eq!(cleanups, 0);
+
+        // Real process test: attempt 1 stalls/exits before opening pipes (simulating cold-boot abort),
+        // child is killed & cleanup runs once, and attempt 2 binds both Named Pipes and serves RPC.
+        let node_script = r#"
+          const net = require('node:net');
+          if (process.env.TTL_TEST_ATTEMPT === '1') {
+            setTimeout(() => process.exit(1), 2000);
+          } else {
+            const secret = process.env.TTL_PIPE_SECRET || '';
+            let resSock = null;
+            const resSrv = net.createServer((s) => {
+              s.setEncoding('utf8');
+              let buf = '';
+              s.on('data', (c) => {
+                buf += c;
+                const nl = buf.indexOf('\n');
+                if (nl >= 0) {
+                  if (JSON.parse(buf.slice(0, nl)).hello !== secret) { s.destroy(); return; }
+                  resSock = s;
+                  resSrv.close();
+                }
+              });
+            });
+            const reqSrv = net.createServer((s) => {
+              s.setEncoding('utf8');
+              let buf = '';
+              let authed = false;
+              s.on('data', (c) => {
+                buf += c;
+                let i;
+                while ((i = buf.indexOf('\n')) >= 0) {
+                  const line = buf.slice(0, i).trim();
+                  buf = buf.slice(i + 1);
+                  if (!line) continue;
+                  if (!authed) {
+                    if (JSON.parse(line).hello !== secret) { s.destroy(); return; }
+                    authed = true;
+                    reqSrv.close();
+                    continue;
+                  }
+                  const msg = JSON.parse(line);
+                  resSock.write(JSON.stringify({ id: msg.id, ok: true, result: { pong: true }, error: null }) + '\n');
+                }
+              });
+            });
+            resSrv.listen(process.env.TTL_RES_PIPE);
+            reqSrv.listen(process.env.TTL_REQ_PIPE);
+          }
+        "#;
+
+        let mut spawn_calls = 0usize;
+        let mut cleanup_calls = 0usize;
+        let client = spawn_with_cold_boot_retry(
+            || {
+                spawn_calls += 1;
+                BridgeClient::spawn(BridgeSpawnConfig {
+                    program: PathBuf::from("node"),
+                    args: vec!["-e".into(), node_script.into()],
+                    extra_env: vec![("TTL_TEST_ATTEMPT".into(), spawn_calls.to_string())],
+                    connect_timeout: if spawn_calls == 1 {
+                        Duration::from_millis(200)
+                    } else {
+                        Duration::from_secs(10)
+                    },
+                })
+            },
+            || {
+                cleanup_calls += 1;
+            },
+        )
+        .expect("second cold-boot attempt should succeed");
+
+        assert_eq!(spawn_calls, 2);
+        assert_eq!(cleanup_calls, 1);
+        let pong = client
+            .call("bridge.ping", json!({}), Duration::from_secs(3))
+            .expect("ping after cold-boot retry");
+        assert_eq!(pong["pong"], true);
     }
 }

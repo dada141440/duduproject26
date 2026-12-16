@@ -3,6 +3,7 @@
 const zlib = require('node:zlib');
 const protobuf = require('protobufjs');
 const { PROTO_TO_OBJECT_OPTS } = require('./stream_audio.js');
+const { validateTikTokAppealUrl } = require('./ipc_browser.js');
 
 function parseGameTagsResponse(rawResponse) {
   const root = rawResponse && typeof rawResponse === 'object' ? rawResponse : {};
@@ -678,6 +679,11 @@ const WEBCAST_IM_PROTO_JSON = {
                 punish_info: { type: 'PunishEventInfo', id: 7 },
               },
             },
+            PunishEventMessage: {
+              fields: {
+                common: { type: 'Common', id: 1 },
+              },
+            },
           },
         },
       },
@@ -906,33 +912,253 @@ function hostText(text) {
   }).trim();
 }
 
+const STATIC_ASSET_URL_PATH_RE = /\.(?:png|jpe?g|webp|gif|avif|heic|heif|svg|ico|mp4|mp3|wav)$/i;
+
+const HOST_VIOLATION_KEYWORDS_RE =
+  /\b(?:violation|violat(?:ed|ing)|suspend(?:ed)?|restrict(?:ed|ion)?|terminat(?:ed|ion)|ban(?:ned)?|penalt(?:y|ies)|punish(?:ed|ment)?|community\s+guidelines|age[- ]restricted|copyright|appeal)\b|\b(?:pelanggaran|melanggar|dibatasi|pembatasan|dihentikan|ditangguhkan|diblokir|banding)\b/i;
+
+const APPEAL_PRIORITY_KEYS = Object.freeze([
+  'appeal_url',
+  'appealUrl',
+  'detail_url',
+  'detailUrl',
+  'target_url',
+  'targetUrl',
+  'link_url',
+  'linkUrl',
+  'lynx_url',
+  'lynxUrl',
+  'web_url',
+  'webUrl',
+  'schema',
+  'url',
+]);
+
+function normalizeCandidateAppealUrl(candidate) {
+  const cleaned = String(candidate || '')
+    .trim()
+    .replace(/[.,;:!?)'"\]>]+$/g, '');
+  const valid = validateTikTokAppealUrl(cleaned);
+  if (!valid) return '';
+  try {
+    if (STATIC_ASSET_URL_PATH_RE.test(new URL(valid).pathname)) {
+      return '';
+    }
+  } catch {
+    return '';
+  }
+  return valid;
+}
+
+function extractTikTokAppealUrlFromString(rawText) {
+  if (typeof rawText !== 'string' || rawText.length === 0) return '';
+  const unescaped = rawText.includes('\\/') ? rawText.replace(/\\\//g, '/') : rawText;
+
+  const directMatches = unescaped.match(/https:\/\/[^\s"'<>)\]\x00-\x1f\x7f\\]+/gi);
+  if (directMatches) {
+    for (const m of directMatches) {
+      const valid = normalizeCandidateAppealUrl(m);
+      if (valid) return valid;
+    }
+  }
+
+  const encodedMatches = unescaped.match(/https%3A%2F%2F[A-Za-z0-9_.~%+-]+/gi);
+  if (encodedMatches) {
+    for (const m of encodedMatches) {
+      try {
+        const decoded = decodeURIComponent(m);
+        const valid = normalizeCandidateAppealUrl(decoded);
+        if (valid) return valid;
+      } catch {
+        // Ignore malformed percent-encoding in non-URL strings.
+      }
+    }
+  }
+
+  return '';
+}
+
+function extractTikTokAppealUrl(...sources) {
+  const visited = new WeakSet();
+
+  function walk(node, depth) {
+    if (node === null || node === undefined || depth > 7) return '';
+    if (typeof node === 'string') {
+      return extractTikTokAppealUrlFromString(node);
+    }
+    if (Buffer.isBuffer(node) || node instanceof Uint8Array) {
+      if (node.length === 0) return '';
+      const buf = Buffer.isBuffer(node) ? node : Buffer.from(node);
+      const slice = buf.length > 65536 ? buf.subarray(0, 65536) : buf;
+      return extractTikTokAppealUrlFromString(slice.toString('utf8'));
+    }
+    if (typeof node !== 'object') return '';
+    if (visited.has(node)) return '';
+    visited.add(node);
+
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = walk(item, depth + 1);
+        if (found) return found;
+      }
+      return '';
+    }
+
+    for (const key of APPEAL_PRIORITY_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(node, key)) {
+        const found = walk(node[key], depth + 1);
+        if (found) return found;
+      }
+    }
+
+    for (const [key, val] of Object.entries(node)) {
+      if (key === 'user' || key === 'avatar_thumb' || key === 'avatar_medium' || key === 'avatar_large') {
+        continue;
+      }
+      const found = walk(val, depth + 1);
+      if (found) return found;
+    }
+    return '';
+  }
+
+  for (const src of sources) {
+    const found = walk(src, 0);
+    if (found) return found;
+  }
+  return '';
+}
+
+function detectHostNoticeViolation({
+  method = '',
+  msg = null,
+  punishId = '',
+  title = '',
+  body = '',
+  toast = '',
+  tips = '',
+  appealUrl = '',
+} = {}) {
+  if (punishId && String(punishId).trim().length > 0) {
+    return true;
+  }
+  if (method === 'WebcastPunishEventMessage' || method === 'PunishEventMessage') {
+    return true;
+  }
+  const info = msg && (msg.punish_info || msg.punishInfo);
+  if (
+    info &&
+    Boolean(
+      info.punish_id ||
+        info.punishId ||
+        info.punish_type ||
+        info.punishType
+    )
+  ) {
+    return true;
+  }
+  if (method === 'WebcastControlMessage') {
+    const action = Number(msg && msg.action);
+    if (action === 2 || action === 3 || action === 4) {
+      return true;
+    }
+  }
+  if (appealUrl) {
+    return true;
+  }
+  for (const text of [title, body, toast, tips]) {
+    if (typeof text === 'string' && text && HOST_VIOLATION_KEYWORDS_RE.test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // The main window in 23565.46fad8ad.js handles NoticeMessage, IMMsg.Perception
 // and ControlMessage separately. Module 215106 retracts matching credit mutes.
-function hostNotice(method, msg, outerId) {
-  const info = msg.punish_info;
+function hostNotice(method, msg, outerId, rawPayloadBuf = null) {
+  if (!msg || typeof msg !== 'object') return null;
+  const info = msg.punish_info || msg.punishInfo;
   const perception = method === 'WebcastPerceptionMessage';
+  const isPunishMsg =
+    method === 'WebcastPunishEventMessage' || method === 'PunishEventMessage';
   if (perception && !info) return null;
+  const punishId = String((info && (info.punish_id || info.punishId)) || msg.punish_id || msg.punishId || '').trim();
   const event = {
     kind: 'hostNotice',
-    msgId: String(msg.common?.msg_id || outerId),
-    roomId: String(msg.common?.room_id || ''),
-    punishId: info?.punish_id || '',
+    msgId: String(msg.common?.msg_id || msg.common?.msgId || outerId || ''),
+    roomId: String(msg.common?.room_id || msg.common?.roomId || ''),
+    punishId,
   };
   if (perception && info.punish_type === 'muting_cancel' && info.punish_reason === 'CREDIT_MUTE') {
     return event.punishId ? { ...event, retract: true } : null;
   }
   if (method === 'WebcastNoticeMessage') {
-    event.title = hostText(msg.title);
-    event.body = hostText(msg.notice_content);
+    event.title = typeof msg.title === 'string' ? msg.title.trim() : hostText(msg.title);
+    event.body =
+      typeof msg.notice_content === 'string'
+        ? msg.notice_content.trim()
+        : hostText(msg.notice_content);
+  } else if (isPunishMsg) {
+    const titleStr = typeof msg.title === 'string' ? msg.title.trim() : hostText(msg.title);
+    const bodyStr =
+      (typeof msg.body === 'string' && msg.body.trim()) ||
+      (typeof msg.content === 'string' && msg.content.trim()) ||
+      hostText(msg.sub_title || msg.notice_content || msg.common?.display_text) ||
+      String(msg.common?.describe || '').trim();
+    const toastStr = typeof msg.toast === 'string' ? msg.toast.trim() : hostText(msg.toast);
+    if (titleStr) event.title = titleStr;
+    if (bodyStr) event.body = bodyStr;
+    if (toastStr) event.toast = toastStr;
   } else {
-    const dialog = perception ? msg.dialog : msg.perception_dialog;
+    const dialog = perception ? msg.dialog : msg.perception_dialog || msg.perceptionDialog;
     if (dialog?.title?.key && dialog.sub_title?.key) {
       event.title = hostText(dialog.title);
       event.body = hostText(dialog.sub_title);
     }
-    if (perception && msg.toast) event.toast = hostText(msg.toast);
+    if (perception && msg.toast) {
+      event.toast = typeof msg.toast === 'string' ? msg.toast.trim() : hostText(msg.toast);
+    }
+    if (method === 'WebcastControlMessage' && !event.title && !event.body) {
+      const tips = String(msg.tips || '').trim();
+      const action = Number(msg.action);
+      if (
+        tips &&
+        (Boolean(info) ||
+          ((action === 2 || action === 3 || action === 4) &&
+            (HOST_VIOLATION_KEYWORDS_RE.test(tips) ||
+              Boolean(extractTikTokAppealUrl(tips, rawPayloadBuf)))))
+      ) {
+        event.body = tips;
+      }
+    }
   }
-  return event.title || event.body || event.toast ? event : null;
+  if (!event.title && !event.body && !event.toast) {
+    return null;
+  }
+  const appealUrl = extractTikTokAppealUrl(
+    msg,
+    event.title,
+    event.body,
+    event.toast,
+    msg.tips,
+    rawPayloadBuf
+  );
+  if (appealUrl) {
+    event.appealUrl = appealUrl;
+  }
+  event.isViolation = Boolean(
+    detectHostNoticeViolation({
+      method,
+      msg,
+      punishId: event.punishId,
+      title: event.title,
+      body: event.body,
+      toast: event.toast,
+      tips: msg.tips,
+      appealUrl,
+    })
+  );
+  return event;
 }
 
 function createWebcastImCodec() {
@@ -948,9 +1174,10 @@ function createWebcastImCodec() {
   const SubNotifyMessage = root.lookupType('webcast.im.SubNotifyMessage');
   const EmoteChatMessage = root.lookupType('webcast.im.EmoteChatMessage');
   const RoomMessage = root.lookupType('webcast.im.RoomMessage');
-  const ControlMessage = root.lookupType('webcast.im.ControlMessage');
-  const NoticeMessage = root.lookupType('webcast.im.NoticeMessage');
-  const PerceptionMessage = root.lookupType('webcast.im.PerceptionMessage');
+      const ControlMessage = root.lookupType('webcast.im.ControlMessage');
+      const NoticeMessage = root.lookupType('webcast.im.NoticeMessage');
+      const PerceptionMessage = root.lookupType('webcast.im.PerceptionMessage');
+      const PunishEventMessage = root.lookupType('webcast.im.PunishEventMessage');
 
   const toObjOpts = { longs: String, defaults: false, arrays: true, objects: true };
 
@@ -1182,12 +1409,38 @@ function createWebcastImCodec() {
             text: content,
             timestampMs: safeNonNegInt(o.common && (o.common.create_time || o.common.createTime)) || Date.now(),
           });
-        } else if (method === 'WebcastNoticeMessage' || method === 'WebcastPerceptionMessage' ||
-                   method === 'WebcastControlMessage') {
-          const type = method === 'WebcastNoticeMessage' ? NoticeMessage :
-            method === 'WebcastPerceptionMessage' ? PerceptionMessage : ControlMessage;
-          const o = type.toObject(type.decode(payloadBuf), toObjOpts);
-          const notice = hostNotice(method, o, outerMsgId);
+        } else if (
+          method === 'WebcastNoticeMessage' ||
+          method === 'WebcastPerceptionMessage' ||
+          method === 'WebcastControlMessage' ||
+          method === 'WebcastPunishEventMessage' ||
+          method === 'PunishEventMessage'
+        ) {
+          let o = null;
+          const isPunish =
+            method === 'WebcastPunishEventMessage' || method === 'PunishEventMessage';
+          if (isPunish && payloadBuf.length > 0 && payloadBuf[0] === 0x7b) {
+            try {
+              const parsedJson = JSON.parse(payloadBuf.toString('utf8'));
+              if (parsedJson && typeof parsedJson === 'object') {
+                o = parsedJson;
+              }
+            } catch {
+              // Fall back to protobuf Common decoding below.
+            }
+          }
+          const type =
+            method === 'WebcastNoticeMessage'
+              ? NoticeMessage
+              : method === 'WebcastPerceptionMessage'
+                ? PerceptionMessage
+                : isPunish
+                  ? PunishEventMessage
+                  : ControlMessage;
+          if (!o) {
+            o = type.toObject(type.decode(payloadBuf), toObjOpts);
+          }
+          const notice = hostNotice(method, o, outerMsgId, payloadBuf);
           if (notice) events.push(notice);
           if (type !== ControlMessage) continue;
           const tips = String(o.tips || '').trim();
@@ -1339,6 +1592,9 @@ module.exports = {
   normalizeBoostedUsersResponse,
   IM_SOCIAL_ACTION,
   IM_MEMBER_ACTION,
+  extractTikTokAppealUrl,
+  detectHostNoticeViolation,
+  hostNotice,
   createWebcastImCodec,
   collectOrderedImageUrls,
   selectPreferredImageUrl,

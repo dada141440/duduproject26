@@ -147,6 +147,16 @@ impl StudioLiteApp {
         if !self.show_add_source_modal {
             return;
         }
+        if self.add_source_kind == LayerKind::MobileCast
+            && (!self.mobile_cast_installed || !is_mobile_casting_installed(&self.project_root))
+        {
+            if !is_mobile_casting_installed(&self.project_root) {
+                self.mobile_cast_installed = false;
+            }
+            self.show_add_source_modal = false;
+            self.hub.open = true;
+            return;
+        }
         let mut open = self.show_add_source_modal;
         let mut should_close = false;
         let mut confirm_add = false;
@@ -736,48 +746,58 @@ impl StudioLiteApp {
                     should_close = true;
                 }
                 LayerKind::MobileCast => {
-                    let proto = self.add_source_mobile_proto;
-                    let cast_name = if self.add_source_mobile_name.trim().is_empty() {
-                        receiver_name(proto).to_string()
+                    if !self.mobile_cast_installed
+                        || !is_mobile_casting_installed(&self.project_root)
+                    {
+                        if !is_mobile_casting_installed(&self.project_root) {
+                            self.mobile_cast_installed = false;
+                        }
+                        self.hub.open = true;
+                        should_close = true;
                     } else {
-                        self.add_source_mobile_name.trim().to_string()
-                    };
-                    let layer = ObsLayer {
-                        id: next_unique_id("layer"),
-                        name: if self.add_source_name.trim().is_empty() {
-                            "Mobile Cast".into()
+                        let proto = self.add_source_mobile_proto;
+                        let cast_name = if self.add_source_mobile_name.trim().is_empty() {
+                            receiver_name(proto).to_string()
                         } else {
-                            self.add_source_name.trim().into()
-                        },
-                        kind: LayerKind::MobileCast,
-                        source_key: format!("mobile_cast:{proto}:{cast_name}"),
-                        payload: json!({
-                            "protocol": proto,
-                            "castName": cast_name,
-                            "monitorType": 3,
-                        }),
-                        width: (ch * 9.0 / 16.0).min(cw).round(),
-                        height: ch,
-                        x: ((cw - (ch * 9.0 / 16.0).min(cw)) * 0.5).round(),
-                        y: 0.0,
-                        source_width: 720.0,
-                        source_height: 1280.0,
-                        show_cursor: false,
-                        force_winrt: false,
-                        ..ObsLayer::default()
-                    };
-                    let id = layer.id.clone();
-                    let layer = ObsLayer {
-                        visible: self.add_visible,
-                        ..layer
-                    };
-                    self.active_scene_mut().layers.push(layer);
-                    self.selected_layer_id = Some(id);
-                    if proto == 0 || proto == 1 {
-                        self.spawn_mobile_cast_firewall_check(false);
+                            self.add_source_mobile_name.trim().to_string()
+                        };
+                        let layer = ObsLayer {
+                            id: next_unique_id("layer"),
+                            name: if self.add_source_name.trim().is_empty() {
+                                "Mobile Cast".into()
+                            } else {
+                                self.add_source_name.trim().into()
+                            },
+                            kind: LayerKind::MobileCast,
+                            source_key: format!("mobile_cast:{proto}:{cast_name}"),
+                            payload: json!({
+                                "protocol": proto,
+                                "castName": cast_name,
+                                "monitorType": 3,
+                            }),
+                            width: (ch * 9.0 / 16.0).min(cw).round(),
+                            height: ch,
+                            x: ((cw - (ch * 9.0 / 16.0).min(cw)) * 0.5).round(),
+                            y: 0.0,
+                            source_width: 720.0,
+                            source_height: 1280.0,
+                            show_cursor: false,
+                            force_winrt: false,
+                            ..ObsLayer::default()
+                        };
+                        let id = layer.id.clone();
+                        let layer = ObsLayer {
+                            visible: self.add_visible,
+                            ..layer
+                        };
+                        self.active_scene_mut().layers.push(layer);
+                        self.selected_layer_id = Some(id);
+                        if proto == 0 || proto == 1 {
+                            self.spawn_mobile_cast_firewall_check(false);
+                        }
+                        self.mark_scene_dirty();
+                        should_close = true;
                     }
-                    self.mark_scene_dirty();
-                    should_close = true;
                 }
                 LayerKind::Image => {
                     let p = self.add_source_image_path.trim().to_string();

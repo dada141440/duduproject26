@@ -317,6 +317,33 @@ function createAuthenticatedPipeServers({
   };
 }
 
+const DEFAULT_TIKTOK_APPEAL_URL = 'https://livecenter.tiktok.com/';
+
+function validateTikTokAppealUrl(raw) {
+  const s = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:') {
+      return null;
+    }
+    if (u.username || u.password) {
+      return null;
+    }
+    const host = u.hostname.toLowerCase().replace(/\.$/, '');
+    if (host !== 'tiktok.com' && !host.endsWith('.tiktok.com')) {
+      return null;
+    }
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+function resolveTikTokAppealUrl(raw) {
+  return validateTikTokAppealUrl(raw) || DEFAULT_TIKTOK_APPEAL_URL;
+}
+
 function validateBrowserSourceUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return null;
@@ -419,17 +446,41 @@ function isSolidOpaqueWhiteBgra(bgra, width, height) {
   return sampled > 0 && whiteCount / sampled >= 0.98;
 }
 
+const IMAGE_BACKED_LAYER_KINDS = Object.freeze(
+  new Set([
+    'image',
+    'text',
+    'color',
+    'slideshow',
+    'alert_box',
+    'viewer_wishes',
+    'stream_alert',
+  ])
+);
+
+function isImageBackedLayerKind(kind) {
+  return IMAGE_BACKED_LAYER_KINDS.has(String(kind || '').trim().toLowerCase());
+}
+
 function buildSceneLayerSignature(layer) {
   const normKind = String((layer && layer.kind) || 'monitor').trim().toLowerCase();
   const payload = layer && layer.payload && typeof layer.payload === 'object' ? layer.payload : null;
+  const restartOnActive = Boolean(
+    layer &&
+      (layer.mediaRestartOnActive === true ||
+        (payload && (payload.restartOnActive === true || payload.mediaRestartOnActive === true)))
+  );
   return JSON.stringify({
     kind: normKind,
     sourceKey: (layer && layer.sourceKey) || '',
     imagePath: (layer && layer.imagePath) || '',
+    assetRev: IMAGE_BACKED_LAYER_KINDS.has(normKind)
+      ? `ar:${payload && payload.assetRev !== undefined && payload.assetRev !== null ? String(payload.assetRev) : ''}`
+      : undefined,
     mediaPath: (layer && layer.mediaPath) || '',
     mediaLoop: !layer || layer.mediaLoop !== false,
     mediaHardDecode: !layer || layer.mediaHardDecode !== false,
-    mediaRestartOnActive: Boolean(layer && layer.mediaRestartOnActive),
+    mediaRestartOnActive: restartOnActive,
     mediaAudio:
       normKind === 'media'
         ? [layer.mediaVolume ?? 1, Boolean(layer.mediaMuted), Number(payload?.monitorType) || 1]
@@ -714,6 +765,9 @@ module.exports = {
   dispatchRpcLine,
   verifyPipeHelloLine,
   createAuthenticatedPipeServers,
+  DEFAULT_TIKTOK_APPEAL_URL,
+  validateTikTokAppealUrl,
+  resolveTikTokAppealUrl,
   validateBrowserSourceUrl,
   isAllowedBrowserNavigationUrl,
   redactUrl,
@@ -722,6 +776,7 @@ module.exports = {
   clampBrowserSourceDimensions,
   sanitizeBrowserUserAgent,
   isSolidOpaqueWhiteBgra,
+  isImageBackedLayerKind,
   buildSceneLayerSignature,
   browserFrameArtifactFilenames,
   isManagedBrowserFrameFile,
