@@ -1800,6 +1800,7 @@ const {
   destroyBrowserSource,
   destroyAllBrowserSources,
   createBrowserVisualLayer,
+  createChromiumCameraVisualLayer,
 } = createBrowserSourceRuntime({
   BROWSER_DEBUG_LOG_KEEP_BYTES,
   BROWSER_DEBUG_LOG_MAX_BYTES,
@@ -2035,13 +2036,38 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       }
     }
     const hadEnumeratedFormats = videoCapFormats.length > 0;
-    const createParam = buildCameraCreateParam(layer, videoCapFormats, videoDevice);
+    let createParam = buildCameraCreateParam(layer, videoCapFormats, videoDevice);
     let sourceWidth = Math.abs(Number(createParam.videoCapFormat?.size?.x) || 1280);
     let sourceHeight = Math.abs(Number(createParam.videoCapFormat?.size?.y) || 720);
     let uniAttr = buildVisualUniAttrFromLayer({ ...layer, sourceWidth, sourceHeight }, canvasW, canvasH, fps, 6);
-    const res = await callMediaSdk('ls_camera.Create', { visualUniAttr: uniAttr, createParam });
+    let res = await callMediaSdk('ls_camera.Create', { visualUniAttr: uniAttr, createParam }).catch(() => null);
+    // When EnumFormats was empty (e.g. GetStreamCaps omitted), try YUY2 (6) once before falling back
+    // to Chromium MediaFoundation / FORMAT_VideoInfo2 capture.
+    if ((!res?.visualId || res.visualId === '0') && !hadEnumeratedFormats) {
+      const yuy2Param = {
+        ...createParam,
+        videoCapFormat: { ...createParam.videoCapFormat, format: 6 },
+      };
+      res = await callMediaSdk('ls_camera.Create', {
+        visualUniAttr: uniAttr,
+        createParam: yuy2Param,
+      }).catch(() => null);
+      if (res?.visualId && res.visualId !== '0') {
+        createParam = yuy2Param;
+      }
+    }
     if (!res?.visualId || res.visualId === '0') {
-      throw new Error(describeCameraCreateFailure(res, hadEnumeratedFormats));
+      // WDM/AVStream FORMAT_VideoInfo2 virtual cameras (such as Iriun Webcam) are rejected by
+      // dshow_visual_source.dll VideoInputPin::CheckMediaType; open them via Chromium MediaFoundation.
+      try {
+        return await createChromiumCameraVisualLayer(layer, videoDevice, canvasW, canvasH, fps);
+      } catch (mfErr) {
+        const msg = mfErr && mfErr.message ? String(mfErr.message) : '';
+        if (msg && !/Capture service unavailable/i.test(msg)) {
+          throw mfErr;
+        }
+        throw new Error(describeCameraCreateFailure(res, hadEnumeratedFormats));
+      }
     }
     if (!hadEnumeratedFormats) {
       const info = await callMediaSdk('ls_camera.GetCameraInfo', { visualId: res.visualId }, 2500).catch(() => null);
@@ -2588,7 +2614,10 @@ async function cleanupDeferredTransitionScene(oldCanvasId) {
       state.lastBytelinkDestroyAt = Date.now();
       state.lastMobileCastStatus = null;
     }
-    if (vEntry.kind === 'browser' && state.browserWindows.get(clientId)?.visualId === vEntry.visualId) {
+    if (
+      (vEntry.kind === 'browser' || vEntry.kind === 'camera') &&
+      state.browserWindows.get(clientId)?.visualId === vEntry.visualId
+    ) {
       destroyBrowserSource(clientId);
     }
     clearGameFallbackTimer(clientId);

@@ -1,6 +1,11 @@
 'use strict';
 
+const http = require('node:http');
+const crypto = require('node:crypto');
 const visuals = require('./visual_sources.js');
+const sceneVisual = require('../protocol/scene_visual.js');
+
+const CAMERA_CAPTURE_PARTITION = 'camera-capture';
 
 // Editor coordinates only: the browser viewport and the video sent to the SDK stay intact.
 function visibleBrowserRect(image) {
@@ -115,6 +120,15 @@ function destroyBrowserSource(clientId, options = {}) {
     rec.pendingImage = null;
     rec.boundsImage = null;
     rec.lastPng = null;
+    if (rec.isCamera && rec.win && !rec.win.isDestroyed()) {
+      try {
+        rec.win.webContents
+          .executeJavaScript('window.__ttlStopCam && window.__ttlStopCam()')
+          .catch(() => {});
+      } catch {
+        // Best-effort camera stream release before destroying the host window.
+      }
+    }
     if (rec.native && !rec.win.isDestroyed()) {
       try {
         rec.win.webContents.stopCapture();
@@ -667,9 +681,361 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
     };
 }
 
+  let cameraSessionConfigured = false;
+  function ensureCameraCaptureSession() {
+    if (cameraSessionConfigured) return;
+    const ses = electron?.session?.fromPartition?.(CAMERA_CAPTURE_PARTITION);
+    if (!ses) return;
+    const isMedia = (perm) => perm === 'media' || perm === 'videoCapture' || perm === 'camera';
+    if (typeof ses.setPermissionRequestHandler === 'function') {
+      ses.setPermissionRequestHandler((_wc, perm, cb) => cb(isMedia(perm)));
+    }
+    if (typeof ses.setPermissionCheckHandler === 'function') {
+      ses.setPermissionCheckHandler((_wc, perm) => isMedia(perm));
+    }
+    cameraSessionConfigured = true;
+  }
+
+  async function loadLocalCameraCapturePage(win) {
+    const tokenPath = `/cam/${crypto.randomBytes(16).toString('hex')}`;
+    const server = http.createServer((req, res) => {
+      if (req.method === 'GET' && req.url === tokenPath) {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        res.end(sceneVisual.buildCameraCaptureHtml());
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const addr = server.address();
+    const localUrl = `http://127.0.0.1:${addr.port}${tokenPath}`;
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.on('will-navigate', (event, targetUrl) => {
+      if (targetUrl !== localUrl) event.preventDefault();
+    });
+    win.webContents.on('will-redirect', (event, targetUrl) => {
+      if (targetUrl !== localUrl) event.preventDefault();
+    });
+    try {
+      await win.loadURL(localUrl);
+    } finally {
+      try {
+        server.close();
+      } catch {
+        // Ephemeral 127.0.0.1 server already closed.
+      }
+    }
+  }
+
+  // Fallback camera capture through Chromium's Windows Media Foundation / FORMAT_VideoInfo2
+  // pipeline for WDM/AVStream virtual cameras (such as Iriun Webcam) that MediaSDK's
+  // dshow_visual_source.dll VideoInputPin::CheckMediaType rejects with E_INVALIDARG.
+  async function createChromiumCameraVisualLayer(layer, videoDevice, canvasW, canvasH, fps) {
+    const clientId = String(layer.id);
+    destroyBrowserSource(clientId);
+    ensureCameraCaptureSession();
+
+    const reqW = Math.max(160, Math.min(3840, Math.round(Number(layer.sourceWidth) || 1280)));
+    const reqH = Math.max(120, Math.min(2160, Math.round(Number(layer.sourceHeight) || 720)));
+    const reqFps = Math.max(5, Math.min(60, Math.round(Number(layer.cameraFps) || fps || 30)));
+    const captureDll = path.resolve(appDir, '../../capture_service_client.dll');
+    const plugin = path.join(appDir, 'electron/sdk/lib/MediaSDK_V2/plugins/browser_visual_source.dll');
+    const canUseNative =
+      typeof electron?.webContents?.captureServiceName === 'function' &&
+      fs.existsSync(captureDll) &&
+      fs.existsSync(plugin);
+
+    const openCamWin = (offscreen) =>
+      new BrowserWindow({
+        width: reqW,
+        height: reqH,
+        useContentSize: true,
+        show: false,
+        enableLargerThanScreen: true,
+        skipTaskbar: true,
+        frame: false,
+        transparent: false,
+        backgroundColor: '#000000',
+        webPreferences: {
+          partition: CAMERA_CAPTURE_PARTITION,
+          offscreen,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          backgroundThrottling: false,
+        },
+      });
+
+    let win = openCamWin(!canUseNative);
+    let native = false;
+    let res = null;
+    let uniAttr = null;
+    let actualW = reqW;
+    let actualH = reqH;
+
+    try {
+      try {
+        win.webContents.setBackgroundThrottling(false);
+      } catch {
+        // Ignore if unsupported in test doubles.
+      }
+      await loadLocalCameraCapturePage(win);
+      const mediaDevs = await win.webContents.executeJavaScript('window.__ttlEnumerateCams()');
+      const matched = sceneVisual.matchChromiumVideoInputDevice(videoDevice, mediaDevs);
+      if (!matched) {
+        throw new Error(sceneVisual.describeChromiumCameraError('NotFoundError', videoDevice?.name || layer.name));
+      }
+      const started = await win.webContents.executeJavaScript(
+        `window.__ttlStartCam(${JSON.stringify(matched.deviceId)}, ${reqW}, ${reqH}, ${reqFps})`
+      );
+      if (!started?.ok) {
+        throw new Error(sceneVisual.describeChromiumCameraError(started?.name, videoDevice?.name || layer.name));
+      }
+      actualW = Math.max(16, Math.min(3840, Math.round(Number(started.width) || reqW)));
+      actualH = Math.max(16, Math.min(2160, Math.round(Number(started.height) || reqH)));
+      win.setContentSize(actualW, actualH);
+
+      if (canUseNative) {
+        try {
+          const token = electron.webContents.captureServiceName();
+          if (!token || typeof win.webContents.startCapture !== 'function') {
+            throw new Error('Capture service unavailable');
+          }
+          uniAttr = buildVisualUniAttrFromLayer(
+            { ...layer, sourceWidth: actualW, sourceHeight: actualH },
+            canvasW,
+            canvasH,
+            fps,
+            8
+          );
+          res = await callMediaSdk('ls_browser.Create', {
+            visualUniAttr: uniAttr,
+            createParam: { token, captureDll, deviceId: win.webContents.id },
+          });
+          if (!res?.visualId || res.visualId === '0') {
+            throw new Error('No camera capture visual');
+          }
+          await bindCaptureService(Number(state.mediaServerPid));
+          const capMaxW = Math.min(3840, Math.max(actualW, reqW, 1920));
+          const capMaxH = Math.min(2160, Math.max(actualH, reqH, 1920));
+          win.webContents.startCapture({
+            width: capMaxW,
+            height: capMaxH,
+            pixel_format: 'ARGB',
+            resolution_change_policy: 'ANY_WITHIN_LIMIT',
+            audio: false,
+            sample_rate: 8000,
+            frames_per_buffer: 1024,
+            buffer_type: 'SharedMemory',
+            frame_rate: reqFps,
+          });
+          native = true;
+        } catch {
+          if (res?.visualId && res.visualId !== '0') {
+            await callMediaSdk('ls_visual.Remove', { visualIds: [res.visualId] }).catch(() => {});
+          }
+          res = null;
+        }
+      }
+
+      let slot0 = '';
+      let slot1 = '';
+      if (!native) {
+        if (canUseNative) {
+          // Switch from non-offscreen window to offscreen paint window for compatibility fallback.
+          try {
+            await win.webContents.executeJavaScript('window.__ttlStopCam && window.__ttlStopCam()');
+          } catch {
+            // Best-effort track teardown before switching window mode.
+          }
+          win.destroy();
+          win = openCamWin(true);
+          try {
+            win.webContents.setBackgroundThrottling(false);
+          } catch {
+            // Ignore if unsupported in test doubles.
+          }
+          await loadLocalCameraCapturePage(win);
+          const startedCompat = await win.webContents.executeJavaScript(
+            `window.__ttlStartCam(${JSON.stringify(matched.deviceId)}, ${reqW}, ${reqH}, ${reqFps})`
+          );
+          if (!startedCompat?.ok) {
+            throw new Error(
+              sceneVisual.describeChromiumCameraError(startedCompat?.name, videoDevice?.name || layer.name)
+            );
+          }
+          actualW = Math.max(16, Math.min(3840, Math.round(Number(startedCompat.width) || reqW)));
+          actualH = Math.max(16, Math.min(2160, Math.round(Number(startedCompat.height) || reqH)));
+          win.setContentSize(actualW, actualH);
+        }
+        win.webContents.setFrameRate(reqFps);
+        const frameDir = path.join(userDataDir, 'browser_frames');
+        fs.mkdirSync(frameDir, { recursive: true });
+        const safeId = sanitizeBrowserLayerId(clientId);
+        slot0 = path.join(frameDir, `browser_${safeId}_0.png`);
+        slot1 = path.join(frameDir, `browser_${safeId}_1.png`);
+        fs.writeFileSync(slot0, TRANSPARENT_1X1_PNG);
+        uniAttr = buildVisualUniAttrFromLayer(
+          { ...layer, sourceWidth: actualW, sourceHeight: actualH },
+          canvasW,
+          canvasH,
+          fps,
+          5
+        );
+        res = await callMediaSdk('ls_image.Create', {
+          visualUniAttr: uniAttr,
+          createParam: { materialParam: { path: slot0, size: { x: actualW, y: actualH }, loop: true } },
+        });
+        if (!res?.visualId || res.visualId === '0') {
+          throw new Error('Could not open camera visual');
+        }
+      }
+
+      const rec = {
+        win,
+        native,
+        isCamera: true,
+        visualId: res.visualId,
+        sourceId: res.sourceId,
+        slot: 1,
+        paintInflight: false,
+        pendingImage: null,
+        flushTimer: null,
+        previewTimer: null,
+        captureTimer: null,
+        readyTimer: null,
+        setAutoFit: () => {},
+        updateSampling: () => {},
+        logDebug: () => {},
+      };
+      state.browserWindows.set(clientId, rec);
+
+      win.webContents.on('console-message', (...args) => {
+        const c = normalizeConsoleMessageArgs(...args);
+        if (!c.message || !c.message.startsWith(sceneVisual.CAMERA_RESIZE_PREFIX)) return;
+        const dims = c.message.slice(sceneVisual.CAMERA_RESIZE_PREFIX.length).split('x');
+        const nw = Math.round(Number(dims[0]) || 0);
+        const nh = Math.round(Number(dims[1]) || 0);
+        if (nw < 16 || nh < 16 || state.browserWindows.get(clientId) !== rec || win.isDestroyed()) {
+          return;
+        }
+        win.setContentSize(nw, nh);
+        const vEntry = state.visualLayerMap?.get?.(clientId);
+        if (vEntry && vEntry.visualId === rec.visualId && (vEntry.sourceWidth !== nw || vEntry.sourceHeight !== nh)) {
+          vEntry.sourceWidth = nw;
+          vEntry.sourceHeight = nh;
+          const cw = Number(state.canvasWidth) || canvasW;
+          const ch = Number(state.canvasHeight) || canvasH;
+          const cfps = Number(state.canvasFps) || fps;
+          const nextAttr = buildVisualUniAttrFromLayer(
+            { ...vEntry.layer, sourceWidth: nw, sourceHeight: nh },
+            cw,
+            ch,
+            cfps,
+            native ? 8 : 5
+          );
+          callMediaSdk('ls_visual.SetVisualUniAttr', {
+            visualId: rec.visualId,
+            visualUniAttr: nextAttr,
+          }, 2500).catch(() => {});
+          sendEvent('mediasdk.layerUpdated', {
+            id: clientId,
+            sourceWidth: nw,
+            sourceHeight: nh,
+            method: 'camera_mf',
+          });
+        }
+      });
+
+      if (!native) {
+        const minIntervalMs = Math.max(16, Math.round(1000 / reqFps));
+        let lastFlushAt = 0;
+        const flushCamFrame = () => {
+          if (checkShuttingDown() || rec.paintInflight || !rec.pendingImage || state.browserWindows.get(clientId) !== rec) {
+            return;
+          }
+          const img = rec.pendingImage;
+          rec.pendingImage = null;
+          rec.paintInflight = true;
+          lastFlushAt = Date.now();
+          const png = img.toPNG();
+          const targetSlot = rec.slot === 0 ? slot0 : slot1;
+          rec.slot = rec.slot === 0 ? 1 : 0;
+          fs.promises
+            .writeFile(targetSlot, png)
+            .then(() =>
+              serialize(() => {
+                if (checkShuttingDown() || state.browserWindows.get(clientId) !== rec) return;
+                const target = state.visualLayerMap.get(clientId) ?? rec;
+                return visuals.replaceImageSource(callMediaSdk, target, targetSlot);
+              })
+            )
+            .catch(() => {})
+            .finally(() => {
+              rec.paintInflight = false;
+              if (rec.pendingImage && state.browserWindows.get(clientId) === rec) {
+                const wait = Math.max(0, minIntervalMs - (Date.now() - lastFlushAt));
+                rec.flushTimer = setTimeout(() => {
+                  rec.flushTimer = null;
+                  flushCamFrame();
+                }, wait);
+              }
+            });
+        };
+        win.webContents.on('paint', (_evt, _dirty, image) => {
+          if (!image || image.isEmpty() || state.browserWindows.get(clientId) !== rec) return;
+          rec.pendingImage = image;
+          if (!rec.paintInflight && !rec.flushTimer) {
+            const wait = Math.max(0, minIntervalMs - (Date.now() - lastFlushAt));
+            if (wait === 0) flushCamFrame();
+            else {
+              rec.flushTimer = setTimeout(() => {
+                rec.flushTimer = null;
+                flushCamFrame();
+              }, wait);
+            }
+          }
+        });
+      }
+
+      return {
+        visualId: res.visualId,
+        sourceId: res.sourceId,
+        effectiveType: native ? 8 : 5,
+        backend: native ? 'ls_browser' : 'ls_image',
+        method: 'camera_mf',
+        windowParam: null,
+        matchedLive: true,
+        sourceWidth: actualW,
+        sourceHeight: actualH,
+        uniAttr,
+      };
+    } catch (err) {
+      try {
+        if (win && !win.isDestroyed()) {
+          win.webContents
+            .executeJavaScript('window.__ttlStopCam && window.__ttlStopCam()')
+            .catch(() => {});
+          win.destroy();
+        }
+      } catch {
+        // Best-effort cleanup when camera initialization fails.
+      }
+      throw err;
+    }
+  }
+
   return {
     destroyBrowserSource,
     destroyAllBrowserSources,
     createBrowserVisualLayer,
+    createChromiumCameraVisualLayer,
   };
 };

@@ -549,7 +549,8 @@ function resolveLayerWithLiveSourceSize(layer, entry = null) {
     backend === 'ls_monitor' ||
     backend === 'ls_bytelink' ||
     backend === 'ls_fav' ||
-    backend === 'ls_camera';
+    backend === 'ls_camera' ||
+    String(entry.kind || '').toLowerCase() === 'camera';
   if (!isLiveCaptureBackend) {
     return safeLayer;
   }
@@ -1197,10 +1198,12 @@ function buildCameraCreateParam(layer = {}, formats = [], resolvedDevice = null)
   }
 
   if (!best) {
+    // Verified in dshow_visual_source.dll FindMatchingStreamCaps (0x1800395c6): format=0
+    // (PIXEL_FORMAT_UNKNOWN) never matches GuidToMediaSdkPixelFormat, so default to NV12 (3).
     return {
       videoDevice,
       videoCapFormat: {
-        format: 0,
+        format: 3,
         size: { x: width, y: height },
         rate: fps,
         minRate: 0,
@@ -1470,6 +1473,136 @@ function parseCastMateEventPayload(event = {}) {
   return null;
 }
 
+// Strip Chromium's trailing USB "(vid:pid)" suffix, e.g. "HD Pro Webcam C920 (046d:082d)" -> "HD Pro Webcam C920".
+function cleanChromiumCameraLabel(raw = '') {
+  return String(raw || '')
+    .replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/i, '')
+    .trim();
+}
+
+function extractCameraSlotSuffix(cleanName = '') {
+  const m = String(cleanName || '').match(/(?:#|\()\s*(\d+)\s*\)?$/);
+  return m ? Number(m[1]) : 1;
+}
+
+// Match a DirectShow camera device against Chromium navigator.mediaDevices.enumerateDevices()
+// entries so WDM/AVStream FORMAT_VideoInfo2 virtual cameras (such as Iriun Webcam, which
+// dshow_visual_source.dll VideoInputPin::CheckMediaType rejects with E_INVALIDARG) open cleanly
+// through Chromium's Windows Media Foundation / DirectShow capture pipeline.
+function matchChromiumVideoInputDevice(wantedDevice = {}, mediaDevices = []) {
+  const list = Array.isArray(mediaDevices)
+    ? mediaDevices.filter((d) => d && typeof d.deviceId === 'string' && d.deviceId.trim())
+    : [];
+  if (list.length === 0) return null;
+  const sanitized = sanitizeCameraDevice(wantedDevice);
+  const wantedRaw = sanitized.name;
+  const wantedClean = cleanChromiumCameraLabel(wantedRaw);
+  if (!wantedClean) {
+    return list.length === 1 ? list[0] : null;
+  }
+  const wantedLow = wantedClean.toLowerCase();
+  const wantedSlot = extractCameraSlotSuffix(wantedClean);
+
+  const exactRaw = list.find((d) => String(d.label || '').trim() === wantedRaw);
+  if (exactRaw) return exactRaw;
+
+  const exactClean = list.find(
+    (d) => cleanChromiumCameraLabel(d.label).toLowerCase() === wantedLow
+  );
+  if (exactClean) return exactClean;
+
+  const partial = list.find((d) => {
+    const dc = cleanChromiumCameraLabel(d.label);
+    const dl = dc.toLowerCase();
+    if (!dl) return false;
+    if (extractCameraSlotSuffix(dc) !== wantedSlot) return false;
+    return dl.includes(wantedLow) || wantedLow.includes(dl);
+  });
+  return partial || null;
+}
+
+function describeChromiumCameraError(errName = '', camName = '') {
+  const n = String(errName || '').trim();
+  const label = String(camName || '').trim() || 'Camera';
+  if (n === 'NotReadableError' || n === 'TrackStartError') {
+    return `${label} is busy in another app. Close other camera apps (OBS, browser, Discord) and try again.`;
+  }
+  if (n === 'NotAllowedError' || n === 'PermissionDeniedError' || n === 'SecurityError') {
+    return 'Camera access is blocked by Windows. Enable Windows Settings > Privacy & security > Camera, then try again.';
+  }
+  if (n === 'NotFoundError' || n === 'DevicesNotFoundError' || n === 'OverconstrainedError') {
+    return `${label} is not available. Open the camera app (e.g. Iriun / Camo) or reconnect the device, then click Refresh in Properties.`;
+  }
+  return `Could not open ${label}. Make sure the camera app is running and not locked by another program.`;
+}
+
+const CAMERA_RESIZE_PREFIX = '__TTL_CAM_RESIZE__:';
+
+function buildCameraCaptureHtml() {
+  return [
+    '<!doctype html><html><head><meta charset="utf-8">',
+    '<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}video{width:100%;height:100%;object-fit:fill;display:block;background:#000}</style>',
+    '</head><body><video id="v" autoplay playsinline muted></video><script>',
+    '(() => {',
+    '  let activeStream = null;',
+    '  const video = document.getElementById("v");',
+    '  window.__ttlStopCam = () => {',
+    '    try { video.srcObject = null; if (activeStream) { activeStream.getTracks().forEach((t) => { try { t.stop(); } catch {} }); activeStream = null; } } catch {}',
+    '  };',
+    '  video.addEventListener("resize", () => {',
+    '    if (video.videoWidth >= 16 && video.videoHeight >= 16) {',
+    `      console.log(${JSON.stringify(CAMERA_RESIZE_PREFIX)} + video.videoWidth + "x" + video.videoHeight);`,
+    '    }',
+    '  });',
+    '  window.__ttlEnumerateCams = async () => {',
+    '    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return [];',
+    '    let list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");',
+    '    if (list.length > 0 && list.every((d) => !d.label)) {',
+    '      for (const cand of list) {',
+    '        try {',
+    '          const probe = await navigator.mediaDevices.getUserMedia({ audio: false, video: cand.deviceId ? { deviceId: { exact: cand.deviceId } } : true });',
+    '          probe.getTracks().forEach((t) => { try { t.stop(); } catch {} });',
+    '          list = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");',
+    '          if (list.some((d) => d.label)) break;',
+    '        } catch {}',
+    '      }',
+    '    }',
+    '    return list.map((d) => ({ deviceId: d.deviceId, label: d.label || "" }));',
+    '  };',
+    '  window.__ttlStartCam = async (deviceId, reqW, reqH, reqFps) => {',
+    '    window.__ttlStopCam();',
+    '    let stream = null;',
+    '    try {',
+    '      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { deviceId: { exact: deviceId }, width: { ideal: reqW }, height: { ideal: reqH }, frameRate: { ideal: reqFps, max: Math.max(reqFps, 60) } } });',
+    '    } catch (firstErr) {',
+    '      try {',
+    '        stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { deviceId: { exact: deviceId } } });',
+    '      } catch (secondErr) {',
+    '        const e = secondErr || firstErr || {};',
+    '        return { ok: false, name: String(e.name || "Error"), message: String(e.message || e) };',
+    '      }',
+    '    }',
+    '    activeStream = stream;',
+    '    video.srcObject = stream;',
+    '    try { await video.play(); } catch {}',
+    '    const deadline = Date.now() + 5500;',
+    '    while (Date.now() < deadline) {',
+    '      if (video.videoWidth >= 16 && video.videoHeight >= 16) return { ok: true, width: video.videoWidth, height: video.videoHeight };',
+    '      await new Promise((r) => setTimeout(r, 40));',
+    '    }',
+    '    const track = stream.getVideoTracks()[0];',
+    '    const settings = (track && typeof track.getSettings === "function" && track.getSettings()) || {};',
+    '    const sw = Number(settings.width) || 0;',
+    '    const sh = Number(settings.height) || 0;',
+    '    if (sw >= 16 && sh >= 16) return { ok: true, width: sw, height: sh };',
+    '    window.__ttlStopCam();',
+    '    return { ok: false, name: "NotReadableError", message: "Timed out waiting for first camera frame" };',
+    '  };',
+    '})();',
+    '</script></body></html>',
+  ].join('\n');
+}
+
 module.exports = {
   shouldCaptureGameViaWindowWgc,
   computeWindowClientCrop,
@@ -1490,6 +1623,11 @@ module.exports = {
   cameraPresetForSize,
   describeCameraCreateFailure,
   buildCameraCreateParam,
+  cleanChromiumCameraLabel,
+  matchChromiumVideoInputDevice,
+  describeChromiumCameraError,
+  CAMERA_RESIZE_PREFIX,
+  buildCameraCaptureHtml,
   buildFavCreateParam,
   buildCanvasTransitionFilterPayload,
   layoutCanvasId,

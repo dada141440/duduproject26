@@ -614,7 +614,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
             throw new Error('MediaSDK did not create a usable visual.');
           }
         } catch (err) {
-          if (normKind === 'browser') destroyBrowserSource(clientId);
+          if (normKind === 'browser' || normKind === 'camera') destroyBrowserSource(clientId);
           sourceFailed(layer, err);
         }
       } else {
@@ -671,7 +671,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
             if (!rebuild) sourceFailed(entry.layer, failures.get(entry.visualId));
             state.visualLayerMap.delete(clientId);
             state.visualRuntimeState.delete(entry.visualId);
-            if (entry.kind === 'browser') destroyBrowserSource(clientId);
+            if (entry.kind === 'browser' || entry.kind === 'camera') destroyBrowserSource(clientId);
           }
           await callMediaSdk('ls_visual.Remove', { visualIds: [...failures.keys()] })
             .catch(err => warnScene('removeUnattachedVisuals', err));

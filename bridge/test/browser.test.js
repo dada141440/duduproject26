@@ -402,6 +402,15 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
         };
         wc.executeJavaScript = async (code) => {
           this.execScripts.push(code);
+          if (code === 'window.__ttlEnumerateCams()') {
+            return [
+              { deviceId: 'mf_c920', label: 'HD Pro Webcam C920 (046d:082d)' },
+              { deviceId: 'mf_iriun_1', label: 'Iriun Webcam' },
+            ];
+          }
+          if (String(code).startsWith('window.__ttlStartCam(')) {
+            return { ok: true, width: 1280, height: 720 };
+          }
           return { before: 'visible', after: 'visible', hidden: false, hasFocus: true };
         };
         wc.insertCSS = async (css) => {
@@ -428,6 +437,11 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
       }
       async loadURL(url) {
         this.loadedUrl = url;
+        if (String(url).startsWith('http://127.0.0.1:')) {
+          const resp = await fetch(url);
+          this.fetchedLocalHtmlStatus = resp.status;
+          this.fetchedLocalHtmlBody = await resp.text();
+        }
       }
     }
 
@@ -660,6 +674,69 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
     assert.equal(reconnected.backend, 'ls_browser');
     assert.equal(connectedPid, 884);
     native.destroyBrowserSource('reconnect');
+
+    // Chromium MediaFoundation camera fallback for Iriun Webcam (FORMAT_VideoInfo2)
+    state.visualLayerMap = new Map();
+    const iriunLayer = {
+      id: 'cam_iriun',
+      name: 'Iriun Webcam',
+      kind: 'camera',
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      cameraFps: 30,
+    };
+    const iriunCam = await native.createChromiumCameraVisualLayer(
+      iriunLayer,
+      { id: '@device:pnp:iriun', name: 'Iriun Webcam' },
+      1920,
+      1080,
+      60
+    );
+    const camWin = createdWindows.at(-1);
+    assert.equal(iriunCam.backend, 'ls_browser');
+    assert.equal(iriunCam.method, 'camera_mf');
+    assert.equal(iriunCam.sourceWidth, 1280);
+    assert.equal(iriunCam.sourceHeight, 720);
+    assert.equal(camWin.fetchedLocalHtmlStatus, 200);
+    assert.match(camWin.fetchedLocalHtmlBody, /__ttlStartCam/);
+    // Ephemeral 127.0.0.1 server must close immediately after loadURL
+    await assert.rejects(() => fetch(camWin.loadedUrl));
+    assert.deepEqual(camWin.contentSize, [1280, 720]);
+    assert.equal(camWin.opts.webPreferences.partition, 'camera-capture');
+    assert.equal(camWin.capture.frame_rate, 30);
+
+    // Live phone connection / orientation resize in Iriun updates viewport & MediaSDK transform
+    state.visualLayerMap.set('cam_iriun', {
+      visualId: iriunCam.visualId,
+      kind: 'camera',
+      backend: 'ls_browser',
+      method: 'camera_mf',
+      sourceWidth: 1280,
+      sourceHeight: 720,
+      layer: iriunLayer,
+    });
+    camWin.webContents.emit('console-message', {}, 0, '__TTL_CAM_RESIZE__:1080x1920', 1, '');
+    assert.deepEqual(camWin.contentSize, [1080, 1920]);
+    assert.equal(state.visualLayerMap.get('cam_iriun').sourceWidth, 1080);
+    assert.equal(state.visualLayerMap.get('cam_iriun').sourceHeight, 1920);
+    assert.equal(
+      events.some(
+        (e) =>
+          e.name === 'mediasdk.layerUpdated' &&
+          e.data.id === 'cam_iriun' &&
+          e.data.sourceWidth === 1080 &&
+          e.data.sourceHeight === 1920
+      ),
+      true
+    );
+
+    native.destroyBrowserSource('cam_iriun');
+    assert.equal(
+      camWin.execScripts.some((s) => s.includes('__ttlStopCam')),
+      true
+    );
+    assert.equal(camWin.capture, null);
+    assert.equal(camWin.destroyed, true);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

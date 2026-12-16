@@ -57,6 +57,9 @@ const {
   cameraPresetForSize,
   describeCameraCreateFailure,
   buildCameraCreateParam,
+  cleanChromiumCameraLabel,
+  matchChromiumVideoInputDevice,
+  describeChromiumCameraError,
   buildFavCreateParam,
   buildRecordStreamConfig,
   buildCanvasTransitionFilterPayload,
@@ -317,12 +320,49 @@ test('camera selects a supported mode without inventing a frame rate and falls b
   const fallback = buildCameraCreateParam(layer, []);
   assert.equal(fallback.preset, 2); // AV_CAPTURE_PRESET.Resolution1920x1080
   assert.deepEqual(fallback.videoCapFormat, {
-    format: 0,
+    format: 3, // PIXEL_FORMAT_NV12 (format=0 never matches FindMatchingStreamCaps)
     size: { x: 1920, y: 1080 },
     rate: 60,
     minRate: 0,
     maxRate: 60,
   });
+});
+
+test('matchChromiumVideoInputDevice matches Iriun Webcam slots, strips USB VID:PID suffixes, and maps MediaFoundation errors', () => {
+  const mfDevices = [
+    { deviceId: 'hash_c920', label: 'HD Pro Webcam C920 (046d:082d)' },
+    { deviceId: 'hash_iriun_1', label: 'Iriun Webcam' },
+    { deviceId: 'hash_iriun_2', label: 'Iriun Webcam #2' },
+    { deviceId: 'hash_camo', label: 'Camo' },
+  ];
+  assert.equal(cleanChromiumCameraLabel('HD Pro Webcam C920 (046d:082d)'), 'HD Pro Webcam C920');
+  assert.equal(
+    matchChromiumVideoInputDevice({ name: 'Iriun Webcam' }, mfDevices)?.deviceId,
+    'hash_iriun_1'
+  );
+  assert.equal(
+    matchChromiumVideoInputDevice({ name: 'Iriun Webcam #2' }, mfDevices)?.deviceId,
+    'hash_iriun_2'
+  );
+  assert.equal(
+    matchChromiumVideoInputDevice({ name: 'HD Pro Webcam C920' }, mfDevices)?.deviceId,
+    'hash_c920'
+  );
+  assert.equal(
+    matchChromiumVideoInputDevice({ name: 'Nonexistent Virtual Cam' }, mfDevices),
+    null
+  );
+  assert.match(describeChromiumCameraError('NotReadableError', 'Iriun Webcam'), /busy/i);
+  assert.match(describeChromiumCameraError('NotAllowedError', 'Iriun Webcam'), /Privacy/i);
+  assert.match(describeChromiumCameraError('NotFoundError', 'Iriun Webcam'), /Iriun/i);
+
+  // Chromium-backed camera entry (backend='ls_browser', kind='camera') uses negotiated live dimensions
+  const resolved = resolveLayerWithLiveSourceSize(
+    { kind: 'camera', width: 1280, height: 720, sourceWidth: 1280, sourceHeight: 720 },
+    { kind: 'camera', backend: 'ls_browser', method: 'camera_mf', sourceWidth: 1920, sourceHeight: 1080 }
+  );
+  assert.equal(resolved.sourceWidth, 1920);
+  assert.equal(resolved.sourceHeight, 1080);
 });
 
 test('camera accepts DirectShow virtual camera VFR modes, inverted min/max intervals, and negative top-down RGB heights', () => {
