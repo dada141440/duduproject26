@@ -3,7 +3,7 @@
 ![TikTok LIVE Studio Lite](./assets/banner.jpg)
 
 <p align="center">
-  <a href="https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest"><img src="https://img.shields.io/badge/Download-v1.6.3_Setup_(10.3_MB)-fe2c55?style=for-the-badge&logo=windows&logoColor=white" alt="Download v1.6.3" /></a>
+  <a href="https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest"><img src="https://img.shields.io/badge/Download-v1.6.4_Setup_(10.3_MB)-fe2c55?style=for-the-badge&logo=windows&logoColor=white" alt="Download v1.6.4" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Engine-TikTok_MediaSDK_1.41.2-00f2ea?style=for-the-badge&labelColor=131822&color=00b8b0" alt="MediaSDK 1.41.2" /></a>
   <a href="docs/PERFORMANCE.md"><img src="https://img.shields.io/badge/RAM-~200_MB_(-81%25)-10b981?style=for-the-badge&labelColor=131822" alt="RAM -81%" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-3b82f6?style=for-the-badge&labelColor=131822" alt="GPL-3.0" /></a>
@@ -14,7 +14,7 @@
 
 **TikTok LIVE Studio Lite** is a fast, ultra-lightweight native **Rust** Windows client for streaming and recording directly through TikTok's official **MediaSDK** — no Stream Key required. It delivers an OBS-style multi-dock workspace with independent **Landscape (`16:9`)** and **Portrait (`9:16`)** scene layouts, zero Lynx/AISDK bloat, and rock-solid multi-hour memory stability.
 
-**Windows 10/11 x64** · [Download Latest Release (`v1.6.3`)](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) · [Changelog](CHANGELOG.md) · [User Guide](docs/USER_GUIDE.md) · [Performance & Memory Telemetry](docs/PERFORMANCE.md)
+**Windows 10/11 x64** · [Download Latest Release (`v1.6.4`)](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) · [Changelog](CHANGELOG.md) · [User Guide](docs/USER_GUIDE.md) · [Performance & Memory Telemetry](docs/PERFORMANCE.md)
 
 ---
 
@@ -22,8 +22,9 @@
 
 ![TikTok LIVE Studio 1.41.2 vs Studio Lite v1.6.3](./assets/benchmark-comparison.png)
 
-### Highlights in `v1.6.3`
-- **Floating Always-on-Top & Background-Glass Live Feed**: Pop out **Live Feed** above fullscreen/borderless games (**Pin** on by default, stays visible even when Studio Lite is minimized). Enable **Glass** (`0%–100%` **Background** or **Clear**) to make only the backdrop transparent while viewer chat text, usernames, badges, and real TikTok profile photos stay 100% opaque and razor-sharp.
+### Highlights in `v1.6.4`
+- **Seamless Scene Transitions & Live Source Hot-Reload**: Clones shared Media Sources across `Fade`/`Slide`/`Wipe` transitions (`CloneVisual`) with zero video restart or black flicker, hot-reloads Text and Color PNG edits live on air, and follows OBS-standard proportional resize (**Shift+Drag** to stretch, **Alt+Drag** to crop any visual source).
+- **Post-Stream LIVE Summary, Appeal Flow & Always-on-Top Glass Feed**: Pop out **Live Feed** above games (**Pin** + background-only **Glass** transparency), open automatic post-stream **LIVE Summary** reports with full searchable chat transcripts, and launch TikTok's official **Appeal...** center directly from moderation notices.
 - **Mobile Casting Auto-Rotation & Clean Single Audio**: Automatically tracks live iPhone/Android `Portrait <-> Landscape` rotation on the canvas with `BT.709` color accuracy, and deduplicates monitoring output so Desktop Audio never echoes Mobile Cast sound.
 - **Studio-Quality HD Video & Audio on Every PC**: Auto-tunes hardware into `High`, `Balanced`, and `LowSpec` tiers (`NVENC p4 VBR` + `256 kbps` full-bandwidth `FFMPEG_AAC`, default `AINR`/`Speex` microphone noise suppression, and smooth `60 FPS` native preview).
 - **Zero-Leak Multi-Hour Endurance & Single-Instance Protection**: Canonical avatar texture deduplication, paused unfocused Browser Source readbacks, bounded `96 MiB` preview caches, automatic log rotation, and a single-instance Win32 lock that focuses your active session instead of restarting the engine.

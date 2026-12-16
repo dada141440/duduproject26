@@ -2,6 +2,32 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
+## [1.6.4] - 2026-12-16
+
+### Scene Transitions, Live Overlays & Preview
+
+- **Live Text & Color Source hot-reload**: Editing a Text or Color Source now bumps `assetRev` and hot-reloads the updated PNG in MediaSDK in-place (`replaceImageSource`) while previewing, recording, or LIVE without recreating the visual layer. Multi-line `ratio_locked` Text sources expand naturally without squashing while preserving user scale.
+- **Seamless Media Source `CloneVisual` transitions**: Scene transitions (`Fade`, `Slide`, `Luma Wipe`, `Fade to Color`) now clone shared Media Sources onto the incoming scene via `ls_visual.CloneVisual` and retain shared `sourceId` decoders across deferred scene cleanup, eliminating black flashes and video restarts.
+- **Unfocused & Snipping Tool preview retention**: Keeps full native preview active while Studio Lite is unfocused (such as during Windows Snipping Tool `Win+Shift+S` or multi-window workflows) whenever **Eco Mode** is off, throttling background preview only during foreground fullscreen gameplay or when Eco Mode is enabled.
+
+### OBS Canvas, Source Editing & Anti-Cheat Capture
+
+- **OBS-standard proportional resize & `Shift+Drag` stretch**: Dragging any canvas handle now preserves aspect ratio by default; hold **Shift** while dragging to stretch freely. Unlocked Text, Image, and Color sources default to proportional resize.
+- **Universal `Alt+Drag` crop & Group drag-and-drop**: Hold **Alt** while dragging a handle on any visual source (Browser, Game, Window, Display, Camera, Media, Image, Text, Mobile Cast, Alert Box) to crop it, and use **Transform > Reset Crop** or **Properties > Reset Crop** to restore the full source. Drag and drop sources directly onto or inside **Group** folders in the Sources dock and reorder groups together with their member sources.
+- **Thin Browser HUDs & zero-injection Riot Vanguard (`WGC`) capture**: Support thin Browser HUD overlays down to `16 × 16 px`, wrap Browser **Custom CSS** inside a fixed-height scrollable code editor, route Riot Vanguard titles (`VALORANT`, `League of Legends`) directly to zero-injection Windows Graphics Capture (`WGC`) so anti-cheat hook notifications are never triggered, and fall back to MediaSDK preview frames before going LIVE when `PrintWindow` returns a blank DirectX flip-model surface.
+
+### Live Feed, Post-Stream Summary & Host Tools
+
+- **Automatic Post-Stream LIVE Summary & Chat Transcript**: Ending a broadcast now opens a **LIVE Summary** report (also accessible anytime via **Help > LIVE Summary...**) showing duration, peak & unique viewers, likes, diamonds, gifts, new followers, shares, top supporters, average/peak FPS, bitrate, dropped frames, CPU/GPU load, and a searchable transcript of up to `2,000` chat messages (never evicted by join/like traffic), auto-saved locally under `.userdata/stream_reports/`.
+- **LIVE violation `Appeal...` modal action**: Host moderation notices and restriction dialogs now extract Webcast penalty/appeal metadata and surface a direct **Appeal...** button to open TikTok's official appeal center (or copy violation details for support).
+- **Viewer Wishes guidance & `Quick starter`**: Added clear setup guidance, target/progress explanations, and a one-click **Quick starter** goal template in the Viewer Wishes editor.
+- **Live Feed `Pop Out` / `Pin` & Audio Mixer clarity**: Added explicit **Pop Out** and **Pin** toolbar labels and tooltips in Live Feed, plus clearer channel and monitoring labels in the Audio Mixer.
+
+### Sources Menu & Cold-Boot Reliability
+
+- **`Camera / Capture Card` & always-visible `Mobile Cast (USB / AirPlay)`**: Clarified camera and HDMI capture card labeling in the `+` Sources menu and kept **Mobile Cast (USB / AirPlay)** always visible, guiding users directly to Extension Hub installation when the optional casting pack is not yet installed.
+- **35s cold-boot retry, `Retry Engine`, & offline `Import Session`**: Increased headless bridge cold-boot startup tolerance to `35s` with automatic retry on transient initialization timeouts, added a one-click **Retry Engine** button on startup error banners, and enabled offline **Import Session** from official TikTok LIVE Studio AppData even when the engine is still booting or offline.
+
 ## [1.6.3] - 2026-12-16
 
 ### Live Feed & Pop-Out Overlay
@@ -9,7 +35,6 @@ All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 - **Always-on-top & independent pop-out**: Pop-out Live Feed now defaults to floating above games and other apps (**Pin**), detaches from the main owner window so minimizing Studio Lite never hides Live Feed, and keeps smooth 60 FPS preview pacing active.
 - **Background-only Glass transparency**: **Glass** mode uses Win32 DWM per-pixel alpha compositing (**Background** `0%–100%` and **Clear**) so only the window and card backgrounds become transparent while viewer chat text, usernames, badges, and profile photos stay 100% crisp and opaque with high-contrast text shadows.
 - **Flicker-free viewer profile photos**: Canonical query-stripped CDN caching, per-viewer avatar memory across events, iOS `.heic`/`.heif` fallback URLs, and 512-slot pinned LRU GPU caching eliminate blinking between real TikTok profile photos and letter monograms.
-- **Automatic Post-Stream LIVE Summary & Chat Transcript**: Ending a broadcast now opens a **LIVE Summary** report (also accessible anytime via **Help > LIVE Summary...**) showing duration, peak & unique viewers, likes, diamonds, gifts, new followers, shares, top supporters, average/peak FPS, bitrate, dropped frames, CPU/GPU load, and a searchable transcript of up to `2,000` chat messages (never evicted by join/like traffic), auto-saved locally under `.userdata/stream_reports/`.
 
 ### Audio, Video & Mobile Casting
 
@@ -33,10 +58,8 @@ All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
 ### Source Editing & Virtual Camera
 
-- Move and resize a selected Browser between alerts, even when the page is fully transparent. Support thin Browser HUD overlays down to `16 × 16 px` and wrap Browser **Custom CSS** inside a fixed-height scrollable code editor.
-- Hold Ctrl while resizing to preserve proportions. Hold Alt while dragging a handle on any visual source (Browser, Game, Window, Display, Camera, Media, Image, Text, Mobile Cast, Alert Box) to crop it, and use **Transform > Reset Crop** or **Properties > Reset Crop** to restore the full source.
-- Drag and drop sources directly onto or inside **Group** folders in the Sources dock, reorder groups together with their member sources, and manage membership from the right-click **Group** submenu.
-- Route Riot Vanguard titles (`VALORANT`, `League of Legends`) directly to zero-injection Windows Graphics Capture (`WGC`) so anti-cheat hook notifications are never triggered, and fall back to MediaSDK preview frames before going LIVE when `PrintWindow` returns a blank DirectX flip-model surface under the mouse cursor.
+- Move and resize a selected Browser between alerts, even when the page is fully transparent.
+- Hold Ctrl while resizing to preserve proportions. Alt-drag a Media Source handle to crop it. Reset Crop restores the full image.
 - Copy sources independently, choose initial visibility, filter devices and cancel property edits.
 - Improve DirectShow Camera and Virtual Camera compatibility: accept variable-rate (`rate = 0`), inverted-interval, and top-down RGB camera pins (Camo, OBS Virtual Camera), automatically capture `FORMAT_VideoInfo2` WDM/AVStream virtual cameras (Iriun Webcam) via Chromium MediaFoundation SharedMemory when rejected by `dshow_visual_source.dll`, rebind replugged USB or OBS-imported cameras by name, and report clear guidance when a camera is busy or blocked.
 - Send Program video to the Windows OBS Virtual Camera driver on request (experimental).
