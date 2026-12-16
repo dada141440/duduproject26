@@ -946,6 +946,10 @@ impl StudioLiteApp {
     }
 
     pub(super) fn shutdown_outputs_and_bridge(&mut self) {
+        if self.is_live {
+            self.live_report
+                .finish_session(&self.live_feed, None, &self.project_root, false);
+        }
         let live_worker = self.live_stop_flag.take();
         if let Some(flag) = &live_worker {
             flag.store(true, Ordering::SeqCst);
@@ -1038,6 +1042,14 @@ impl StudioLiteApp {
         self.mediasdk_ready = false;
         self.scene_synced_once = false;
         self.audio_peaks.clear();
+        if self.is_live {
+            self.live_report.finish_session(
+                &self.live_feed,
+                Some("Media engine disconnected."),
+                &self.project_root,
+                self.auto_screenshot_path.is_none(),
+            );
+        }
         self.clear_live_state();
         self.error_banner = Some(if self.is_recording {
             self.clear_recording_state();
@@ -1546,6 +1558,20 @@ impl StudioLiteApp {
                     self.active_stream_id = stream_id;
                     self.live_started_at = Some(Instant::now());
                     self.diagnostics.reset();
+                    self.live_report
+                        .begin_session(live_report::LiveSessionInput {
+                            room_id: room_id.clone(),
+                            title: self.profile.room_title.clone(),
+                            category: if self.profile.is_game_topic {
+                                self.profile.game_tag_name.clone()
+                            } else {
+                                String::new()
+                            },
+                            width: self.profile.width,
+                            height: self.profile.height,
+                            fps: self.profile.fps,
+                            bitrate_kbps: self.profile.bitrate_kbps,
+                        });
                     self.telemetry_delay_ms = 0;
                     self.stream_sync_status = None;
                     self.health_ticks = 0;
@@ -1560,15 +1586,29 @@ impl StudioLiteApp {
                 }
                 WorkerMsg::LiveStopped => {
                     self.busy_label = None;
+                    self.live_report.finish_session(
+                        &self.live_feed,
+                        None,
+                        &self.project_root,
+                        self.auto_screenshot_path.is_none(),
+                    );
                     self.clear_live_state();
                 }
                 WorkerMsg::LiveDropped(reason) => {
                     self.busy_label = None;
+                    let clean_reason = friendly_user_error(&reason);
+                    self.live_report.finish_session(
+                        &self.live_feed,
+                        Some(&clean_reason),
+                        &self.project_root,
+                        self.auto_screenshot_path.is_none(),
+                    );
                     self.clear_live_state();
-                    self.error_banner = Some(friendly_user_error(&reason));
+                    self.error_banner = Some(clean_reason);
                 }
                 WorkerMsg::LiveSample(sample) => {
                     if self.is_live {
+                        self.live_report.record_encoder(sample.encoder_name());
                         self.diagnostics.push(sample);
                     }
                 }
@@ -1588,6 +1628,7 @@ impl StudioLiteApp {
                             &self.host_avatar_url,
                             &content,
                         );
+                        self.live_report.record_host_chat(&self.nickname, &content);
                     } else if let Some(err) = error {
                         self.error_banner = Some(err);
                     }
@@ -1721,6 +1762,16 @@ impl StudioLiteApp {
                     self.telemetry_drops = total_drops;
                     self.telemetry_cpu_pct = cpu_percent;
                     self.telemetry_gpu_pct = gpu_percent;
+                    self.live_report
+                        .record_telemetry(live_report::LiveTelemetrySample {
+                            send_bitrate_kbps,
+                            enc_fps,
+                            total_drops,
+                            delay_ms,
+                            cpu_percent,
+                            gpu_percent,
+                            adapted: adapt.is_some(),
+                        });
                     // Hold the smaller target through brief load dips to avoid texture churn.
                     if gpu_percent >= 85.0 || cpu_percent >= 80.0 {
                         self.preview_load_until = Instant::now() + Duration::from_secs(10);
@@ -1960,6 +2011,7 @@ impl StudioLiteApp {
                     self.host_notices.receive(&data);
                 } else if evt == "im.events" && self.is_live {
                     let added = self.live_feed.ingest_im_events(&data, &self.uid);
+                    self.live_report.record_im_events(&data, &self.uid);
                     // Otomatis tandai terhubung saat kita benar-benar menerima event IM,
                     // meski bridge tidak pernah mengirim im.status "connected" secara eksplisit.
                     if added > 0 {

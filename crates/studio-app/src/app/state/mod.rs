@@ -997,6 +997,7 @@ pub struct StudioLiteApp {
 
     // Live Broadcast Telemetry
     pub(in crate::app) diagnostics: diagnostics::LiveDiagnostics,
+    pub(in crate::app) live_report: live_report::LiveReportTracker,
     pub(in crate::app) is_live: bool,
     pub(in crate::app) live_stop_flag: Option<Arc<AtomicBool>>,
     pub(in crate::app) active_room_id: String,
@@ -1413,6 +1414,7 @@ impl StudioLiteApp {
             alert_preview_texture: None,
             alert_last_rendered_key: HashMap::new(),
             alert_bg_cached_image: None,
+            live_report: live_report::LiveReportTracker::new(),
             engine_version: staged_runtime_version(&project_root),
             engine_standalone: is_standalone_runtime_ready(&project_root),
             engine_bootstrap_open: false,

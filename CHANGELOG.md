@@ -9,6 +9,7 @@ All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 - **Always-on-top & independent pop-out**: Pop-out Live Feed now defaults to floating above games and other apps (**Pin**), detaches from the main owner window so minimizing Studio Lite never hides Live Feed, and keeps smooth 60 FPS preview pacing active.
 - **Background-only Glass transparency**: **Glass** mode uses Win32 DWM per-pixel alpha compositing (**Background** `0%–100%` and **Clear**) so only the window and card backgrounds become transparent while viewer chat text, usernames, badges, and profile photos stay 100% crisp and opaque with high-contrast text shadows.
 - **Flicker-free viewer profile photos**: Canonical query-stripped CDN caching, per-viewer avatar memory across events, iOS `.heic`/`.heif` fallback URLs, and 512-slot pinned LRU GPU caching eliminate blinking between real TikTok profile photos and letter monograms.
+- **Automatic Post-Stream LIVE Summary & Chat Transcript**: Ending a broadcast now opens a **LIVE Summary** report (also accessible anytime via **Help > LIVE Summary...**) showing duration, peak & unique viewers, likes, diamonds, gifts, new followers, shares, top supporters, average/peak FPS, bitrate, dropped frames, CPU/GPU load, and a searchable transcript of up to `2,000` chat messages (never evicted by join/like traffic), auto-saved locally under `.userdata/stream_reports/`.
 
 ### Audio, Video & Mobile Casting
 

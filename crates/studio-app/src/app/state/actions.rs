@@ -1647,6 +1647,7 @@ impl StudioLiteApp {
             || self.feed_css_editor.is_some()
             || self.hub.open
             || self.diagnostics.open
+            || self.live_report.open
             || self.show_obs_import_modal
             || self.show_scene_export_modal
             || self.engine_bootstrap_open
@@ -1689,6 +1690,7 @@ impl StudioLiteApp {
         for flag in [
             &mut self.hub.open,
             &mut self.diagnostics.open,
+            &mut self.live_report.open,
             &mut self.show_obs_import_modal,
             &mut self.show_scene_export_modal,
             &mut self.show_add_source_modal,

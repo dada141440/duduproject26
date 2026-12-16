@@ -86,6 +86,7 @@ mod diagnostics;
 mod docks;
 mod host_notices;
 mod hotkeys;
+mod live_report;
 mod login;
 mod memory_guard;
 mod menu;

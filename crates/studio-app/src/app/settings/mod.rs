@@ -82,6 +82,7 @@ impl StudioLiteApp {
         }
         self.ui_extension_hub(ctx);
         self.diagnostics.show(ctx, self.is_live);
+        self.live_report.show(ctx, &self.project_root);
         self.ui_modal_account_and_qr(ctx);
         if !self.ui_wish_dialog(ctx) {
             self.ui_modal_add_source(ctx);

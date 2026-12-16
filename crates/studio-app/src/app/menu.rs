@@ -446,6 +446,9 @@ impl StudioLiteApp {
                         }
                     });
                     menu(ui, "Help", |ui| {
+                        if menu_command(ui, "LIVE Summary...", true, None) {
+                            self.live_report.open = true;
+                        }
                         if menu_command(ui, "LIVE Diagnostics...", true, None) {
                             self.diagnostics.open = true;
                         }

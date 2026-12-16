@@ -281,6 +281,10 @@ impl LiveFeedState {
         self.unread_while_scrolled = 0;
     }
 
+    pub fn known_user_count(&self) -> usize {
+        self.known_user_avatars.len()
+    }
+
     fn push_bounded(&mut self, item: LiveFeedItem) {
         if self.items.len() >= MAX_LIVE_FEED_ITEMS {
             self.items.pop_front();

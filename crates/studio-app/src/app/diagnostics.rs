@@ -99,6 +99,10 @@ impl Sample {
             unknown: counter(&screen["unknown"]),
         }
     }
+
+    pub(in crate::app) fn encoder_name(&self) -> &'static str {
+        self.encoder
+    }
 }
 
 pub(super) struct LiveDiagnostics {
