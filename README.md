@@ -67,7 +67,7 @@ Choose **Sources > +** to create a source or copy a compatible source from anoth
 
 To position a transparent alert overlay between events, select its Browser in **Sources**. Drag inside the empty frame to move it or drag a handle to resize it. When an alert appears, the handles follow the visible content.
 
-Hold **Ctrl** while dragging a resize handle to keep the source proportions. To crop a Media Source, hold **Alt** before dragging an edge or corner. Choose **Properties > Reset Crop** to restore the full image. The original file stays intact.
+Dragging a resize handle keeps the source proportions by default; hold **Shift** while dragging to stretch freely, or hold **Alt** before dragging an edge or corner to crop any visual source. Choose **Properties > Reset Crop** to restore the full image. The original file stays intact.
 
 **Tools > Start OBS Virtual Camera (Program)** sends video only to the modern OBS Virtual Camera Windows driver. This experimental output requires a confirmed MediaSDK texture. The driver is separate and the camera starts only on request. [Setup and limits](docs/USER_GUIDE.md#virtual-camera).
 
