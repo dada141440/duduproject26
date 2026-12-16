@@ -81,6 +81,8 @@ const {
   resolveEffectiveVisualMonitorType,
   buildAudioSettingParam,
   resolveMonitorParamForLayer,
+  resolveLiveCameraDevice,
+  describeCameraCreateFailure,
   buildCameraCreateParam,
   buildFavCreateParam,
   buildRecordStreamConfig,
@@ -2008,16 +2010,56 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
         !fs.existsSync(path.join(v2, 'libeffect', 'effect.dll'))) {
       throw new Error('Camera support is still being prepared. Restart Studio Lite while online to finish setup.');
     }
-    const { videoCapFormats } = await callMediaSdk('ls_camera.EnumFormats', { device: payload });
-    const createParam = buildCameraCreateParam(layer, videoCapFormats);
-    const { x: sourceWidth, y: sourceHeight } = createParam.videoCapFormat.size;
-    const uniAttr = buildVisualUniAttrFromLayer({ ...layer, sourceWidth, sourceHeight }, canvasW, canvasH, fps, 6);
+    let liveCameras = Array.isArray(liveSources?.cameras) ? liveSources.cameras : null;
+    if (!liveCameras || (liveCameras.length === 0 && (!payload?.id || !String(payload.id).trim()))) {
+      const enumRes = await callMediaSdk('ls_camera.EnumInputs', {}).catch(() => ({ devices: [] }));
+      liveCameras = Array.isArray(enumRes?.devices) ? enumRes.devices : [];
+    }
+    let videoDevice = resolveLiveCameraDevice(payload, liveCameras);
+    if (!videoDevice.id && !videoDevice.name) {
+      throw new Error('No camera detected. Connect your camera, check Windows Camera Privacy, and click Refresh in Properties.');
+    }
+    let enumFmtResp = await callMediaSdk('ls_camera.EnumFormats', { device: videoDevice }).catch(() => ({
+      videoCapFormats: [],
+    }));
+    let videoCapFormats = Array.isArray(enumFmtResp?.videoCapFormats) ? enumFmtResp.videoCapFormats : [];
+    if (videoCapFormats.length === 0 && payload?.name) {
+      const refreshed = await callMediaSdk('ls_camera.EnumInputs', {}).catch(() => ({ devices: [] }));
+      const candidate = resolveLiveCameraDevice({ name: payload.name }, refreshed?.devices || []);
+      if (candidate.id && candidate.id !== videoDevice.id) {
+        videoDevice = candidate;
+        enumFmtResp = await callMediaSdk('ls_camera.EnumFormats', { device: videoDevice }).catch(() => ({
+          videoCapFormats: [],
+        }));
+        videoCapFormats = Array.isArray(enumFmtResp?.videoCapFormats) ? enumFmtResp.videoCapFormats : [];
+      }
+    }
+    const hadEnumeratedFormats = videoCapFormats.length > 0;
+    const createParam = buildCameraCreateParam(layer, videoCapFormats, videoDevice);
+    let sourceWidth = Math.abs(Number(createParam.videoCapFormat?.size?.x) || 1280);
+    let sourceHeight = Math.abs(Number(createParam.videoCapFormat?.size?.y) || 720);
+    let uniAttr = buildVisualUniAttrFromLayer({ ...layer, sourceWidth, sourceHeight }, canvasW, canvasH, fps, 6);
     const res = await callMediaSdk('ls_camera.Create', { visualUniAttr: uniAttr, createParam });
-    if (!res.visualId) {
-      throw new Error('Could not open camera. Close other camera apps and try again.');
+    if (!res?.visualId || res.visualId === '0') {
+      throw new Error(describeCameraCreateFailure(res, hadEnumeratedFormats));
+    }
+    if (!hadEnumeratedFormats) {
+      const info = await callMediaSdk('ls_camera.GetCameraInfo', { visualId: res.visualId }, 2500).catch(() => null);
+      const actualW = Math.abs(Number(info?.sourceInfo?.videoCapFormat?.size?.x) || 0);
+      const actualH = Math.abs(Number(info?.sourceInfo?.videoCapFormat?.size?.y) || 0);
+      if (actualW >= 16 && actualH >= 16 && (actualW !== sourceWidth || actualH !== sourceHeight)) {
+        sourceWidth = actualW;
+        sourceHeight = actualH;
+        uniAttr = buildVisualUniAttrFromLayer({ ...layer, sourceWidth, sourceHeight }, canvasW, canvasH, fps, 6);
+        await callMediaSdk('ls_visual.SetVisualUniAttr', {
+          visualId: res.visualId,
+          visualUniAttr: uniAttr,
+        }, 2500).catch((err) => debugBridgeCatch('camera.syncActualSize', err));
+      }
     }
     return {
       visualId: res.visualId,
+      sourceId: res.sourceId || undefined,
       effectiveType: 6,
       backend: 'ls_camera',
       method: 'camera',

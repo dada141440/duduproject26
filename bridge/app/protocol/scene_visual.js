@@ -1003,32 +1003,220 @@ function buildVisualFilterPayload(spec) {
 }
 
 
+// Verified against ls_base.DShow in mediasdk_proto.json (1.41.2):
+// fields: 1=id, 2=name, 3=exe (optional), 4=boxId (optional), 5=deviceTransportType.
+function sanitizeCameraDevice(dev = {}) {
+  const rawId = typeof dev?.id === 'string' ? dev.id.trim() : '';
+  let rawName = typeof dev?.name === 'string' ? dev.name.trim() : '';
+  // OBS dshow_input stores video_device_id as "Device Name:\\?\usb#..." or "Device Name:@device:..."
+  if (!rawName && rawId) {
+    const obsSep = rawId.indexOf(':\\\\?\\');
+    const devSep = rawId.indexOf(':@device:');
+    const cut = obsSep > 0 ? obsSep : devSep > 0 ? devSep : -1;
+    if (cut > 0) {
+      rawName = rawId.slice(0, cut).trim();
+    }
+  }
+  const out = {
+    id: rawId,
+    name: rawName,
+  };
+  if (typeof dev?.exe === 'string' && dev.exe.trim()) {
+    out.exe = dev.exe.trim();
+  }
+  if (typeof dev?.boxId === 'string' && dev.boxId.trim()) {
+    out.boxId = dev.boxId.trim();
+  }
+  if (typeof dev?.deviceTransportType === 'string' && dev.deviceTransportType.trim()) {
+    out.deviceTransportType = dev.deviceTransportType.trim();
+  }
+  return out;
+}
+
+// Re-match a saved or OBS-imported camera payload against live ls_camera.EnumInputs devices so
+// moving a USB camera to a different port or importing a scene by camera name still opens cleanly.
+function resolveLiveCameraDevice(payload = {}, liveDevices = []) {
+  const wanted = sanitizeCameraDevice(payload);
+  const list = Array.isArray(liveDevices)
+    ? liveDevices.map(sanitizeCameraDevice).filter((d) => d.id || d.name)
+    : [];
+  if (list.length === 0) {
+    return wanted;
+  }
+  if (wanted.id) {
+    const exactId = list.find((d) => d.id === wanted.id);
+    if (exactId) return exactId;
+    const lowId = wanted.id.toLowerCase();
+    const ciId = list.find((d) => d.id.toLowerCase() === lowId);
+    if (ciId) return ciId;
+  }
+  if (wanted.name) {
+    const exactName = list.find((d) => d.name === wanted.name);
+    if (exactName) return exactName;
+    const lowName = wanted.name.toLowerCase();
+    const ciName = list.find((d) => d.name.toLowerCase() === lowName);
+    if (ciName) return ciName;
+    const partial = list.find((d) => {
+      const dn = d.name.toLowerCase();
+      return dn && (dn.includes(lowName) || lowName.includes(dn));
+    });
+    if (partial) return partial;
+  }
+  if (!wanted.id && list.length === 1) {
+    return list[0];
+  }
+  return wanted;
+}
+
+// Verified against ls_basicenum.AV_CAPTURE_PRESET in mediasdk_proto.json (1.41.2):
+// 0=Unknown, 1=3840x2160, 2=1920x1080, 3=1280x720, 4=960x540, 5=640x480, 6=352x288, 7=320x240, 8=High.
+function cameraPresetForSize(width, height) {
+  const w = Math.abs(Number(width) || 0);
+  const h = Math.abs(Number(height) || 0);
+  const longSide = Math.max(w, h);
+  const shortSide = Math.min(w, h);
+  if (longSide >= 3200 || shortSide >= 1800) return 1;
+  if (longSide >= 1600 || shortSide >= 900) return 2;
+  if (longSide >= 1100 || shortSide >= 650) return 3;
+  if (longSide >= 850 || shortSide >= 500) return 4;
+  if (longSide >= 560 || shortSide >= 420) return 5;
+  if (longSide >= 340 && shortSide >= 270) return 6;
+  if (longSide >= 240) return 7;
+  return 8;
+}
+
+// Tie-breaker bonus for standard DirectShow camera pixel formats (ls_basicenum.VIDEO_PIXEL_FORMAT):
+// 3=NV12, 6=YUY2, 13=MJPEG, 5=UYVY, 1=I420.
+function cameraPixelFormatTiePenalty(fmt) {
+  switch (Number(fmt) || 0) {
+    case 3: // NV12
+    case 6: // YUY2
+    case 13: // MJPEG
+      return 0;
+    case 5: // UYVY
+    case 1: // I420
+    case 2: // YV12
+      return 0.002;
+    default:
+      return 0.005;
+  }
+}
+
+// Verified against ls_basicenum.CREATE_SOURCE_FAILED_REASON in mediasdk_proto.json (1.41.2):
+// 0=CREATE_NOT_FAIL, 1=CREATE_INIT_FAIL, 2=CREATE_ALLOCATE_FAIL, 3=CREATE_EFFECT_NOT_SUPPORT_FAIL,
+// 4=CREATE_START_FAIL, 5=CREATE_VISUAL_NOT_FIND, 6=CREATE_MODEL_NOT_FIND, 7=CREATE_PENDING.
+function describeCameraCreateFailure(res, hadEnumeratedFormats = true) {
+  const reason = Number(res?.reason ?? 0);
+  if (reason === 5) {
+    return 'Camera not found. Reconnect the camera or reselect it in Properties.';
+  }
+  if (reason === 3) {
+    return 'Camera filter failed to initialize. Restart Studio Lite and try again.';
+  }
+  if (!hadEnumeratedFormats || reason === 4 || reason === 1) {
+    return 'Camera is busy or blocked. Close other camera apps (OBS, browser, Discord), enable Windows Camera Privacy, and try again.';
+  }
+  return 'Could not open camera. Close other camera apps and try again.';
+}
+
 // MediaSDK 1.41.2 ls_camera.CreateParam requires DShow + VideoCaptureFormat.
-// Keep the driver's pixel format and fractional rates; arbitrary dimensions are not capture modes.
-function buildCameraCreateParam(layer, formats) {
-  const width = Number(layer.sourceWidth) || 1280;
-  const height = Number(layer.sourceHeight) || 720;
-  const fps = Number(layer.cameraFps) || 30;
+// Normalizes DirectShow virtual camera quirks (AvgTimePerFrame=0 -> rate=0, swapped Min/MaxFrameInterval,
+// negative top-down RGB biHeight) and provides an AV_CAPTURE_PRESET fallback when EnumFormats is empty
+// so pins without IAMStreamConfig::GetStreamCaps can still negotiate their default media type in Create.
+function buildCameraCreateParam(layer = {}, formats = [], resolvedDevice = null) {
+  const width = Math.max(160, Math.round(Number(layer.sourceWidth) || 1280));
+  const height = Math.max(120, Math.round(Number(layer.sourceHeight) || 720));
+  const fps = Math.max(5, Math.min(120, Number(layer.cameraFps) || 30));
+  const videoDevice = resolvedDevice
+    ? sanitizeCameraDevice(resolvedDevice)
+    : sanitizeCameraDevice(layer.payload || {});
+
   let best = null;
   let bestCost = Infinity;
   for (const mode of formats || []) {
-    const w = mode.size?.x;
-    const h = mode.size?.y;
-    const maxRate = mode.maxRate || mode.rate || mode.minRate;
-    const minRate = mode.minRate || (mode.maxRate ? 0 : maxRate);
-    if (!(w > 0 && h > 0 && maxRate > 0 && minRate <= maxRate)) continue;
-    const rate = Math.min(maxRate, Math.max(minRate, fps));
+    if (!mode || typeof mode !== 'object') continue;
+    const w = Math.abs(Number(mode.size?.x) || 0);
+    const h = Math.abs(Number(mode.size?.y) || 0);
+    if (!(w > 0 && h > 0)) continue;
+
+    const rawRate = Number(mode.rate) > 0 ? Number(mode.rate) : 0;
+    const rawMin = Number(mode.minRate) > 0 ? Number(mode.minRate) : 0;
+    const rawMax = Number(mode.maxRate) > 0 ? Number(mode.maxRate) : 0;
+    const positiveRates = [rawRate, rawMin, rawMax].filter((r) => Number.isFinite(r) && r > 0);
+
+    let rate;
+    let minRate;
+    let maxRate;
+    if (positiveRates.length > 0) {
+      minRate = rawMin > 0 || rawMax > 0 ? Math.min(...positiveRates) : rawRate;
+      maxRate = Math.max(...positiveRates);
+      if (rawMax > 0 && rawMin === 0) {
+        minRate = 0;
+      }
+      rate = Math.min(maxRate, Math.max(minRate > 0 ? minRate : Math.min(fps, maxRate), fps));
+    } else {
+      // DirectShow virtual cameras / VFR output pins often omit AvgTimePerFrame (all rates = 0).
+      rate = fps;
+      minRate = 0;
+      maxRate = fps;
+    }
+
     // A 60 fps request should favor 720p60 over 1080p30, without penalizing 59.94 heavily.
-    const cost = Math.abs(w / width - 1) + Math.abs(h / height - 1)
-      + 2 * Math.abs(w * height / (h * width) - 1)
-      + 2 * Math.max(0, 1 - rate / fps) + Math.abs(rate / fps - 1) * 0.25;
+    const cost =
+      Math.abs(w / width - 1) +
+      Math.abs(h / height - 1) +
+      2 * Math.abs((w * height) / (h * width) - 1) +
+      2 * Math.max(0, 1 - rate / fps) +
+      Math.abs(rate / fps - 1) * 0.25 +
+      cameraPixelFormatTiePenalty(mode.format);
     if (cost < bestCost) {
       bestCost = cost;
-      best = { ...mode, rate };
+      const next = {
+        ...mode,
+        size: { x: w, y: h },
+        rate,
+      };
+      if (mode.format !== undefined) {
+        next.format =
+          Number.isInteger(Number(mode.format)) && Number(mode.format) >= 0 ? Number(mode.format) : 0;
+      }
+      if (
+        mode.minRate !== undefined &&
+        mode.maxRate !== undefined &&
+        Number(mode.minRate) > Number(mode.maxRate) &&
+        Number(mode.maxRate) > 0
+      ) {
+        next.minRate = minRate;
+        next.maxRate = maxRate;
+      } else if (positiveRates.length === 0 && (mode.minRate !== undefined || mode.maxRate !== undefined)) {
+        next.minRate = 0;
+        next.maxRate = rate;
+      }
+      best = next;
     }
   }
-  if (!best) throw new Error('No usable video format reported by the camera');
-  return { videoDevice: layer.payload, videoCapFormat: best, limitFps: Math.min(fps, best.rate), enableCaptureAudio: false };
+
+  if (!best) {
+    return {
+      videoDevice,
+      videoCapFormat: {
+        format: 0,
+        size: { x: width, y: height },
+        rate: fps,
+        minRate: 0,
+        maxRate: fps,
+      },
+      preset: cameraPresetForSize(width, height),
+      limitFps: fps,
+      enableCaptureAudio: false,
+    };
+  }
+  return {
+    videoDevice,
+    videoCapFormat: best,
+    limitFps: Math.min(fps, best.rate > 0 ? best.rate : fps),
+    enableCaptureAudio: false,
+  };
 }
 
 function buildFavCreateParam(layer = {}) {
@@ -1297,6 +1485,10 @@ module.exports = {
   analyzeBitmapPixels,
   VISUAL_FILTER_TYPE,
   buildVisualFilterPayload,
+  sanitizeCameraDevice,
+  resolveLiveCameraDevice,
+  cameraPresetForSize,
+  describeCameraCreateFailure,
   buildCameraCreateParam,
   buildFavCreateParam,
   buildCanvasTransitionFilterPayload,

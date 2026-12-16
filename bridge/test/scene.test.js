@@ -53,6 +53,9 @@ const {
   normalizeAudioMonitorType,
   normalizeAecOption,
   buildAudioSettingParam,
+  resolveLiveCameraDevice,
+  cameraPresetForSize,
+  describeCameraCreateFailure,
   buildCameraCreateParam,
   buildFavCreateParam,
   buildRecordStreamConfig,
@@ -306,12 +309,72 @@ test('display 2 is not silently rebound to display 1 on reorder or disconnect', 
   assert.throws(() => resolveMonitorParamForLayer(saved, [a]), /display unavailable/);
   assert.throws(() => resolveMonitorParamForLayer(saved, []), /display unavailable/);
 });
-test('camera selects a supported mode without inventing a frame rate', () => {
+test('camera selects a supported mode without inventing a frame rate and falls back to AV_CAPTURE_PRESET when EnumFormats is empty', () => {
   const hd = { size: { x: 1280, y: 720 }, format: 13, rate: 29.97 };
   const slow = { size: { x: 1920, y: 1080 }, format: 6, rate: 5 };
   const layer = { sourceWidth: 1920, sourceHeight: 1080, cameraFps: 60 };
   assert.deepEqual(buildCameraCreateParam(layer, [slow, hd]).videoCapFormat, hd);
-  assert.throws(() => buildCameraCreateParam(layer, []), /No usable video format/);
+  const fallback = buildCameraCreateParam(layer, []);
+  assert.equal(fallback.preset, 2); // AV_CAPTURE_PRESET.Resolution1920x1080
+  assert.deepEqual(fallback.videoCapFormat, {
+    format: 0,
+    size: { x: 1920, y: 1080 },
+    rate: 60,
+    minRate: 0,
+    maxRate: 60,
+  });
+});
+
+test('camera accepts DirectShow virtual camera VFR modes, inverted min/max intervals, and negative top-down RGB heights', () => {
+  const layer = {
+    payload: { id: 'vcam_obs', name: 'OBS Virtual Camera' },
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    cameraFps: 30,
+  };
+  const vfr = buildCameraCreateParam(layer, [
+    { size: { x: 1920, y: 1080 }, format: 3, rate: 0, minRate: 0, maxRate: 0 },
+  ]);
+  assert.equal(vfr.videoCapFormat.size.x, 1920);
+  assert.equal(vfr.videoCapFormat.size.y, 1080);
+  assert.equal(vfr.videoCapFormat.rate, 30);
+  assert.equal(vfr.videoCapFormat.maxRate, 30);
+
+  const inverted = buildCameraCreateParam(layer, [
+    { size: { x: 1280, y: 720 }, format: 6, rate: 30, minRate: 60, maxRate: 15 },
+  ]);
+  assert.equal(inverted.videoCapFormat.minRate, 15);
+  assert.equal(inverted.videoCapFormat.maxRate, 60);
+  assert.equal(inverted.videoCapFormat.rate, 30);
+
+  const topDownRgb = buildCameraCreateParam(layer, [
+    { size: { x: 1280, y: -720 }, format: 9, rate: 30 },
+  ]);
+  assert.deepEqual(topDownRgb.videoCapFormat.size, { x: 1280, y: 720 });
+});
+
+test('resolveLiveCameraDevice rebinds stale USB monikers and OBS-imported camera names against live EnumInputs', () => {
+  const live = [
+    { id: '@device:pnp:\\\\?\\usb#vid_046d&pid_082d#port2', name: 'HD Pro Webcam C920' },
+    { id: '@device:sw:{860BB310-5D01-11D0-BD3B-00A0C911CE86}\\obs-virtualcam', name: 'OBS Virtual Camera' },
+  ];
+  // Replugged USB webcam has old port1 moniker id but matching name
+  const rebound = resolveLiveCameraDevice(
+    { id: '@device:pnp:\\\\?\\usb#vid_046d&pid_082d#port1', name: 'HD Pro Webcam C920', extraIgnored: 123 },
+    live
+  );
+  assert.equal(rebound.id, live[0].id);
+  assert.equal(rebound.extraIgnored, undefined);
+
+  // OBS dshow_input video_device_id string without separate name
+  const obsImported = resolveLiveCameraDevice(
+    { id: 'OBS Virtual Camera:\\\\?\\root#media#0000' },
+    live
+  );
+  assert.equal(obsImported.id, live[1].id);
+  assert.equal(cameraPresetForSize(1280, 720), 3);
+  assert.match(describeCameraCreateFailure({ reason: 4 }, false), /busy or blocked/i);
+  assert.match(describeCameraCreateFailure({ reason: 5 }, true), /not found/i);
 });
 
 test('camera honors high frame rates but keeps full resolution when both modes meet the request', () => {
@@ -339,6 +402,19 @@ test('ls_camera.Create preserves the selected DirectShow device and negotiated v
   assert.equal(req.createParam.videoCapFormat.size.x, 1280);
   assert.equal(req.createParam.videoCapFormat.size.y, 720);
   assert.equal(req.createParam.videoCapFormat.rate, 30);
+
+  const fallbackParam = buildCameraCreateParam(
+    { payload: device, sourceWidth: 1920, sourceHeight: 1080, cameraFps: 30 },
+    []
+  );
+  const { serializedData: fbBytes } = codec.encodeRpcCall('ls_camera.Create', 'test_fb', {
+    createParam: fallbackParam,
+  });
+  const fbReq = codec.root.lookupType('ls_camera.Create.Request').decode(fbBytes);
+  assert.equal(fbReq.createParam.videoDevice.id, device.id);
+  assert.equal(fbReq.createParam.preset, 2);
+  assert.equal(fbReq.createParam.videoCapFormat.size.x, 1920);
+  assert.equal(fbReq.createParam.videoCapFormat.size.y, 1080);
 });
 test('camera mode changes reopen the device, canvas movement does not', () => {
   const base = { kind: 'camera', sourceKey: 'cam_front', sourceWidth: 1280, sourceHeight: 720, cameraFps: 30 };

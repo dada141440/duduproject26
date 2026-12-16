@@ -374,6 +374,11 @@ module.exports = function createSceneRpcHandlers(ctx) {
       const ex = state.visualLayerMap.get(String(l.id));
       return !ex || ex.signature !== buildSceneLayerSignature(l);
     });
+    const needsCameras = desiredLayers.some((l) => {
+      if (String(l.kind || '').trim().toLowerCase() !== 'camera') return false;
+      const ex = state.visualLayerMap.get(String(l.id));
+      return !ex || ex.signature !== buildSceneLayerSignature(l);
+    });
     const hasAppAudio = desiredAudios.some(
       (a) => a && String(a.kind || '').trim().toLowerCase() === 'app'
     );
@@ -396,6 +401,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
 
     const [
       enumMonResp,
+      enumCamResp,
       { liveWindowList, liveGameList, combinedWindows },
       enumAppAudioResp,
       defInResp,
@@ -404,6 +410,9 @@ module.exports = function createSceneRpcHandlers(ctx) {
       needsMonitors
         ? callMediaSdk('ls_monitor.EnumMonitors', {}).catch(() => ({ monitorParam: [] }))
         : Promise.resolve({ monitorParam: [] }),
+      needsCameras
+        ? callMediaSdk('ls_camera.EnumInputs', {}).catch(() => ({ devices: [] }))
+        : Promise.resolve({ devices: [] }),
       needsWindows ? windowLists(params.nativeWindows) : { combinedWindows: [] },
       hasAppAudio
         ? callMediaSdk('ls_audio.EnumAppAudio', {}).catch(() => ({ audioDevices: [] }))
@@ -419,6 +428,7 @@ module.exports = function createSceneRpcHandlers(ctx) {
     const waitingWindows = [];
     const liveSources = {
       monitors: enumMonResp && Array.isArray(enumMonResp.monitorParam) ? enumMonResp.monitorParam : [],
+      cameras: enumCamResp && Array.isArray(enumCamResp.devices) ? enumCamResp.devices : [],
     };
 
     // 2. Create or update each layer in Z-order (bottom to top)

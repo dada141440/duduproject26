@@ -35,6 +35,7 @@ All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 - Move and resize a selected Browser between alerts, even when the page is fully transparent.
 - Hold Ctrl while resizing to preserve proportions. Alt-drag a Media Source handle to crop it. Reset Crop restores the full image.
 - Copy sources independently, choose initial visibility, filter devices and cancel property edits.
+- Improve DirectShow Camera and Virtual Camera compatibility: accept variable-rate (`rate = 0`), inverted-interval, and top-down RGB camera pins, rebind replugged USB or OBS-imported cameras by name, fall back to `AV_CAPTURE_PRESET` negotiation when `EnumFormats` is empty, and report clear guidance when a camera is busy or blocked.
 - Send Program video to the Windows OBS Virtual Camera driver on request (experimental).
 
 ### Preview & Resource Optimization
