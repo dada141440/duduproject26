@@ -180,9 +180,8 @@ impl StudioLiteApp {
         {
             if let Some(action) = layer_menu_items(
                 ui,
-                &layers[i],
-                i + 1 < layers.len(),
-                i > 0,
+                layers,
+                i,
                 !self.visual_filter_clipboard.is_empty(),
                 &self.profile.hotkeys,
             ) {

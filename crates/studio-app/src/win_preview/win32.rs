@@ -2000,18 +2000,27 @@ pub(super) mod win32_gdi {
             };
 
             let pw_ok = PrintWindow(hwnd, full_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
-            if pw_ok != 0 && positioned && show_cursor {
+            GdiFlush();
+            let full_bgra_check = std::slice::from_raw_parts(full_bits, full_byte_len);
+            // Validate before painting the software cursor: drawing a bright cursor onto an
+            // all-black DX11/DX12 flip-model PrintWindow buffer (e.g. VALORANT) would otherwise
+            // pass is_valid_print_window_bgra and suppress MediaSDK WGC preview fallback.
+            let has_rendered_pixels = pw_ok != 0
+                && super::is_valid_print_window_bgra(
+                    full_bgra_check,
+                    win_w as usize,
+                    win_h as usize,
+                );
+            if has_rendered_pixels && positioned && show_cursor {
                 paint_pointer(
                     full_dc,
                     (origin.x, origin.y, raw_w, raw_h),
                     (win_w as u32, win_h as u32),
                     hwnd,
                 );
+                GdiFlush();
             }
-            GdiFlush();
             let full_bgra = std::slice::from_raw_parts(full_bits, full_byte_len);
-            let has_rendered_pixels = pw_ok != 0
-                && super::is_valid_print_window_bgra(full_bgra, win_w as usize, win_h as usize);
 
             let mut captured = false;
             if has_rendered_pixels {

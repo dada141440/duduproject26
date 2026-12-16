@@ -1467,7 +1467,8 @@ impl StudioLiteApp {
             | LayerAction::Center
             | LayerAction::FlipH
             | LayerAction::FlipV
-            | LayerAction::Reset => {
+            | LayerAction::Reset
+            | LayerAction::ResetCrop => {
                 self.pending_auto_frame_layers.remove(id);
                 let layer = &mut self.active_scene_mut().layers[pos];
                 match action {
@@ -1478,11 +1479,84 @@ impl StudioLiteApp {
                     LayerAction::FlipH => layer.flip_h = !layer.flip_h,
                     LayerAction::FlipV => layer.flip_v = !layer.flip_v,
                     LayerAction::Reset => layer.reset_crop_and_transform(cw, ch),
+                    LayerAction::ResetCrop => {
+                        let _ = layer.set_media_crop([0.0; 4]);
+                    }
                     _ => unreachable!(),
                 }
                 let updated = layer.clone();
                 self.push_single_layer_transform(&updated);
                 self.save_profile();
+            }
+            LayerAction::GroupIntoNewGroup => {
+                let next_num = self
+                    .active_scene()
+                    .layers
+                    .iter()
+                    .filter(|l| l.kind == LayerKind::Group)
+                    .count()
+                    + 1;
+                let grp_id = next_unique_id("group");
+                let grp = ObsLayer {
+                    id: grp_id.clone(),
+                    name: format!("Group {next_num}"),
+                    kind: LayerKind::Group,
+                    visible: true,
+                    ..ObsLayer::default()
+                };
+                let layers = &mut self.active_scene_mut().layers;
+                if layers[pos].kind != LayerKind::Group {
+                    layers[pos].group_id = Some(grp_id);
+                    layers.insert(pos + 1, grp);
+                    crate::obs_model::normalize_group_layer_positions(layers);
+                    self.mark_scene_dirty();
+                }
+            }
+            LayerAction::AssignToGroup(target_grp_idx) => {
+                let layers = &mut self.active_scene_mut().layers;
+                if layers[pos].kind != LayerKind::Group {
+                    let next_gid = target_grp_idx.and_then(|gi| {
+                        layers
+                            .get(gi)
+                            .filter(|g| g.kind == LayerKind::Group)
+                            .map(|g| g.id.clone())
+                    });
+                    if let Some(ref gid) = next_gid
+                        && let Some(g) = layers.iter_mut().find(|l| l.id == *gid)
+                    {
+                        g.group_collapsed = false;
+                    }
+                    layers[pos].group_id = next_gid;
+                    crate::obs_model::normalize_group_layer_positions(layers);
+                    self.mark_scene_dirty();
+                }
+            }
+            LayerAction::PullIntoThisGroup(child_idx) => {
+                let layers = &mut self.active_scene_mut().layers;
+                if layers[pos].kind == LayerKind::Group
+                    && child_idx < layers.len()
+                    && layers[child_idx].kind != LayerKind::Group
+                {
+                    let gid = layers[pos].id.clone();
+                    layers[pos].group_collapsed = false;
+                    layers[child_idx].group_id = Some(gid);
+                    crate::obs_model::normalize_group_layer_positions(layers);
+                    self.mark_scene_dirty();
+                }
+            }
+            LayerAction::Ungroup => {
+                let layers = &mut self.active_scene_mut().layers;
+                if layers[pos].kind == LayerKind::Group {
+                    let gid = layers[pos].id.clone();
+                    layers.remove(pos);
+                    for l in layers.iter_mut() {
+                        if l.group_id.as_deref() == Some(gid.as_str()) {
+                            l.group_id = None;
+                        }
+                    }
+                    self.selected_layer_id = layers.last().map(|l| l.id.clone());
+                    self.mark_scene_dirty();
+                }
             }
             LayerAction::ToggleVisible => {
                 let layer = &mut self.active_scene_mut().layers[pos];
@@ -1499,11 +1573,20 @@ impl StudioLiteApp {
                 self.save_profile();
             }
             LayerAction::ToggleLock | LayerAction::ToggleRatioLock => {
-                let layer = &mut self.active_scene_mut().layers[pos];
+                let layers = &mut self.active_scene_mut().layers;
                 if action == LayerAction::ToggleLock {
-                    layer.locked = !layer.locked;
+                    let new_locked = !layers[pos].locked;
+                    layers[pos].locked = new_locked;
+                    if layers[pos].kind == LayerKind::Group {
+                        let gid = layers[pos].id.clone();
+                        for child in layers.iter_mut() {
+                            if child.group_id.as_deref() == Some(gid.as_str()) {
+                                child.locked = new_locked;
+                            }
+                        }
+                    }
                 } else {
-                    layer.ratio_locked = !layer.ratio_locked;
+                    layers[pos].ratio_locked = !layers[pos].ratio_locked;
                 }
                 self.pending_auto_frame_layers.remove(id);
                 self.save_profile();
@@ -1512,20 +1595,25 @@ impl StudioLiteApp {
                 let copy =
                     duplicate_layer(&self.active_scene().layers[pos], next_unique_id("layer"));
                 let new_id = copy.id.clone();
-                self.active_scene_mut().layers.insert(pos + 1, copy);
-                if self.active_scene().layers[pos + 1].kind == LayerKind::ViewerWishes {
+                let is_wishes = copy.kind == LayerKind::ViewerWishes;
+                let layers = &mut self.active_scene_mut().layers;
+                layers.insert(pos + 1, copy);
+                normalize_group_layer_positions(layers);
+                if is_wishes {
                     self.refresh_wishes(&new_id);
                 }
                 self.selected_layer_id = Some(new_id);
                 self.mark_scene_dirty();
             }
             LayerAction::MoveUp => {
-                if move_item(&mut self.active_scene_mut().layers, pos, pos + 1) {
+                let layers = &mut self.active_scene_mut().layers;
+                if move_layer_up(layers, pos) {
                     self.mark_scene_dirty();
                 }
             }
             LayerAction::MoveDown => {
-                if pos > 0 && move_item(&mut self.active_scene_mut().layers, pos, pos - 1) {
+                let layers = &mut self.active_scene_mut().layers;
+                if move_layer_down(layers, pos) {
                     self.mark_scene_dirty();
                 }
             }

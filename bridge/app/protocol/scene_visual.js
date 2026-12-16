@@ -68,13 +68,21 @@ const DESKTOP_WGC_CLASS_SET = new Set([
 // explicitly unwraps ApplicationFrameWindow to hook UWP DX11/DX12 swapchains, with 3s fallback to WGC).
 const UWP_HOST_CLASS_SET = new Set(['ApplicationFrameWindow', 'Windows.UI.Core.CoreWindow']);
 
+// Riot Vanguard kernel anti-cheat blocks third-party DXGI hook DLL injection (game_detour.dat)
+// and displays a system tray warning notification; route directly to zero-injection WGC.
+const ANTICHEAT_WGC_EXE_SET = new Set([
+  'valorant-win64-shipping.exe',
+  'valorant.exe',
+  'league of legends.exe',
+]);
+
 function shouldCaptureGameViaWindowWgc(layer) {
   if (!layer || typeof layer !== 'object') return false;
   if (Boolean(layer.forbidGameInject)) return true;
 
   const payload = layer.payload && typeof layer.payload === 'object' ? layer.payload : {};
   const exeBase = normalizeExeBasename(layer.executeName || payload.executeName);
-  if (exeBase && DESKTOP_WGC_EXE_SET.has(exeBase)) {
+  if (exeBase && (DESKTOP_WGC_EXE_SET.has(exeBase) || ANTICHEAT_WGC_EXE_SET.has(exeBase))) {
     return true;
   }
 

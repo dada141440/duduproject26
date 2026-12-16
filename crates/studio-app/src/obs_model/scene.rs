@@ -191,10 +191,57 @@ fn apply_crop_preserving_visual_position(
             v.round()
         }
     };
+    let min_dim = layer.kind.min_display_size();
     layer.x = coord(layer.x + dx);
     layer.y = coord(layer.y + dy);
-    layer.width = coord(new_clipped_w * scale_x).max(32.0);
-    layer.height = coord(new_clipped_h * scale_y).max(32.0);
+    layer.width = coord(new_clipped_w * scale_x).max(min_dim);
+    layer.height = coord(new_clipped_h * scale_y).max(min_dim);
+    layer.crop_left = new_l;
+    layer.crop_top = new_t;
+    layer.crop_right = new_r;
+    layer.crop_bottom = new_b;
+    true
+}
+
+fn apply_manual_crop_preserving_visual_position(
+    layer: &mut ObsLayer,
+    new_l: f32,
+    new_t: f32,
+    new_r: f32,
+    new_b: f32,
+) -> bool {
+    if layer.locked {
+        return false;
+    }
+    let src_w = layer.source_width.max(1.0);
+    let src_h = layer.source_height.max(1.0);
+    let old_clipped_w = (src_w - layer.crop_left - layer.crop_right).max(1.0);
+    let old_clipped_h = (src_h - layer.crop_top - layer.crop_bottom).max(1.0);
+    let new_clipped_w = (src_w - new_l - new_r).max(1.0);
+    let new_clipped_h = (src_h - new_t - new_b).max(1.0);
+
+    let scale_x = layer.width / old_clipped_w;
+    let scale_y = layer.height / old_clipped_h;
+    if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+        return false;
+    }
+
+    let dx = if layer.flip_h {
+        (new_r - layer.crop_right) * scale_x
+    } else {
+        (new_l - layer.crop_left) * scale_x
+    };
+    let dy = if layer.flip_v {
+        (new_b - layer.crop_bottom) * scale_y
+    } else {
+        (new_t - layer.crop_top) * scale_y
+    };
+
+    let min_dim = layer.kind.min_display_size();
+    layer.x += dx;
+    layer.y += dy;
+    layer.width = (new_clipped_w * scale_x).max(min_dim);
+    layer.height = (new_clipped_h * scale_y).max(min_dim);
     layer.crop_left = new_l;
     layer.crop_top = new_t;
     layer.crop_right = new_r;
@@ -283,6 +330,14 @@ impl LayerKind {
 
     pub fn is_visual_renderable(self) -> bool {
         !matches!(self, Self::Group | Self::NestedScene)
+    }
+
+    pub fn supports_crop(self) -> bool {
+        self.is_visual_renderable() && !matches!(self, Self::Color)
+    }
+
+    pub fn min_display_size(self) -> f32 {
+        if self == Self::Browser { 16.0 } else { 32.0 }
     }
 }
 
@@ -685,10 +740,18 @@ impl ObsLayer {
         ]
     }
 
+    pub fn has_crop(&self) -> bool {
+        self.crop_left > 0.0
+            || self.crop_top > 0.0
+            || self.crop_right > 0.0
+            || self.crop_bottom > 0.0
+    }
+
     pub fn set_media_crop(&mut self, mut edges: [f32; 4]) -> bool {
-        if self.kind != LayerKind::Media || self.locked || !edges.iter().all(|n| n.is_finite()) {
+        if !self.kind.supports_crop() || self.locked || !edges.iter().all(|n| n.is_finite()) {
             return false;
         }
+        let min_disp = self.kind.min_display_size();
         let old = self.crop_edges();
         for (i, src, display) in [
             (0, self.source_width, self.width),
@@ -698,7 +761,7 @@ impl ObsLayer {
                 return false;
             }
             let visible = (src - old[i] - old[i + 2]).max(1.0);
-            let limit = (src - (32.0 * visible / display).max(1.0)).max(0.0);
+            let limit = (src - (min_disp.min(display) * visible / display).max(1.0)).max(0.0);
             // Keep the opposite edge fixed even if the pointer crosses it.
             let (first, second) = if edges[i] == old[i] {
                 (i, i + 2)
@@ -708,8 +771,20 @@ impl ObsLayer {
             edges[first] = edges[first].clamp(0.0, limit);
             edges[second] = edges[second].clamp(0.0, limit - edges[first]);
         }
-        edges != old
-            && apply_crop_preserving_visual_position(self, edges[0], edges[1], edges[2], edges[3])
+        if edges == old
+            || !apply_manual_crop_preserving_visual_position(
+                self, edges[0], edges[1], edges[2], edges[3],
+            )
+        {
+            return false;
+        }
+        if self.kind == LayerKind::Browser
+            && self.has_crop()
+            && let Some(obj) = self.payload.as_object_mut()
+        {
+            obj.insert("autoFitBounds".into(), json!(false));
+        }
+        true
     }
 
     pub fn drag_media_crop(&mut self, handle: DragHandle, delta: Vec2) {
@@ -744,6 +819,7 @@ impl ObsLayer {
         if !dw.is_finite() || !dh.is_finite() || (dw == 0.0 && dh == 0.0) {
             return;
         }
+        let min_dim = self.kind.min_display_size();
         if self.ratio_locked {
             if w <= 0.0 || h <= 0.0 {
                 return;
@@ -752,25 +828,18 @@ impl ObsLayer {
             let dy = dh / h;
             let scale = 1.0 + if dx.abs() >= dy.abs() { dx } else { dy };
             // For extreme ratios the minimum may preclude the numeric field's upper limit.
-            let min = 32.0 / w.min(h);
+            let min = min_dim / w.min(h);
             let scale = scale.clamp(min, (max_size / w.max(h)).max(min));
             self.width = w * scale;
             self.height = h * scale;
         } else {
             if dw != 0.0 {
-                self.width = (w + dw).clamp(32.0, max_size);
+                self.width = (w + dw).clamp(min_dim, max_size);
             }
             if dh != 0.0 {
-                self.height = (h + dh).clamp(32.0, max_size);
+                self.height = (h + dh).clamp(min_dim, max_size);
             }
         }
-    }
-
-    fn has_crop(&self) -> bool {
-        self.crop_left > 0.0
-            || self.crop_top > 0.0
-            || self.crop_right > 0.0
-            || self.crop_bottom > 0.0
     }
 
     // Recognize Fit in either orientation, including the letterboxed result of a prior rotation.
@@ -994,6 +1063,213 @@ pub struct ObsScene {
     pub name: String,
     // Ordered bottom-to-top (index 0 = background, last = top-most overlay)
     pub layers: Vec<ObsLayer>,
+}
+
+/// Keeps grouped children contiguous immediately below their parent `LayerKind::Group` in
+/// bottom-to-top `layers` order (so in the reversed top-to-bottom Sources dock every child row
+/// renders directly beneath its folder row), while clearing orphaned or circular `group_id`s.
+pub fn normalize_group_layer_positions(layers: &mut Vec<ObsLayer>) {
+    let valid_groups: std::collections::HashSet<String> = layers
+        .iter()
+        .filter(|l| l.kind == LayerKind::Group)
+        .map(|l| l.id.clone())
+        .collect();
+
+    for l in layers.iter_mut() {
+        if l.kind == LayerKind::Group {
+            l.group_id = None;
+        } else if let Some(gid) = l.group_id.as_deref()
+            && !valid_groups.contains(gid)
+        {
+            l.group_id = None;
+        }
+    }
+
+    if valid_groups.is_empty() {
+        return;
+    }
+
+    let mut children_by_group: std::collections::HashMap<String, Vec<ObsLayer>> =
+        std::collections::HashMap::new();
+    let mut top_level: Vec<ObsLayer> = Vec::with_capacity(layers.len());
+
+    for l in layers.drain(..) {
+        if let Some(gid) = l.group_id.clone() {
+            children_by_group.entry(gid).or_default().push(l);
+        } else {
+            top_level.push(l);
+        }
+    }
+
+    for item in top_level {
+        if item.kind == LayerKind::Group
+            && let Some(mut kids) = children_by_group.remove(&item.id)
+        {
+            layers.append(&mut kids);
+        }
+        layers.push(item);
+    }
+}
+
+pub fn can_move_layer_up(layers: &[ObsLayer], pos: usize) -> bool {
+    let Some(layer) = layers.get(pos) else {
+        return false;
+    };
+    if layer.group_id.is_some() {
+        return pos + 1 < layers.len();
+    }
+    layers[pos + 1..].iter().any(|l| l.group_id.is_none())
+}
+
+pub fn can_move_layer_down(layers: &[ObsLayer], pos: usize) -> bool {
+    let Some(layer) = layers.get(pos) else {
+        return false;
+    };
+    if layer.group_id.is_some() {
+        return true;
+    }
+    layers[..pos].iter().any(|l| l.group_id.is_none())
+}
+
+pub fn move_layer_up(layers: &mut Vec<ObsLayer>, pos: usize) -> bool {
+    if pos >= layers.len() {
+        return false;
+    }
+    let before = layers.clone();
+    if let Some(gid) = layers[pos].group_id.clone() {
+        if pos + 1 < layers.len() && layers[pos + 1].group_id.as_deref() == Some(gid.as_str()) {
+            move_item(layers, pos, pos + 1);
+        } else if let Some(grp_pos) = layers
+            .iter()
+            .position(|l| l.kind == LayerKind::Group && l.id == gid)
+        {
+            layers[pos].group_id = None;
+            move_item(layers, pos, grp_pos);
+        }
+    } else if let Some(rel) = layers[pos + 1..].iter().position(|l| l.group_id.is_none()) {
+        let next_top = pos + 1 + rel;
+        move_item(layers, pos, next_top);
+    }
+    normalize_group_layer_positions(layers);
+    *layers != before
+}
+
+pub fn move_layer_down(layers: &mut Vec<ObsLayer>, pos: usize) -> bool {
+    if pos >= layers.len() {
+        return false;
+    }
+    let before = layers.clone();
+    if let Some(gid) = layers[pos].group_id.clone() {
+        if pos > 0 && layers[pos - 1].group_id.as_deref() == Some(gid.as_str()) {
+            move_item(layers, pos, pos - 1);
+        } else {
+            layers[pos].group_id = None;
+        }
+    } else if let Some(prev_top) = layers[..pos].iter().rposition(|l| l.group_id.is_none()) {
+        move_item(layers, pos, prev_top);
+    }
+    normalize_group_layer_positions(layers);
+    *layers != before
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceTreeRow {
+    pub id: String,
+    pub kind: LayerKind,
+    pub group_id: Option<String>,
+    pub group_collapsed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceTreeDrop {
+    IntoGroup(String),
+    AtSlot {
+        slot: usize,
+        group_id: Option<String>,
+    },
+}
+
+pub fn apply_source_tree_drop(
+    layers: &mut Vec<ObsLayer>,
+    visible_rows: &[SourceTreeRow],
+    drag_id: &str,
+    drop: SourceTreeDrop,
+) -> bool {
+    let Some(from) = layers.iter().position(|l| l.id == drag_id) else {
+        return false;
+    };
+    let before = layers.clone();
+    match drop {
+        SourceTreeDrop::IntoGroup(target_gid) => {
+            if layers[from].kind == LayerKind::Group
+                || drag_id == target_gid
+                || !layers
+                    .iter()
+                    .any(|l| l.id == target_gid && l.kind == LayerKind::Group)
+            {
+                return false;
+            }
+            if let Some(g) = layers
+                .iter_mut()
+                .find(|l| l.id == target_gid && l.kind == LayerKind::Group)
+            {
+                g.group_collapsed = false;
+            }
+            let mut moved = layers.remove(from);
+            moved.group_id = Some(target_gid.clone());
+            if let Some(grp_pos) = layers
+                .iter()
+                .position(|l| l.id == target_gid && l.kind == LayerKind::Group)
+            {
+                layers.insert(grp_pos, moved);
+            } else {
+                layers.push(moved);
+            }
+        }
+        SourceTreeDrop::AtSlot { slot, mut group_id } => {
+            if layers[from].kind == LayerKind::Group {
+                group_id = None;
+            } else if let Some(ref gid) = group_id {
+                if let Some(g) = layers
+                    .iter_mut()
+                    .find(|l| l.id == *gid && l.kind == LayerKind::Group)
+                {
+                    g.group_collapsed = false;
+                } else {
+                    group_id = None;
+                }
+            }
+            let mut moved = layers.remove(from);
+            moved.group_id = group_id.clone();
+            let tail = &visible_rows[slot.min(visible_rows.len())..];
+            if let Some(ref gid) = group_id {
+                if let Some(sib) = tail
+                    .iter()
+                    .find(|r| r.id != drag_id && r.group_id.as_deref() == Some(gid.as_str()))
+                    && let Some(anchor_pos) = layers.iter().position(|l| l.id == sib.id)
+                {
+                    layers.insert(anchor_pos + 1, moved);
+                } else if let Some(bottom_pos) = layers
+                    .iter()
+                    .position(|l| l.id == *gid || l.group_id.as_deref() == Some(gid.as_str()))
+                {
+                    layers.insert(bottom_pos, moved);
+                } else {
+                    layers.insert(0, moved);
+                }
+            } else if let Some(top_row) = tail
+                .iter()
+                .find(|r| r.id != drag_id && r.group_id.is_none())
+                && let Some(anchor_pos) = layers.iter().position(|l| l.id == top_row.id)
+            {
+                layers.insert(anchor_pos + 1, moved);
+            } else {
+                layers.insert(0, moved);
+            }
+        }
+    }
+    normalize_group_layer_positions(layers);
+    *layers != before
 }
 
 impl ObsScene {
@@ -1602,6 +1878,7 @@ pub fn layer_display_name(name: &str) -> &str {
 
 /// Sources list shows layers top-most first. Maps a drop slot in that display order
 /// (0 = above the first row, len = below the last) to the final index in bottom-to-top order.
+#[cfg(test)]
 pub fn display_slot_to_layer_index(from_index: usize, slot: usize, len: usize) -> usize {
     if len == 0 {
         return 0;

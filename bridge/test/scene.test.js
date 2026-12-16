@@ -494,11 +494,21 @@ test('shouldCaptureGameViaWindowWgc routes Electron, WebView2, browsers, and for
     }),
     true
   );
+  // Riot Vanguard titles route directly to zero-injection WGC even on existing saved layers
   assert.equal(
     shouldCaptureGameViaWindowWgc({
       kind: 'game',
       forbidGameInject: false,
       payload: { executeName: 'VALORANT-Win64-Shipping.exe', className: 'UnrealWindow' },
+    }),
+    true
+  );
+  // Standard DX11/DX12 games keep fast native swapchain capture when forbidGameInject is false
+  assert.equal(
+    shouldCaptureGameViaWindowWgc({
+      kind: 'game',
+      forbidGameInject: false,
+      payload: { executeName: 'eldenring.exe', className: 'ELDEN RING™' },
     }),
     false
   );

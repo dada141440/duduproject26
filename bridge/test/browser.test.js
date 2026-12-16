@@ -201,10 +201,12 @@ test('sanitizeBrowserLayerId matches exact Rust sanitize_browser_layer_id vector
   }
 });
 
-test('clampBrowserSourceDimensions supports 1080x1920 portrait and enforces bounds', () => {
+test('clampBrowserSourceDimensions supports thin HUD bars, 1080x1920 portrait, and enforces 16..1920 bounds', () => {
   assert.deepEqual(clampBrowserSourceDimensions(1080, 1920), { width: 1080, height: 1920 });
   assert.deepEqual(clampBrowserSourceDimensions(1920, 1920), { width: 1920, height: 1920 });
-  assert.deepEqual(clampBrowserSourceDimensions(50, 40), { width: 160, height: 90 });
+  assert.deepEqual(clampBrowserSourceDimensions(980, 54), { width: 980, height: 54 });
+  assert.deepEqual(clampBrowserSourceDimensions(50, 40), { width: 50, height: 40 });
+  assert.deepEqual(clampBrowserSourceDimensions(8, 4), { width: 16, height: 16 });
   assert.deepEqual(clampBrowserSourceDimensions(3840, 2160), { width: 1920, height: 1920 });
   assert.deepEqual(clampBrowserSourceDimensions(0, 0), { width: 800, height: 600 });
 });

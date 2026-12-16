@@ -855,8 +855,8 @@ fn convert_obs_source_to_layer(
             if !(url.starts_with("http://") || url.starts_with("https://")) {
                 return Err(format!("{name} (browser_source: non-http URL)"));
             }
-            let bw = json_u32(&settings["width"], 800).clamp(160, 1920) as f32;
-            let bh = json_u32(&settings["height"], 600).clamp(90, 1920) as f32;
+            let bw = json_u32(&settings["width"], 800).clamp(16, 1920) as f32;
+            let bh = json_u32(&settings["height"], 600).clamp(16, 1920) as f32;
             let bfps = json_u32(&settings["fps"], 30).clamp(5, 60) as i32;
             let css = settings["css"].as_str().unwrap_or("").trim().to_string();
             let muted = settings

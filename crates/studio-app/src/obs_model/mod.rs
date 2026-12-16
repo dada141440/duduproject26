@@ -2171,4 +2171,151 @@ mod tests {
         assert_eq!(feed.items.len(), 2);
         assert_eq!(feed.items[1].avatar_url, u1);
     }
+
+    #[test]
+    fn universal_crop_supports_browser_camera_and_game_and_disables_browser_auto_fit() {
+        let mut browser = ObsLayer {
+            id: "browser_2".into(),
+            kind: LayerKind::Browser,
+            x: 100.0,
+            y: 50.0,
+            width: 1920.0,
+            height: 1080.0,
+            source_width: 1920.0,
+            source_height: 1080.0,
+            ratio_locked: true,
+            payload: json!({
+                "url": "https://example.org/starting-soon",
+                "autoFitBounds": true
+            }),
+            ..Default::default()
+        };
+        assert!(browser.kind.supports_crop());
+        assert!(!LayerKind::Color.supports_crop());
+        assert!(!LayerKind::Group.supports_crop());
+
+        // Alt-drag left edge inward by 200 px and top edge down by 1026 px (leaving a 54 px HUD bar < 90 px).
+        browser.drag_media_crop(DragHandle::TopLeft, Vec2::new(200.0, 1026.0));
+        assert!((browser.crop_left - 200.0).abs() < 0.01);
+        assert!((browser.crop_top - 1026.0).abs() < 0.01);
+        assert!((browser.x - 300.0).abs() < 0.01);
+        assert!((browser.y - 1076.0).abs() < 0.01);
+        assert!((browser.width - 1720.0).abs() < 0.01);
+        assert!((browser.height - 54.0).abs() < 0.01);
+        assert_eq!(browser.payload["autoFitBounds"], Value::Bool(false));
+
+        // Reset Crop restores full viewport while keeping the visible slice anchored in canvas space.
+        assert!(browser.set_media_crop([0.0; 4]));
+        assert!(!browser.has_crop());
+        assert!((browser.x - 100.0).abs() < 0.01);
+        assert!((browser.y - 50.0).abs() < 0.01);
+        assert!((browser.width - 1920.0).abs() < 0.01);
+        assert!((browser.height - 1080.0).abs() < 0.01);
+
+        for kind in [LayerKind::Camera, LayerKind::Game, LayerKind::Window] {
+            let mut src = ObsLayer {
+                id: "cap".into(),
+                kind,
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+                source_width: 1280.0,
+                source_height: 720.0,
+                ..Default::default()
+            };
+            src.drag_media_crop(DragHandle::Right, Vec2::new(-280.0, 0.0));
+            assert!((src.crop_right - 280.0).abs() < 0.01);
+            assert!((src.width - 1000.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn group_tree_drop_and_move_helpers_keep_children_contiguous_under_parent_group() {
+        let mk = |id: &str, kind: LayerKind, group_id: Option<&str>| ObsLayer {
+            id: id.into(),
+            name: id.into(),
+            kind,
+            group_id: group_id.map(str::to_owned),
+            ..Default::default()
+        };
+        let rows_of = |layers: &[ObsLayer]| -> Vec<SourceTreeRow> {
+            layers
+                .iter()
+                .rev()
+                .filter(|l| {
+                    l.group_id.as_deref().is_none_or(|gid| {
+                        !layers
+                            .iter()
+                            .any(|g| g.id == gid && g.kind == LayerKind::Group && g.group_collapsed)
+                    })
+                })
+                .map(|l| SourceTreeRow {
+                    id: l.id.clone(),
+                    kind: l.kind,
+                    group_id: l.group_id.clone(),
+                    group_collapsed: l.group_collapsed,
+                })
+                .collect()
+        };
+
+        // Start matching AFIX's screenshot: bottom-to-top [Media1, Browser2, Group1]
+        // (displayed top-to-bottom as Group1, Browser2, Media1).
+        let mut layers = vec![
+            mk("media_1", LayerKind::Media, None),
+            mk("browser_2", LayerKind::Browser, None),
+            mk("group_1", LayerKind::Group, None),
+        ];
+
+        // 1. Drag `browser_2` directly onto `group_1` folder row.
+        let vis = rows_of(&layers);
+        assert!(apply_source_tree_drop(
+            &mut layers,
+            &vis,
+            "browser_2",
+            SourceTreeDrop::IntoGroup("group_1".into()),
+        ));
+        assert_eq!(
+            layers.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            vec!["media_1", "browser_2", "group_1"]
+        );
+        assert_eq!(layers[1].group_id.as_deref(), Some("group_1"));
+
+        // 2. Drag `media_1` into `group_1` above `browser_2` (slot 1 in [group_1, browser_2, media_1]).
+        let vis = rows_of(&layers);
+        assert!(apply_source_tree_drop(
+            &mut layers,
+            &vis,
+            "media_1",
+            SourceTreeDrop::AtSlot {
+                slot: 1,
+                group_id: Some("group_1".into()),
+            },
+        ));
+        assert_eq!(
+            layers.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            vec!["browser_2", "media_1", "group_1"]
+        );
+        assert_eq!(layers[0].group_id.as_deref(), Some("group_1"));
+        assert_eq!(layers[1].group_id.as_deref(), Some("group_1"));
+
+        // 3. Add a bottom ungrouped layer `bg`, then move `group_1` down past `bg`:
+        // the entire group and both children move below `bg` together.
+        layers.insert(0, mk("bg", LayerKind::Color, None));
+        let grp_pos = layers.iter().position(|l| l.id == "group_1").unwrap();
+        assert!(move_layer_down(&mut layers, grp_pos));
+        assert_eq!(
+            layers.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            vec!["browser_2", "media_1", "group_1", "bg"]
+        );
+
+        // 4. Moving top child `media_1` up pops it out right above `group_1`.
+        let m_pos = layers.iter().position(|l| l.id == "media_1").unwrap();
+        assert!(move_layer_up(&mut layers, m_pos));
+        assert_eq!(
+            layers.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            vec!["browser_2", "group_1", "media_1", "bg"]
+        );
+        assert_eq!(layers[2].group_id, None);
+    }
 }

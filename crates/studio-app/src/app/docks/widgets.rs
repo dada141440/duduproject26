@@ -352,13 +352,15 @@ pub(in crate::app) fn paint_keyboard_focus_ring(ctx: &egui::Context) {
 
 pub(in crate::app) fn layer_menu_items(
     ui: &mut egui::Ui,
-    layer: &ObsLayer,
-    can_move_up: bool,
-    can_move_down: bool,
+    scene_layers: &[ObsLayer],
+    pos: usize,
     has_filter_clipboard: bool,
     hotkeys: &HotkeyMap,
 ) -> Option<LayerAction> {
     use LayerAction::*;
+    let layer = &scene_layers[pos];
+    let can_move_up = can_move_layer_up(scene_layers, pos);
+    let can_move_down = can_move_layer_down(scene_layers, pos);
     ui.set_min_width(213.0);
     ui.spacing_mut().item_spacing.y = 1.0;
     ui.spacing_mut().interact_size.y = 25.0;
@@ -399,12 +401,65 @@ pub(in crate::app) fn layer_menu_items(
             {
                 item(ui, label, action, true);
             }
+            ui.separator();
+            item(ui, "Reset Crop", ResetCrop, true);
         });
     });
     ui.menu_button("Order", |ui| {
         ui.set_min_width(140.0);
         item(ui, "Move Up", MoveUp, can_move_up);
         item(ui, "Move Down", MoveDown, can_move_down);
+    });
+    ui.menu_button("Group", |ui| {
+        ui.set_min_width(205.0);
+        if layer.kind == LayerKind::Group {
+            let candidates: Vec<(usize, String)> = scene_layers
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, s)| {
+                    s.kind != LayerKind::Group && s.group_id.as_deref() != Some(layer.id.as_str())
+                })
+                .map(|(si, s)| (si, format!("Add {}", layer_display_name(&s.name))))
+                .collect();
+            if candidates.is_empty() {
+                ui.label(
+                    RichText::new("All sources are in this group")
+                        .color(TEXT_MUTED)
+                        .size(11.5),
+                );
+            } else {
+                for (si, lbl) in candidates {
+                    item(ui, &lbl, PullIntoThisGroup(si), true);
+                }
+            }
+            ui.separator();
+            item(ui, "Ungroup", Ungroup, true);
+        } else {
+            item(ui, "Group Into New Group", GroupIntoNewGroup, true);
+            let groups: Vec<(usize, &ObsLayer)> = scene_layers
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, g)| g.kind == LayerKind::Group)
+                .collect();
+            if !groups.is_empty() {
+                ui.separator();
+                for (gi, g) in groups {
+                    let is_current = layer.group_id.as_deref() == Some(g.id.as_str());
+                    let lbl = if is_current {
+                        format!("✓ {}", layer_display_name(&g.name))
+                    } else {
+                        format!("Move to {}", layer_display_name(&g.name))
+                    };
+                    item(ui, &lbl, AssignToGroup(Some(gi)), !is_current);
+                }
+            }
+            if layer.group_id.is_some() {
+                ui.separator();
+                item(ui, "Remove from Group", AssignToGroup(None), true);
+            }
+        }
     });
     ui.separator();
     item(ui, "Duplicate", Duplicate, true);

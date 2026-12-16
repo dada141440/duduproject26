@@ -765,7 +765,7 @@ impl StudioLiteApp {
         let mut pending_action: Option<(String, LayerAction)> = None;
         let mut clicked_select_id = None;
         let mut drag_start_id: Option<String> = None;
-        let mut drop_slot: Option<usize> = None;
+        let mut pending_tree_drop: Option<(Vec<SourceTreeRow>, SourceTreeDrop)> = None;
         let mut toggle_group_collapse: Option<String> = None;
         let dragging_id = self.source_row_drag.clone();
         let has_vflt_clip = !self.visual_filter_clipboard.is_empty();
@@ -793,7 +793,7 @@ impl StudioLiteApp {
 
                 ui.spacing_mut().item_spacing.y = 2.0;
                 let len = layers.len();
-                let mut row_rects: Vec<Rect> = Vec::with_capacity(len);
+                let mut visible_rows: Vec<(SourceTreeRow, Rect)> = Vec::with_capacity(len);
                 for (pos, layer) in layers.iter().enumerate().rev() {
                     if let Some(gid) = layer.group_id.as_deref()
                         && collapsed_groups.contains(gid)
@@ -806,7 +806,15 @@ impl StudioLiteApp {
                         Vec2::new(ui.available_width(), 27.0),
                         Sense::click_and_drag(),
                     );
-                    row_rects.push(row_rect);
+                    visible_rows.push((
+                        SourceTreeRow {
+                            id: layer.id.clone(),
+                            kind: layer.kind,
+                            group_id: layer.group_id.clone(),
+                            group_collapsed: layer.group_collapsed,
+                        },
+                        row_rect,
+                    ));
                     let row_fill = if is_sel {
                         OBS_BLUE_SELECTED
                     } else if is_dragged || row_resp.hovered() {
@@ -817,7 +825,18 @@ impl StudioLiteApp {
                     ui.painter()
                         .rect_filled(row_rect, CornerRadius::same(3), row_fill);
 
-                    let indent = if layer.group_id.is_some() { 16.0 } else { 0.0 };
+                    let indent = if layer.group_id.is_some() {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(row_rect.min.x + 13.0, row_rect.min.y + 1.0),
+                                Pos2::new(row_rect.min.x + 13.0, row_rect.max.y - 1.0),
+                            ],
+                            Stroke::new(1.0_f32, BORDER_CONTROL),
+                        );
+                        16.0
+                    } else {
+                        0.0
+                    };
                     let icon_col = if is_sel {
                         Color32::WHITE
                     } else if layer.visible {
@@ -1022,40 +1041,109 @@ impl StudioLiteApp {
                         }
                     }
                     row_resp.context_menu(|ui| {
-                        if let Some(action) = layer_menu_items(
-                            ui,
-                            layer,
-                            pos + 1 < len,
-                            pos > 0,
-                            has_vflt_clip,
-                            &self.profile.hotkeys,
-                        ) {
+                        if let Some(action) =
+                            layer_menu_items(ui, layers, pos, has_vflt_clip, &self.profile.hotkeys)
+                        {
                             pending_action = Some((layer.id.clone(), action));
                         }
                     });
                 }
 
-                if dragging_id.is_some()
+                if let Some(ref drag_id) = dragging_id
                     && let Some(p) = ui.ctx().pointer_interact_pos()
-                    && let (Some(first), Some(last)) = (row_rects.first(), row_rects.last())
+                    && let (Some((_, first_rect)), Some((_, last_rect))) =
+                        (visible_rows.first(), visible_rows.last())
                 {
-                    let slot = row_rects
+                    let dragging_is_group = layers
                         .iter()
-                        .position(|r| p.y < r.center().y)
-                        .unwrap_or(row_rects.len());
-                    let line_y = if slot < row_rects.len() {
-                        row_rects[slot].min.y - 1.5
+                        .find(|l| l.id == *drag_id)
+                        .is_some_and(|l| l.kind == LayerKind::Group);
+                    let hovered_group = (!dragging_is_group)
+                        .then(|| {
+                            visible_rows.iter().find(|(r, rect)| {
+                                r.kind == LayerKind::Group
+                                    && r.id != *drag_id
+                                    && p.y >= rect.min.y + 5.5
+                                    && p.y <= rect.max.y - 5.5
+                            })
+                        })
+                        .flatten();
+                    if let Some((grp_row, grp_rect)) = hovered_group {
+                        ui.painter().rect(
+                            *grp_rect,
+                            CornerRadius::same(3),
+                            Color32::from_rgba_unmultiplied(46, 125, 255, 44),
+                            Stroke::new(1.5_f32, OBS_BLUE_ACCENT),
+                            StrokeKind::Inside,
+                        );
+                        let tree_rows = visible_rows.iter().map(|(r, _)| r.clone()).collect();
+                        pending_tree_drop =
+                            Some((tree_rows, SourceTreeDrop::IntoGroup(grp_row.id.clone())));
                     } else {
-                        last.max.y + 1.5
-                    };
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(first.min.x, line_y),
-                            Pos2::new(first.max.x, line_y),
-                        ],
-                        Stroke::new(2.0_f32, OBS_BLUE_ACCENT),
-                    );
-                    drop_slot = Some(slot);
+                        let slot = visible_rows
+                            .iter()
+                            .position(|(_, r)| p.y < r.center().y)
+                            .unwrap_or(visible_rows.len());
+                        let above = slot
+                            .checked_sub(1)
+                            .and_then(|i| visible_rows.get(i))
+                            .map(|(r, _)| r);
+                        let below = visible_rows.get(slot).map(|(r, _)| r);
+                        let slot_group_id = if dragging_is_group {
+                            None
+                        } else if let Some(gid) = below.and_then(|r| r.group_id.clone()) {
+                            if p.x >= first_rect.min.x + 18.0
+                                || above.is_some_and(|a| {
+                                    a.kind == LayerKind::Group
+                                        || a.group_id.as_deref() == Some(gid.as_str())
+                                })
+                            {
+                                Some(gid)
+                            } else {
+                                None
+                            }
+                        } else if let Some(a) = above {
+                            if a.kind == LayerKind::Group
+                                && !a.group_collapsed
+                                && p.x >= first_rect.min.x + 18.0
+                            {
+                                Some(a.id.clone())
+                            } else if let Some(ref gid) = a.group_id
+                                && p.x >= first_rect.min.x + 22.0
+                            {
+                                Some(gid.clone())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let line_y = if slot < visible_rows.len() {
+                            visible_rows[slot].1.min.y - 1.5
+                        } else {
+                            last_rect.max.y + 1.5
+                        };
+                        let line_x_min = if slot_group_id.is_some() {
+                            first_rect.min.x + 16.0
+                        } else {
+                            first_rect.min.x
+                        };
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(line_x_min, line_y),
+                                Pos2::new(first_rect.max.x, line_y),
+                            ],
+                            Stroke::new(2.0_f32, OBS_BLUE_ACCENT),
+                        );
+                        let tree_rows = visible_rows.iter().map(|(r, _)| r.clone()).collect();
+                        pending_tree_drop = Some((
+                            tree_rows,
+                            SourceTreeDrop::AtSlot {
+                                slot,
+                                group_id: slot_group_id,
+                            },
+                        ));
+                    }
                 }
             });
 
@@ -1079,13 +1167,9 @@ impl StudioLiteApp {
             && !ui.input(|i| i.pointer.primary_down())
         {
             self.source_row_drag = None;
-            let layers = &mut self.active_scene_mut().layers;
-            let len = layers.len();
-            if let Some(slot) = drop_slot
-                && let Some(from) = layers.iter().position(|l| l.id == drag_id)
-            {
-                let to = display_slot_to_layer_index(from, slot, len);
-                if move_item(layers, from, to) {
+            if let Some((tree_rows, drop)) = pending_tree_drop {
+                let layers = &mut self.active_scene_mut().layers;
+                if apply_source_tree_drop(layers, &tree_rows, &drag_id, drop) {
                     self.mark_scene_dirty();
                 }
             }
@@ -1169,16 +1253,21 @@ impl StudioLiteApp {
         {
             footer_action = Some(LayerAction::Properties);
         }
+        let sel_pos = sel_id
+            .as_deref()
+            .and_then(|id| self.active_scene().layers.iter().position(|l| l.id == id));
+        let can_up = sel_pos.is_some_and(|p| can_move_layer_up(&self.active_scene().layers, p));
+        let can_down = sel_pos.is_some_and(|p| can_move_layer_down(&self.active_scene().layers, p));
         if icon_button(
             &mut footer_ui,
             ObsIcon::Up,
             26.0,
-            if has_sel { ICON_IDLE } else { TEXT_MUTED },
+            if can_up { ICON_IDLE } else { TEXT_MUTED },
             BG_ROW_HOVER,
             "Move up",
         )
         .clicked()
-            && has_sel
+            && can_up
         {
             footer_action = Some(LayerAction::MoveUp);
         }
@@ -1186,12 +1275,12 @@ impl StudioLiteApp {
             &mut footer_ui,
             ObsIcon::Down,
             26.0,
-            if has_sel { ICON_IDLE } else { TEXT_MUTED },
+            if can_down { ICON_IDLE } else { TEXT_MUTED },
             BG_ROW_HOVER,
             "Move down",
         )
         .clicked()
-            && has_sel
+            && can_down
         {
             footer_action = Some(LayerAction::MoveDown);
         }

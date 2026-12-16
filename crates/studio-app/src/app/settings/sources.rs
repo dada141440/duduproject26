@@ -20,8 +20,8 @@ pub(in crate::app) fn build_browser_source_layer(
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return None;
     }
-    let bw = input.width.clamp(160, 1920) as f32;
-    let bh = input.height.clamp(90, 1920) as f32;
+    let bw = input.width.clamp(16, 1920) as f32;
+    let bh = input.height.clamp(16, 1920) as f32;
     let bfps = input.fps.clamp(5, 60);
     let scale = (input.canvas_w / bw).min(input.canvas_h / bh).min(1.0);
     let fit_w = bw * scale;
@@ -369,14 +369,14 @@ impl StudioLiteApp {
                                 ui.label(RichText::new("Width").color(TEXT_SECONDARY).size(11.5));
                                 ui.add(
                                     egui::DragValue::new(&mut self.add_source_browser_w)
-                                        .range(160..=1920)
+                                        .range(16..=1920)
                                         .suffix(" px"),
                                 );
                                 ui.add_space(6.0);
                                 ui.label(RichText::new("Height").color(TEXT_SECONDARY).size(11.5));
                                 ui.add(
                                     egui::DragValue::new(&mut self.add_source_browser_h)
-                                        .range(90..=1920)
+                                        .range(16..=1920)
                                         .suffix(" px"),
                                 );
                                 ui.add_space(6.0);
@@ -1436,6 +1436,40 @@ mod tests {
         assert_eq!(portrait.payload["muted"], Value::Bool(true));
         assert_eq!(portrait.payload["customCss"], "body { margin: 0; }");
         assert_eq!(portrait.payload["autoFitBounds"], Value::Bool(false));
+
+        let thin_hud = build_browser_source_layer(BrowserSourceInput {
+            id: "browser_hud".into(),
+            name: "HUD Bar",
+            raw_url: "https://example.org/hud",
+            width: 980,
+            height: 54,
+            fps: 60,
+            muted: false,
+            custom_css: "",
+            canvas_w: 1920.0,
+            canvas_h: 1080.0,
+        })
+        .expect("thin HUD browser layer");
+        assert_eq!(thin_hud.source_width, 980.0);
+        assert_eq!(thin_hud.source_height, 54.0);
+        assert_eq!(thin_hud.width, 980.0);
+        assert_eq!(thin_hud.height, 54.0);
+
+        let min_clamped = build_browser_source_layer(BrowserSourceInput {
+            id: "browser_tiny".into(),
+            name: "Tiny",
+            raw_url: "https://example.org/tiny",
+            width: 4,
+            height: 8,
+            fps: 30,
+            muted: false,
+            custom_css: "",
+            canvas_w: 1920.0,
+            canvas_h: 1080.0,
+        })
+        .expect("min clamped browser layer");
+        assert_eq!(min_clamped.source_width, 16.0);
+        assert_eq!(min_clamped.source_height, 16.0);
     }
 
     #[test]

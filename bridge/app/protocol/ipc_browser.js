@@ -368,8 +368,8 @@ function sanitizeBrowserLayerId(clientId) {
 }
 
 function clampBrowserSourceDimensions(rawWidth, rawHeight) {
-  const width = Math.max(160, Math.min(1920, Math.round(Number(rawWidth) || 800)));
-  const height = Math.max(90, Math.min(1920, Math.round(Number(rawHeight) || 600)));
+  const width = Math.max(16, Math.min(1920, Math.round(Number(rawWidth) || 800)));
+  const height = Math.max(16, Math.min(1920, Math.round(Number(rawHeight) || 600)));
   return { width, height };
 }
 

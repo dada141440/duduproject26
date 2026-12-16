@@ -32,8 +32,10 @@ All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
 ### Source Editing & Virtual Camera
 
-- Move and resize a selected Browser between alerts, even when the page is fully transparent.
-- Hold Ctrl while resizing to preserve proportions. Alt-drag a Media Source handle to crop it. Reset Crop restores the full image.
+- Move and resize a selected Browser between alerts, even when the page is fully transparent. Support thin Browser HUD overlays down to `16 × 16 px` and wrap Browser **Custom CSS** inside a fixed-height scrollable code editor.
+- Hold Ctrl while resizing to preserve proportions. Hold Alt while dragging a handle on any visual source (Browser, Game, Window, Display, Camera, Media, Image, Text, Mobile Cast, Alert Box) to crop it, and use **Transform > Reset Crop** or **Properties > Reset Crop** to restore the full source.
+- Drag and drop sources directly onto or inside **Group** folders in the Sources dock, reorder groups together with their member sources, and manage membership from the right-click **Group** submenu.
+- Route Riot Vanguard titles (`VALORANT`, `League of Legends`) directly to zero-injection Windows Graphics Capture (`WGC`) so anti-cheat hook notifications are never triggered, and fall back to MediaSDK preview frames before going LIVE when `PrintWindow` returns a blank DirectX flip-model surface under the mouse cursor.
 - Copy sources independently, choose initial visibility, filter devices and cancel property edits.
 - Improve DirectShow Camera and Virtual Camera compatibility: accept variable-rate (`rate = 0`), inverted-interval, and top-down RGB camera pins (Camo, OBS Virtual Camera), automatically capture `FORMAT_VideoInfo2` WDM/AVStream virtual cameras (Iriun Webcam) via Chromium MediaFoundation SharedMemory when rejected by `dshow_visual_source.dll`, rebind replugged USB or OBS-imported cameras by name, and report clear guidance when a camera is busy or blocked.
 - Send Program video to the Windows OBS Virtual Camera driver on request (experimental).

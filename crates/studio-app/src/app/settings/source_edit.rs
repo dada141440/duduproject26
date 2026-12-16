@@ -23,6 +23,7 @@ impl StudioLiteApp {
         let mut cancel = false;
         let mut open = true;
         let mut trigger_full_sync = false;
+        let mut group_changed = false;
         let mut trigger_transform_only = None;
         let mut trigger_regen_asset = false;
         let mut browse_for_layer = None;
@@ -301,14 +302,14 @@ impl StudioLiteApp {
                             ui.label("Width");
                             ui.add(
                                 egui::DragValue::new(&mut d.source_width)
-                                    .range(160.0..=1920.0)
+                                    .range(16.0..=1920.0)
                                     .fixed_decimals(0)
                                     .suffix(" px"),
                             );
                             ui.label("Height");
                             ui.add(
                                 egui::DragValue::new(&mut d.source_height)
-                                    .range(90.0..=1920.0)
+                                    .range(16.0..=1920.0)
                                     .fixed_decimals(0)
                                     .suffix(" px"),
                             );
@@ -336,14 +337,30 @@ impl StudioLiteApp {
                             .as_str()
                             .unwrap_or_default()
                             .to_owned();
-                        if ui
-                            .add(
-                                egui::TextEdit::multiline(&mut css)
-                                    .desired_rows(2)
-                                    .desired_width(inner_w),
-                            )
-                            .changed()
-                        {
+                        let mut css_changed = false;
+                        egui::Frame::new()
+                            .fill(BG_STAGE)
+                            .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::same(6))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("browser_custom_css_scroll")
+                                    .max_height(150.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        css_changed = ui
+                                            .add(
+                                                egui::TextEdit::multiline(&mut css)
+                                                    .code_editor()
+                                                    .desired_rows(4)
+                                                    .desired_width((inner_w - 22.0).max(160.0))
+                                                    .frame(false),
+                                            )
+                                            .changed();
+                                    });
+                            });
+                        if css_changed {
                             d.payload["customCss"] = json!(css);
                         }
                         ui.small(
@@ -1152,6 +1169,7 @@ impl StudioLiteApp {
                                 .clicked()
                             {
                                 layer.group_id = None;
+                                group_changed = true;
                                 trigger_full_sync = true;
                             }
                             for (gid, gname) in &groups_snap {
@@ -1163,6 +1181,7 @@ impl StudioLiteApp {
                                     .clicked()
                                 {
                                     layer.group_id = Some(gid.clone());
+                                    group_changed = true;
                                     trigger_full_sync = true;
                                 }
                             }
@@ -1220,7 +1239,7 @@ impl StudioLiteApp {
                 let mut t_mod = false;
                 let mut crop_mod = false;
                 let mut edges = layer.crop_edges();
-                let media = layer.kind == LayerKind::Media;
+                let croppable = layer.kind.supports_crop();
                 ui.horizontal(|ui| {
                     t_mod |= ui.checkbox(&mut layer.locked, "Lock position").changed();
                     t_mod |= ui
@@ -1229,9 +1248,12 @@ impl StudioLiteApp {
                             "Hold Ctrl while resizing on the canvas for a temporary lock.",
                         )
                         .changed();
-                    if media
+                    if croppable
                         && ui
-                            .add_enabled(!layer.locked, egui::Button::new("Reset Crop"))
+                            .add_enabled(
+                                !layer.locked && layer.has_crop(),
+                                egui::Button::new("Reset Crop"),
+                            )
                             .clicked()
                     {
                         edges = [0.0; 4];
@@ -1245,7 +1267,7 @@ impl StudioLiteApp {
                         t_mod |= transform_fields(ui, layer, 2);
                         for (idx, label) in [(0, "Left"), (2, "Right"), (1, "Top"), (3, "Bottom")] {
                             ui.label(format!("Crop {label}"));
-                            let max = if !media {
+                            let max = if !croppable {
                                 3000.0
                             } else if idx % 2 == 0 {
                                 layer.source_width.max(1.0)
@@ -1254,7 +1276,7 @@ impl StudioLiteApp {
                             };
                             crop_mod |= ui
                                 .add_enabled(
-                                    !media || !layer.locked,
+                                    croppable && !layer.locked,
                                     egui::DragValue::new(&mut edges[idx])
                                         .range(0.0..=max)
                                         .fixed_decimals(0),
@@ -1265,7 +1287,7 @@ impl StudioLiteApp {
                             }
                         }
                     });
-                if media {
+                if croppable {
                     ui.small("Ctrl + drag to keep proportions. Alt + drag a handle to crop.");
                     if crop_mod {
                         crop_mod = layer.set_media_crop(edges);
@@ -1279,12 +1301,7 @@ impl StudioLiteApp {
                     ] = edges;
                 }
 
-                if crop_mod && layer.kind == LayerKind::Browser {
-                    if let Some(obj) = layer.payload.as_object_mut() {
-                        obj.insert("autoFitBounds".into(), json!(false));
-                    }
-                    t_mod = true;
-                } else if crop_mod {
+                if crop_mod {
                     t_mod = true;
                 }
 
@@ -1351,6 +1368,9 @@ impl StudioLiteApp {
                 if is_alert_layer {
                     self.profile.live_feed_settings = feed;
                     self.alert_last_rendered_key.clear();
+                }
+                if changed {
+                    normalize_group_layer_positions(&mut self.active_scene_mut().layers);
                 }
                 if changed || is_alert_layer {
                     self.regenerate_generated_layer_asset(&edit_id);
@@ -1448,6 +1468,9 @@ impl StudioLiteApp {
         {
             trigger_full_sync |= apply_decoder_settings(layer, d);
         }
+        if group_changed {
+            normalize_group_layer_positions(&mut self.active_scene_mut().layers);
+        }
         if trigger_regen_asset {
             self.alert_last_rendered_key.remove(&edit_id);
             if !is_alert_layer {
@@ -1508,9 +1531,18 @@ fn apply_decoder_settings(layer: &mut ObsLayer, draft: &ObsLayer) -> bool {
             {
                 reset_layer_crop_preserving_visual_position(layer);
             }
+            let (old_sw, old_sh) = (layer.source_width, layer.source_height);
             layer.source_key = url.to_owned();
             layer.source_width = draft.source_width;
             layer.source_height = draft.source_height;
+            if !layer.has_crop() {
+                if (layer.width - old_sw).abs() < 1.0 {
+                    layer.width = draft.source_width;
+                }
+                if (layer.height - old_sh).abs() < 1.0 {
+                    layer.height = draft.source_height;
+                }
+            }
             layer.camera_fps = draft.camera_fps;
             layer.payload["url"] = json!(url);
             for key in ["muted", "customCss"] {
@@ -1656,4 +1688,27 @@ fn browser_draft_preserves_runtime_options_and_ignores_unrelated_layers() {
     draft.camera_fps = 30;
     assert!(!apply_decoder_settings(&mut layer, &draft));
     assert_eq!(layer.camera_fps, 45);
+}
+
+#[test]
+fn browser_decoder_settings_sync_uncropped_one_to_one_display_box_to_thin_hud_height() {
+    let mut layer = ObsLayer {
+        kind: LayerKind::Browser,
+        id: "hud".into(),
+        source_key: "https://example.org/hud".into(),
+        source_width: 1920.0,
+        source_height: 1080.0,
+        width: 1920.0,
+        height: 1080.0,
+        payload: json!({"url":"https://example.org/hud","autoFitBounds":false}),
+        ..Default::default()
+    };
+    let mut draft = layer.clone();
+    draft.source_width = 980.0;
+    draft.source_height = 54.0;
+    assert!(apply_decoder_settings(&mut layer, &draft));
+    assert_eq!(layer.source_width, 980.0);
+    assert_eq!(layer.source_height, 54.0);
+    assert_eq!(layer.width, 980.0);
+    assert_eq!(layer.height, 54.0);
 }

@@ -8,21 +8,23 @@ use crate::obs_model::{
     LayerKind, LinkHealth, LiveFeedFilter, LiveFeedItem, LiveFeedKind, LiveFeedState,
     ObsAudioChannel, ObsCollectionFile, ObsLayer, ObsProfile, ObsScene, RuntimeCadence,
     RuntimePowerInput, SceneExportFormat, SceneExportOptions, SceneExportSummary,
-    SceneTransitionKind, SnapGuides, SourceCandidate, StreamSyncAction, StreamSyncMonitor,
-    SyncedLayerInfo, TransitionComposite, TransitionLayerDraw, UndoHistory, VisualFilterConfig,
-    VisualFilterKind, app_target_from_audio_payload, app_target_from_source_payload,
-    apply_browser_auto_fit_bounds, apply_drag_step, apply_runtime_layer_resize,
-    apply_synced_layer_sizes, boost_use_blocker, browser_auto_fit_enabled,
-    browser_frame_latest_path, build_create_room_params, canvas_to_screen_rect,
+    SceneTransitionKind, SnapGuides, SourceCandidate, SourceTreeDrop, SourceTreeRow,
+    StreamSyncAction, StreamSyncMonitor, SyncedLayerInfo, TransitionComposite, TransitionLayerDraw,
+    UndoHistory, VisualFilterConfig, VisualFilterKind, app_target_from_audio_payload,
+    app_target_from_source_payload, apply_browser_auto_fit_bounds, apply_drag_step,
+    apply_runtime_layer_resize, apply_source_tree_drop, apply_synced_layer_sizes,
+    boost_use_blocker, browser_auto_fit_enabled, browser_frame_latest_path,
+    build_create_room_params, can_move_layer_down, can_move_layer_up, canvas_to_screen_rect,
     compile_feed_theme_css, compute_runtime_cadence, compute_transition_composite,
     compute_zoomed_stage_rect, decode_base64_bytes, default_browser_source_dimensions,
     default_initial_audio_channels, detect_alert_sound_kind, discover_obs_scene_collections,
-    display_slot_to_layer_index, duplicate_layer, effective_preview_target_size, egui_key_to_token,
-    filter_game_tags, flatten_scene_layers, format_boost_duration, format_boost_expiry,
-    format_compact_count, go_live_blocker, handle_positions, hit_test_handles,
-    is_live_stream_genuinely_stressed, layer_display_name, linear_gain_to_db_label, link_health,
-    match_game_tag, migrate_audio_defaults, monitor_device_looks_virtual, move_item, nudge_layer,
-    parse_boost_cards, parse_game_tags, parse_hardware_catalog, parse_json_i64, parse_json_id,
+    duplicate_layer, effective_preview_target_size, egui_key_to_token, filter_game_tags,
+    flatten_scene_layers, format_boost_duration, format_boost_expiry, format_compact_count,
+    go_live_blocker, handle_positions, hit_test_handles, is_live_stream_genuinely_stressed,
+    layer_display_name, linear_gain_to_db_label, link_health, match_game_tag,
+    migrate_audio_defaults, monitor_device_looks_virtual, move_item, move_layer_down,
+    move_layer_up, normalize_group_layer_positions, nudge_layer, parse_boost_cards,
+    parse_game_tags, parse_hardware_catalog, parse_json_i64, parse_json_id,
     parse_scene_collection_with_assets, parse_synced_layers,
     reset_layer_crop_preserving_visual_position, resolve_audio_channel_device_label,
     resolve_monitor_device_label, resolve_streamlabs_manifest_name, summarize_scene_export,
@@ -99,6 +101,7 @@ use wishes::{WishEditor, WishSession};
 
 fn transform_fields(ui: &mut egui::Ui, layer: &mut ObsLayer, per_row: usize) -> bool {
     let (mut w, mut h) = (layer.width, layer.height);
+    let min_dim = layer.kind.min_display_size();
     let mut changed = false;
     for (i, (label, value)) in [
         ("X", &mut layer.x),
@@ -112,7 +115,7 @@ fn transform_fields(ui: &mut egui::Ui, layer: &mut ObsLayer, per_row: usize) -> 
         ui.label(RichText::new(label).color(TEXT_MUTED).size(11.5));
         let mut drag = egui::DragValue::new(value).speed(2.0).fixed_decimals(0);
         if i >= 2 {
-            drag = drag.range(32.0..=7680.0).clamp_existing_to_range(false);
+            drag = drag.range(min_dim..=7680.0).clamp_existing_to_range(false);
         }
         changed |= ui.add_enabled(i >= 2 || !layer.locked, drag).changed();
         if per_row < 4 && (i + 1) % per_row == 0 {

@@ -86,6 +86,11 @@ pub(in crate::app) enum LayerAction {
     FlipH,
     FlipV,
     Reset,
+    ResetCrop,
+    GroupIntoNewGroup,
+    AssignToGroup(Option<usize>),
+    PullIntoThisGroup(usize),
+    Ungroup,
     Duplicate,
     ToggleVisible,
     ToggleLock,
@@ -100,6 +105,9 @@ impl LayerAction {
         match self {
             Self::Fit | Self::Center => !layer.locked,
             Self::Fill | Self::Stretch | Self::Reset => !layer.locked && !layer.ratio_locked,
+            Self::ResetCrop => layer.kind.supports_crop() && !layer.locked && layer.has_crop(),
+            Self::GroupIntoNewGroup | Self::AssignToGroup(_) => layer.kind != LayerKind::Group,
+            Self::PullIntoThisGroup(_) | Self::Ungroup => layer.kind == LayerKind::Group,
             _ => true,
         }
     }

@@ -2951,8 +2951,10 @@ impl StudioLiteApp {
                             self.selected_layer_id = Some(layer_id);
                             let mut drag = ActiveCanvasDrag::start(raw_layer, handle, hit_uv);
                             // Latch Alt until mouse-up so releasing Alt first cannot stretch the clip.
-                            drag.cropping = drag.raw_layer.kind == LayerKind::Media
-                                && handle != DragHandle::MoveInside && ui.input(|i| i.modifiers.alt);
+                            drag.cropping = drag.raw_layer.kind.supports_crop()
+                                && !drag.raw_layer.locked
+                                && handle != DragHandle::MoveInside
+                                && ui.input(|i| i.modifiers.alt);
                             self.active_drag = Some(drag);
                         }
                     }
@@ -3112,9 +3114,8 @@ impl StudioLiteApp {
                         {
                             if let Some(action) = layer_menu_items(
                                 ui,
-                                &layers[pos],
-                                pos + 1 < layers.len(),
-                                pos > 0,
+                                layers,
+                                pos,
                                 !self.visual_filter_clipboard.is_empty(),
                                 &self.profile.hotkeys,
                             ) {

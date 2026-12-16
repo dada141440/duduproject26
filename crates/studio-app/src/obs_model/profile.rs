@@ -136,21 +136,26 @@ impl ObsProfile {
             self.fps = 60;
         }
         let normalize_layers = |scenes: &mut [ObsScene]| {
-            for layer in scenes.iter_mut().flat_map(|scene| &mut scene.layers) {
-                // Jaga agar layer tidak mati saat ganti ukuran canvas.
-                if layer.width <= 0.0 {
-                    layer.width = 320.0;
-                }
-                if layer.height <= 0.0 {
-                    layer.height = 240.0;
-                }
-                // Sociabuzz selalu di-auto-fit agar crop lama tidak sembunyikan alert.
-                if layer.kind == LayerKind::Browser
-                    && is_sociabuzz_url(layer.payload["url"].as_str().unwrap_or(&layer.source_key))
-                {
-                    layer.payload["autoFitBounds"] = Value::Bool(true);
-                    layer.payload["autoFitExplicit"] = json!(true);
-                    reset_layer_crop_preserving_visual_position(layer);
+            for scene in scenes.iter_mut() {
+                normalize_group_layer_positions(&mut scene.layers);
+                for layer in &mut scene.layers {
+                    // Jaga agar layer tidak mati saat ganti ukuran canvas.
+                    if layer.width <= 0.0 {
+                        layer.width = 320.0;
+                    }
+                    if layer.height <= 0.0 {
+                        layer.height = 240.0;
+                    }
+                    // Sociabuzz selalu di-auto-fit agar crop lama tidak sembunyikan alert.
+                    if layer.kind == LayerKind::Browser
+                        && is_sociabuzz_url(
+                            layer.payload["url"].as_str().unwrap_or(&layer.source_key),
+                        )
+                    {
+                        layer.payload["autoFitBounds"] = Value::Bool(true);
+                        layer.payload["autoFitExplicit"] = json!(true);
+                        reset_layer_crop_preserving_visual_position(layer);
+                    }
                 }
             }
         };
