@@ -4,7 +4,9 @@ All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
 ## Unreleased
 
-These changes are in the public source tree. The v1.6.4 download remains unchanged.
+## [1.6.5 Beta](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/tag/v1.6.5)
+
+The changes below are in the public source. The Windows beta installer also includes Double Layout, YouTube Double Stream, Multi-Guest, Goody Bag and Mobile Casting fixes. See the release notes for known issues.
 
 ### Studio controls
 

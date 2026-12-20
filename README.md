@@ -2,7 +2,7 @@
 
 ![TikTok LIVE Studio Lite](assets/banner.jpg)
 
-**[Download the Windows installer](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest)** · [Panduan Bahasa Indonesia](docs/PANDUAN-ID.md) · [User guide](docs/USER_GUIDE.md) · [Changelog](CHANGELOG.md)
+**[Download v1.6.5 Beta](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/tag/v1.6.5)** · **[Download the stable Windows installer](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest)** · [Panduan Bahasa Indonesia](docs/PANDUAN-ID.md) · [User guide](docs/USER_GUIDE.md) · [Changelog](CHANGELOG.md)
 
 **[Join the ZeedHUB Discord community](https://discord.com/invite/ND4MjPhr93)** · **[Donate via SociaBuzz](https://sociabuzz.com/hayzeed/tribe)**
 
@@ -12,8 +12,8 @@ Studio Lite is an unofficial Windows 10 and 11 x64 app for streaming to TikTok a
 
 | Version | What's available |
 | --- | --- |
-| [v1.6.4 installer](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/tag/v1.6.4) | The latest public release. Use it for the core studio features below, including Mobile Casting. For matching source, check out the [v1.6.4 tag](https://github.com/hayzeedsukacuking/tiktok-studio-lite/tree/v1.6.4). |
-| [Public source on `main`](CHANGELOG.md#unreleased) | Includes the core studio and [development features](#public-development-features) such as account switching, highlight shortcuts and session log history. These changes are unreleased. |
+| [v1.6.4 installer](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/tag/v1.6.4) | The latest stable release. Use it for the core studio features below, including Mobile Casting. For matching source, check out the [v1.6.4 tag](https://github.com/hayzeedsukacuking/tiktok-studio-lite/tree/v1.6.4). |
+| [Public source on `main`](CHANGELOG.md#165-beta) | Includes the core studio and [development features](#public-development-features) such as account switching, highlight shortcuts and session log history. These changes are included in the v1.6.5 beta. |
 | [Full v1.6.5 beta](#full-v165-beta-preview) | A separate test build. Double Layout, YouTube Double Stream, Multi-Guest, Goody Bag and the latest casting fixes are absent from the public source and the v1.6.4 installer. |
 
 [Scenes](#scenes-and-canvas) · [Sources](#source-library) · [Audio](#audio-mixer) · [Chat and alerts](#live-feed-and-alerts) · [Extensions](#extension-hub) · [Recording](#streaming-and-recording) · [Shortcuts](#keyboard-shortcuts) · [Performance](#preview-and-performance) · [Build](#build-from-source)
@@ -329,7 +329,7 @@ These changes are in `main` and are newer than the v1.6.4 installer.
 
 ## Full v1.6.5 beta preview
 
-The following features are being tested separately. They are **not available by compiling this repository or installing v1.6.4**. The beta has no public GitHub release yet. TikTok controls account eligibility for Dual LIVE, Multi-Guest and Goody Bag.
+The following features are being tested separately. They are **not available by compiling this repository or installing v1.6.4**. Download the Windows installer from the [v1.6.5 Beta release](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/tag/v1.6.5). GitHub’s source archives contain the public edition only. TikTok controls account eligibility for Dual LIVE, Multi-Guest and Goody Bag.
 
 | Feature | What the beta tests |
 | --- | --- |
