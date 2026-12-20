@@ -125,7 +125,11 @@ impl StudioLiteApp {
         self.scene_synced_once = false;
         self.error_banner = None;
         self.busy_label = Some("Reconnecting streaming engine...".into());
-        Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+        Self::spawn_bridge_boot(
+            self.project_root.clone(),
+            self.eager_cameras_for_boot(),
+            self.tx.clone(),
+        );
     }
 
     pub(super) fn import_original_session(&mut self) {
@@ -149,16 +153,24 @@ impl StudioLiteApp {
         self.ttnet_ready = false;
         self.metasec_ready = false;
         self.scene_synced_once = false;
-        let dst = self.userdata_dir();
+        let dst = studio_core::session_import::account_dir(&self.userdata_dir());
         match copy_original_session_storage(&orig_dir, &dst) {
             Ok(_) => {
                 self.error_banner = None;
                 self.busy_label = Some("Importing session...".into());
-                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+                Self::spawn_bridge_boot(
+                    self.project_root.clone(),
+                    self.eager_cameras_for_boot(),
+                    self.tx.clone(),
+                );
             }
             Err(e) => {
                 self.error_banner = Some(e);
-                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+                Self::spawn_bridge_boot(
+                    self.project_root.clone(),
+                    self.eager_cameras_for_boot(),
+                    self.tx.clone(),
+                );
             }
         }
     }
@@ -278,7 +290,7 @@ impl StudioLiteApp {
         });
     }
 
-    fn clear_account_cache(&mut self) {
+    pub(super) fn clear_account_cache(&mut self) {
         self.uid.clear();
         self.nickname.clear();
         self.host_avatar_url.clear();
@@ -313,6 +325,7 @@ impl StudioLiteApp {
         let account_changed = !parsed.uid.is_empty() && self.uid != parsed.uid;
         if self.logged_in && (!parsed.logged_in || account_changed) {
             self.clear_account_cache();
+            self.live_report = live_report::LiveReportTracker::new();
         }
         self.logged_in = parsed.logged_in;
         if parsed.logged_in {
@@ -331,6 +344,8 @@ impl StudioLiteApp {
                 }
             }
         }
+        let root = self.userdata_dir();
+        self.hub.accounts.remember(&root, &self.nickname, &self.uid);
         if self.profile.last_nickname != self.nickname || self.profile.last_uid != self.uid {
             self.profile.last_nickname.clone_from(&self.nickname);
             self.profile.last_uid.clone_from(&self.uid);
@@ -351,6 +366,7 @@ impl StudioLiteApp {
             390.0,
             &mut open,
             |ui, _inner_w| {
+                self.account_switcher(ui);
                 let actions = compute_account_engine_actions(
                     self.bridge.is_some(),
                     self.busy_label.is_some(),
@@ -475,6 +491,7 @@ impl StudioLiteApp {
                     if ui
                         .add_enabled(
                             !self.is_live
+                                && !self.is_recording
                                 && self.busy_label.is_none()
                                 && !self.qr_poll_inflight.load(Ordering::SeqCst)
                                 && !self.game_tags_inflight.load(Ordering::SeqCst)

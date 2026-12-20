@@ -263,19 +263,22 @@ impl StudioLiteApp {
         let key = id.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
         let slot = u8::from(layer.image_path.ends_with("_0.png"));
         let path = dir.join(format!("wishes_{key}_{slot}.png"));
-        if let Err(err) = crate::source_render::render_wishes(
+        let style = crate::source_render::WishStyle::from_payload(&layer.payload);
+        if let Err(err) = crate::source_render::render_wishes_styled(
             &path,
             &layer.wishes,
             &points,
             &labels,
             &icons,
             layer.wishes_horizontal,
+            &style,
         ) {
             self.error_banner = Some(format!("Viewer Wishes: {err}"));
             return;
         }
         let file = path.to_string_lossy().into_owned();
         self.preview_worker.invalidate_image(&file);
+        self.preview_frames_after_sync = 0;
         layer.image_path.clone_from(&file);
         // Live scores are not user edits and must not fill the undo history.
         if let Some(saved) = self

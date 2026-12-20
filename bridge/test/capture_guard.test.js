@@ -413,6 +413,51 @@ test('a partially rejected scene still renders its media and alert in either ori
   }
 });
 
+test('portrait transitions bind the new display only after SwitchScene and repair compact viewport drift', async () => {
+  const {ctx, state, calls} = capture();
+  state.activeLayoutMode = 1;
+  state.stTextureWidth = 396;
+  state.stTextureHeight = 704;
+  state.stTextureHandle = 55;
+  state.mediaServerPid = 11;
+  const noop = async () => {};
+  let reads = 0;
+  const handlers = createSceneRpcHandlers({...ctx, initMediaSdk:noop, ensureCanvasReady:noop,
+    shouldUseMediaSdkSceneTransition:()=>true, flushAllDeferredTransitionScenes:noop,
+    ensureCanvasTransitionFilter:noop, cleanupDeferredTransitionScene:noop,
+    elevateMediaProcessPriorities:noop,
+    createVisualForLayer: async l => ({visualId:l.id,backend:'ls_image'}),
+    buildVisualUniAttrForEntry: (entry, layer, w, h) => ({width:layer.width,height:layer.height,w,h}),
+    recordAppliedVisualUniAttr:noop, syncVisualFiltersForEntry:noop,
+    ensureHeadlessSharedTextureSurface:async () => {
+      calls.push(['display', state.activeCanvasId]);
+      return state.activeCanvasId === 'next';
+    },
+    applyLayoutCanvasViewport:async (...args) => { calls.push(['viewport', ...args]); },
+    callMediaSdk: async (op,params) => {
+      if (op !== 'ls_canvas.GetCanvasInfo') return ctx.callMediaSdk(op,params);
+      assert.equal(params.canvasId,'next');
+      return {canvasInfo:{viewRect: ++reads === 1 ? {width:396,height:704} : {width:1080,height:1920},
+        outputSize:{x:1080,y:1920}}};
+    },
+  });
+  const layer = {id:'banner',kind:'image',width:405,height:260,x:28,y:44};
+  const result = await handlers['mediasdk.syncObsScene']({width:1080,height:1920,sceneId:'scene2',layers:[layer]});
+  const transform = calls.findLastIndex(([op])=>op==='ls_visual.SetVisualUniAttr');
+  assert.ok(transform > calls.findLastIndex(([op])=>op==='viewport'));
+  assert.deepEqual(calls[transform][1].visualUniAttr,{width:405,height:260,w:1080,h:1920});
+  assert.deepEqual([layer.x,layer.y,layer.width,layer.height],[28,44,405,260]);
+  const events = calls.filter(([op])=>['display','viewport','ls_layout.SwitchScene'].includes(op));
+  assert.deepEqual(events.map(([op])=>op),['display','viewport','ls_layout.SwitchScene','display','viewport','viewport']);
+  for (const args of events.filter(([op])=>op==='viewport')) {
+    assert.deepEqual(args,['viewport',1080,1920,{bindDisplay:false}]);
+  }
+  assert.equal(result.previewSurface.handle,55);
+  assert.equal(result.sceneSwitch.viewWidth,396);
+  assert.equal(result.sceneSwitch.corrected,true);
+  clearTimeout(state.pendingTransitionCleanups.get('canvas').timer);
+});
+
 test('a failed portrait switch releases the portrait canvas, never the outgoing program', async () => {
   const { ctx, failures, state, calls } = capture();
   state.activeLayoutMode = 1;

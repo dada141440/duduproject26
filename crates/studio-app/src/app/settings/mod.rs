@@ -1,10 +1,11 @@
 use super::*;
 
+mod alert_properties;
 mod audio;
 mod broadcast;
 mod preferences;
 mod source_edit;
-mod sources;
+pub(super) mod sources;
 
 fn camera_privacy_hint(ui: &mut egui::Ui) {
     ui.add(egui::Label::new(RichText::new("Camera light on but showing a crossed-out camera? Check the lens shutter and camera privacy key. Close Lite before testing in Windows Camera.").size(11.5).color(TEXT_SECONDARY)).wrap());
@@ -81,8 +82,12 @@ impl StudioLiteApp {
             self.hub.open = true;
         }
         self.ui_extension_hub(ctx);
-        self.diagnostics.show(ctx, self.is_live);
-        self.live_report.show(ctx, &self.project_root);
+        self.diagnostics
+            .show(ctx, self.is_live, &self.preview_worker.metrics);
+        let summary_avatars = self
+            .live_report
+            .show(ctx, &self.project_root, &self.avatar_textures);
+        self.enqueue_live_report_avatars(summary_avatars);
         self.ui_modal_account_and_qr(ctx);
         if !self.ui_wish_dialog(ctx) {
             self.ui_modal_add_source(ctx);

@@ -80,6 +80,8 @@ const {
   sanitizeBrowserUserAgent,
   isSolidOpaqueWhiteBgra,
   buildSceneLayerSignature,
+  IPC_CACHE_TAG_IV,
+  computeIpcCacheTag,
   browserFrameArtifactFilenames,
   isManagedBrowserFrameFile,
   deleteBrowserFrameFiles,
@@ -553,7 +555,12 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
 
     // Debug log must redact query strings & fragments on both main URL and subframe URL
     const debugLogPath = path.join(tmpRoot, 'browser_frames', 'browser_browser_test_1_debug.log');
+    const logger = state.browserWindows.get('browser_test_1');
+    logger.logDebug('batch sentinel');
+    assert.ok(!fs.readFileSync(debugLogPath, 'utf8').includes('batch sentinel'));
+    logger.flushDebug();
     const debugLog = fs.readFileSync(debugLogPath, 'utf8');
+    assert.ok(debugLog.includes('batch sentinel'));
     assert.equal(debugLog.includes('secret=tok'), false);
     assert.equal(debugLog.includes('token=topsecret'), false);
     assert.equal(debugLog.includes('skipped initial solid-white flash'), true);
@@ -623,7 +630,7 @@ test('createBrowserSourceRuntime executes dom-ready, did-finish-load, subframe, 
         return { toBitmap: () => sample };
       },
     });
-    const tick = async () => { t.mock.timers.tick(250); await Promise.resolve(); };
+    const tick = async () => { t.mock.timers.tick(250); await new Promise(setImmediate); };
     const pixel = (x, y, alpha) => { sample[(y * 480 + x) * 4 + 3] = alpha; };
     pixel(0, 269, 8); // faint shadow outside the donation
     pixel(120, 0, 255);
@@ -1084,5 +1091,878 @@ test('bridge.js passes every ctx key required by runtime/* and rpc/* with no und
       }
     }
     assert.deepEqual(leaked, [], `${rel} references bridge.js symbols without ctx injection`);
+  }
+});
+
+test('computeIpcCacheTag produces deterministic 64-bit hex tags from IPC_CACHE_TAG_IV', () => {
+  assert.equal(Object.isFrozen(IPC_CACHE_TAG_IV), true);
+  assert.deepEqual(
+    IPC_CACHE_TAG_IV,
+    [0x26b303c0, 0xdcf44ba3, 0xfeee005c, 0x6ce50f32, 0xe6f94ecb, 0x7ae12b10, 0x872ab5c9, 0xe773fabf]
+  );
+  assert.equal(computeIpcCacheTag(''), 'aad743eca3d5972b');
+  assert.equal(computeIpcCacheTag(null), 'aad743eca3d5972b');
+  assert.equal(
+    computeIpcCacheTag('browser:https://example.com/overlay:1920x1080'),
+    '1e831d6be7736279'
+  );
+  assert.equal(
+    computeIpcCacheTag(Buffer.from('browser:https://example.com/overlay:1920x1080', 'utf8')),
+    '1e831d6be7736279'
+  );
+  const sigA = buildSceneLayerSignature({
+    kind: 'browser',
+    sourceKey: 'https://example.com/widget',
+    sourceWidth: 800,
+    sourceHeight: 600,
+  });
+  const sigB = buildSceneLayerSignature({
+    kind: 'browser',
+    sourceKey: 'https://example.com/widget?v=2',
+    sourceWidth: 800,
+    sourceHeight: 600,
+  });
+  assert.notEqual(computeIpcCacheTag(sigA), computeIpcCacheTag(sigB));
+});
+
+test('browser_source pure sampling, preview refresh, and retryable rename helpers enforce bounds', () => {
+  const {
+    resolveBrowserSampleIntervalMs,
+    shouldWriteAutoFitPreview,
+    isRetryableRenameError,
+    AUTO_FIT_PREVIEW_REFRESH_MS,
+  } = createBrowserSourceRuntime;
+
+  // editorSampleMs === 0 always stops sampling, even when autoFit is enabled
+  assert.equal(resolveBrowserSampleIntervalMs(0, true), 0);
+  assert.equal(resolveBrowserSampleIntervalMs(0, false), 0);
+  assert.equal(resolveBrowserSampleIntervalMs(-100, true), 0);
+  // autoFit respects slower editorSampleMs (500 / 1000) and floors at 250 ms
+  assert.equal(resolveBrowserSampleIntervalMs(250, true), 250);
+  assert.equal(resolveBrowserSampleIntervalMs(500, true), 500);
+  assert.equal(resolveBrowserSampleIntervalMs(1000, true), 1000);
+  assert.equal(resolveBrowserSampleIntervalMs(100, true), 250);
+  assert.equal(resolveBrowserSampleIntervalMs(undefined, true), 250);
+  assert.equal(resolveBrowserSampleIntervalMs(undefined, false), 250);
+
+  // Preview write gating: first write, bounds change, or dirty always writes
+  assert.equal(
+    shouldWriteAutoFitPreview({
+      bounds: [0, 0, 0, 0],
+      boundsChanged: false,
+      previewDirty: false,
+      lastPreviewWriteAt: 0,
+      nowMs: 1000,
+    }),
+    true
+  );
+  // Unchanged transparent frame [0,0,0,0] never triggers periodic PNG writes
+  assert.equal(
+    shouldWriteAutoFitPreview({
+      bounds: [0, 0, 0, 0],
+      boundsChanged: false,
+      previewDirty: false,
+      lastPreviewWriteAt: 1000,
+      nowMs: 1000 + AUTO_FIT_PREVIEW_REFRESH_MS * 5,
+    }),
+    false
+  );
+  // Bounds change to transparent clears old alert immediately
+  assert.equal(
+    shouldWriteAutoFitPreview({
+      bounds: [0, 0, 0, 0],
+      boundsChanged: true,
+      previewDirty: false,
+      lastPreviewWriteAt: 1000,
+      nowMs: 1250,
+    }),
+    true
+  );
+  // Unchanged visible overlay writes at most once per AUTO_FIT_PREVIEW_REFRESH_MS (~2s)
+  assert.equal(
+    shouldWriteAutoFitPreview({
+      bounds: [0.2, 0.2, 0.8, 0.8],
+      boundsChanged: false,
+      previewDirty: false,
+      lastPreviewWriteAt: 1000,
+      nowMs: 1000 + AUTO_FIT_PREVIEW_REFRESH_MS - 1,
+    }),
+    false
+  );
+  assert.equal(
+    shouldWriteAutoFitPreview({
+      bounds: [0.2, 0.2, 0.8, 0.8],
+      boundsChanged: false,
+      previewDirty: false,
+      lastPreviewWriteAt: 1000,
+      nowMs: 1000 + AUTO_FIT_PREVIEW_REFRESH_MS,
+    }),
+    true
+  );
+
+  // EPERM/EBUSY detection for single rename retry
+  assert.equal(isRetryableRenameError(Object.assign(new Error('nope'), { code: 'EPERM' })), true);
+  assert.equal(isRetryableRenameError(Object.assign(new Error('busy'), { code: 'EBUSY' })), true);
+  assert.equal(isRetryableRenameError(new Error('EPERM: operation not permitted, rename')), true);
+  assert.equal(isRetryableRenameError(Object.assign(new Error('missing'), { code: 'ENOENT' })), false);
+});
+
+test('auto-fit native browser source honors editorSampleMs, skips redundant toPNG, never overlaps writes, retries EPERM once, and rate-limits logs', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] });
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-browser-autofit-'));
+  try {
+    const appDir = path.join(tmpRoot, 'resources', 'app');
+    const plugin = path.join(appDir, 'electron/sdk/lib/MediaSDK_V2/plugins/browser_visual_source.dll');
+    fs.mkdirSync(path.dirname(plugin), { recursive: true });
+    fs.writeFileSync(plugin, 'plugin');
+    fs.writeFileSync(path.join(tmpRoot, 'capture_service_client.dll'), 'client');
+
+    let captureCount = 0;
+    let toPngCount = 0;
+    const sample = Buffer.alloc(480 * 270 * 4, 0);
+    const setPixel = (x, y, a) => {
+      sample[(y * 480 + x) * 4 + 3] = a;
+    };
+
+    const createdWindows = [];
+    class MockWin {
+      constructor(opts) {
+        this.opts = opts;
+        this.destroyed = false;
+        const wc = new EventEmitter();
+        wc.id = 77;
+        wc.session = { getUserAgent: () => 'Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36' };
+        wc.setBackgroundThrottling = () => {};
+        wc.startCapture = () => {};
+        wc.stopCapture = () => {};
+        wc.setWindowOpenHandler = () => {};
+        wc.getUserAgent = () => wc.session.getUserAgent();
+        wc.setUserAgent = () => {};
+        wc.setAudioMuted = () => {};
+        wc.executeJavaScript = async () => ({ before: 'visible', after: 'visible', hasFocus: true });
+        wc.insertCSS = async () => {};
+        wc.getURL = () => 'https://sociabuzz.com/pro/tribe/alert';
+        wc.capturePage = async () => {
+          captureCount += 1;
+          return {
+            isEmpty: () => false,
+            getSize: () => ({ width: 1920, height: 1080 }),
+            resize: ({ width, height }) => {
+              if (width === 480 && height === 270) {
+                return { toBitmap: () => sample };
+              }
+              return {
+                toPNG: () => {
+                  toPngCount += 1;
+                  return Buffer.from(`PNG_${toPngCount}`);
+                },
+              };
+            },
+            toPNG: () => {
+              toPngCount += 1;
+              return Buffer.from(`PNG_${toPngCount}`);
+            },
+          };
+        };
+        this.webContents = wc;
+        createdWindows.push(this);
+      }
+      isDestroyed() { return this.destroyed; }
+      destroy() { this.destroyed = true; }
+      setContentSize() {}
+      async loadURL() {}
+    }
+
+    let renameMode = 'ok'; // 'ok' | 'fail_once' | 'always_eperm'
+    let renameAttempts = 0;
+    let writeGate = null;
+    const customFs = {
+      ...fs,
+      promises: {
+        writeFile: async (p, buf) => {
+          if (writeGate) await writeGate.promise;
+          fs.writeFileSync(p, buf);
+        },
+        rename: async (src, dst) => {
+          renameAttempts += 1;
+          if (renameMode === 'fail_once') {
+            renameMode = 'ok';
+            throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+          }
+          if (renameMode === 'always_eperm') {
+            throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+          }
+          fs.renameSync(src, dst);
+        },
+      },
+    };
+
+    const state = { browserWindows: new Map(), mediaServerPid: 999, editorSampleMs: 0 };
+    const events = [];
+    const runtime = createBrowserSourceRuntime({
+      BROWSER_DEBUG_LOG_KEEP_BYTES,
+      BROWSER_DEBUG_LOG_MAX_BYTES,
+      BROWSER_PREVIEW_MIN_INTERVAL_MS: 0,
+      BROWSER_SOURCE_PARTITION: 'persist:browser-sources',
+      BrowserWindow: MockWin,
+      electron: {
+        webContents: {
+          captureServiceName: () => 'svc',
+          setupCaptureService: (_pid, ready) => ready(),
+          isCaptureServiceAlive: () => true,
+        },
+      },
+      app: { getName: () => 'TikTok LIVE Studio' },
+      appDir,
+      buildBrowserVisibilityOverrideScript,
+      buildVisualUniAttrFromLayer: () => ({}),
+      callMediaSdk: async (m) => (m === 'ls_browser.Create' ? { visualId: 'v1', sourceId: 's1' } : { ok: true }),
+      serialize: (fn) => fn(),
+      clampBrowserSourceDimensions,
+      deleteBrowserFrameFiles,
+      fs: customFs,
+      isAllowedBrowserNavigationUrl,
+      isShuttingDown: () => false,
+      isSolidOpaqueWhiteBgra,
+      normalizeConsoleMessageArgs,
+      path,
+      redactInlineUrls,
+      redactUrl,
+      sanitizeBrowserLayerId,
+      sanitizeBrowserUserAgent,
+      sendEvent: (name, data) => events.push({ name, data }),
+      session: {},
+      state,
+      truncateDebugLogBuffer,
+      userDataDir: tmpRoot,
+      validateBrowserSourceUrl,
+      webFrameMain: null,
+    });
+
+    await runtime.createBrowserVisualLayer(
+      { id: 'alert_af', sourceWidth: 1920, sourceHeight: 1080, cameraFps: 60 },
+      { url: 'https://sociabuzz.com/pro/tribe/alert', autoFitBounds: true },
+      1920,
+      1080,
+      60
+    );
+    const win = createdWindows[0];
+    win.webContents.emit('did-finish-load');
+    const setSampling = require('../app/rpc/scene.js')({ state })['mediasdk.setEditorSampling'];
+    const flushAsync = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    const step = async (ms) => {
+      t.mock.timers.tick(ms);
+      await flushAsync();
+    };
+
+    // 1) With editorSampleMs === 0 and autoFit === true, ZERO captures and ZERO PNG writes occur
+    await step(2000);
+    assert.equal(captureCount, 0);
+    assert.equal(toPngCount, 0);
+
+    // 2) With editorSampleMs === 1000 and autoFit === true, cadence is 1000 ms (not forced to 250 ms)
+    await setSampling({ seq: 1, interval: 1000 });
+    await step(750);
+    assert.equal(captureCount, 0);
+    await step(250);
+    assert.equal(captureCount, 1);
+    assert.equal(toPngCount, 1); // first write for initial transparent frame
+
+    // 3) Unchanged transparent frame does NOT encode/write PNG again even after 5 seconds
+    for (let i = 0; i < 5; i++) await step(1000);
+    assert.equal(captureCount, 6);
+    assert.equal(toPngCount, 1);
+
+    // 4) Bounds change (alert appears) -> writes PNG; transient EPERM rename retries once and succeeds with 0 err logs
+    await setSampling({ seq: 2, interval: 250 });
+    renameMode = 'fail_once';
+    renameAttempts = 0;
+    setPixel(100, 50, 255);
+    setPixel(300, 150, 255);
+    await step(250);
+    assert.equal(toPngCount, 2);
+    assert.equal(renameAttempts, 1);
+    // Advance retry delay (120 ms) -> retry succeeds cleanly
+    await step(120);
+    assert.equal(renameAttempts, 2);
+    const latestPath = path.join(tmpRoot, 'browser_frames', 'browser_alert_af_latest.png');
+    assert.equal(fs.readFileSync(latestPath, 'utf8'), 'PNG_2');
+    const debugLogPath = path.join(tmpRoot, 'browser_frames', 'browser_alert_af_debug.log');
+    state.browserWindows.get('alert_af').flushDebug();
+    assert.equal(fs.readFileSync(debugLogPath, 'utf8').includes('preview write err='), false);
+
+    // 5) Unchanged visible overlay does NOT rewrite within 2000 ms, then refreshes at >= 2000 ms
+    for (let i = 0; i < 7; i++) await step(250); // total 1750 ms after retry write (below 2000 ms)
+    assert.equal(toPngCount, 2);
+    await step(250); // crosses 2000 ms -> periodic refresh
+    assert.equal(toPngCount, 3);
+
+    // 6) In-flight write blocks overlapping toPNG/write calls
+    let releaseGate;
+    writeGate = { promise: new Promise((r) => { releaseGate = r; }) };
+    setPixel(400, 200, 255); // bounds change triggers write #4
+    await step(250);
+    assert.equal(toPngCount, 4);
+    setPixel(450, 220, 255); // another bounds change while #4 is still in flight
+    await step(250);
+    assert.equal(toPngCount, 4); // did NOT overlap write
+    releaseGate();
+    writeGate = null;
+    await flushAsync();
+    // Next tick picks up dirty bounds change now that in-flight write finished
+    await step(250);
+    assert.equal(toPngCount, 5);
+
+    // 7) Persistent EPERM rate-limits preview write error logs (no spam across repeated failures)
+    renameMode = 'always_eperm';
+    for (let i = 0; i < 4; i++) {
+      setPixel(10 + i, 10 + i, 255); // force bounds change each time
+      await step(250);
+      await step(150); // allow single retry to fail
+    }
+    const errLines = fs
+      .readFileSync(debugLogPath, 'utf8')
+      .split('\n')
+      .filter((l) => l.includes('preview write err='));
+    assert.equal(errLines.length, 1);
+
+    // 8) Chatty console-message burst is rate-limited
+    for (let i = 0; i < 40; i++) {
+      win.webContents.emit('console-message', {}, 1, `noisy ping ${i}`, i, 'https://sociabuzz.com/app.js');
+    }
+    state.browserWindows.get('alert_af').flushDebug();
+    const consoleLines = fs
+      .readFileSync(debugLogPath, 'utf8')
+      .split('\n')
+      .filter((l) => l.includes('console[info] noisy ping'));
+    assert.equal(consoleLines.length, createBrowserSourceRuntime.CONSOLE_LOG_MAX_PER_WINDOW);
+
+    state.browserWindows.get('alert_af').logDebug('final sentinel');
+    runtime.destroyBrowserSource('alert_af');
+    assert.ok(fs.readFileSync(debugLogPath, 'utf8').includes('final sentinel'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('computeEffectiveBrowserCaptureSize and shouldRescaleBrowserCapture scale small uncropped overlays safely', () => {
+  const {
+    computeEffectiveBrowserCaptureSize,
+    shouldRescaleBrowserCapture,
+  } = createBrowserSourceRuntime;
+
+  // Small 444x250 PNGtuber avatar from 1920x1080 -> 1.25x supersampled even backing texture
+  const avatar = computeEffectiveBrowserCaptureSize({
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    displayWidth: 444,
+    displayHeight: 250,
+    cropLeft: 0,
+    cropTop: 0,
+    cropRight: 0,
+    cropBottom: 0,
+    autoFitBounds: false,
+  });
+  assert.deepEqual(avatar, { width: 556, height: 314, zoom: 0.2894, scaled: true });
+
+  // Tiny display size clamps zoom at 0.2 and enforces >=128 minimum
+  const tiny = computeEffectiveBrowserCaptureSize({
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    displayWidth: 100,
+    displayHeight: 60,
+    autoFitBounds: false,
+  });
+  assert.deepEqual(tiny, { width: 384, height: 216, zoom: 0.2, scaled: true });
+
+  // Thin HUD bar (980x54) never upscales height above its source height
+  const hud = computeEffectiveBrowserCaptureSize({
+    sourceWidth: 980,
+    sourceHeight: 54,
+    displayWidth: 400,
+    displayHeight: 22,
+    autoFitBounds: false,
+  });
+  assert.equal(hud.scaled, true);
+  assert.equal(hud.height <= 54, true);
+  assert.equal(hud.width % 2, 0);
+  assert.equal(hud.height % 2, 0);
+
+  // Near full-size (>= 0.85 scale) remains unscaled at 1.0x
+  assert.deepEqual(
+    computeEffectiveBrowserCaptureSize({
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      displayWidth: 1700,
+      displayHeight: 956,
+      autoFitBounds: false,
+    }),
+    { width: 1920, height: 1080, zoom: 1, scaled: false }
+  );
+
+  // autoFitBounds and cropped layers always remain unscaled so crop math stays exact
+  assert.deepEqual(
+    computeEffectiveBrowserCaptureSize({
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      displayWidth: 444,
+      displayHeight: 250,
+      autoFitBounds: true,
+    }),
+    { width: 1920, height: 1080, zoom: 1, scaled: false }
+  );
+  assert.deepEqual(
+    computeEffectiveBrowserCaptureSize({
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      displayWidth: 444,
+      displayHeight: 250,
+      cropLeft: 40,
+      autoFitBounds: false,
+    }),
+    { width: 1920, height: 1080, zoom: 1, scaled: false }
+  );
+  assert.deepEqual(
+    computeEffectiveBrowserCaptureSize({
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      displayWidth: 0,
+      displayHeight: 0,
+    }),
+    { width: 1920, height: 1080, zoom: 1, scaled: false }
+  );
+
+  // Rescale thresholds: ignore minor drags, rescale on >20% growth, dramatic shrink, or unscaling
+  assert.equal(
+    shouldRescaleBrowserCapture(avatar, { width: 620, height: 348, zoom: 0.3229, scaled: true }),
+    false
+  );
+  assert.equal(
+    shouldRescaleBrowserCapture(avatar, { width: 700, height: 394, zoom: 0.3646, scaled: true }),
+    true
+  );
+  assert.equal(
+    shouldRescaleBrowserCapture(avatar, { width: 1920, height: 1080, zoom: 1, scaled: false }),
+    true
+  );
+  assert.equal(
+    shouldRescaleBrowserCapture({ width: 1920, height: 1080, zoom: 1, scaled: false }, avatar),
+    true
+  );
+
+  // Verify resolveLayerWithLiveSourceSize + composeLayerTransformWithClientCrop map captureW x captureH
+  // cleanly onto the exact layer display rectangle without changing cropped layers.
+  const scaledLayer = {
+    kind: 'browser',
+    x: 20,
+    y: 800,
+    width: 444,
+    height: 250,
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+  };
+  const resolved = resolveLayerWithLiveSourceSize(scaledLayer, {
+    kind: 'browser',
+    backend: 'ls_browser',
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    captureWidth: 556,
+    captureHeight: 312,
+  });
+  const uniAttr = composeLayerTransformWithClientCrop(resolved, 1920, 1080, 60, 8);
+  assert.deepEqual(uniAttr.size, { x: 556, y: 312 });
+  assert.equal(Math.round(uniAttr.size.x * uniAttr.transform.scale.x), 444);
+  assert.equal(Math.round(uniAttr.size.y * uniAttr.transform.scale.y), 250);
+  assert.deepEqual(uniAttr.transform.translate, { x: 20, y: 800 });
+  assert.deepEqual(uniAttr.transform.clip, { x: 0, y: 0, z: 0, w: 0 });
+
+  const croppedLayer = { ...scaledLayer, cropLeft: 100 };
+  const resolvedCropped = resolveLayerWithLiveSourceSize(croppedLayer, {
+    kind: 'browser',
+    backend: 'ls_browser',
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    captureWidth: 556,
+    captureHeight: 312,
+  });
+  assert.equal(resolvedCropped.sourceWidth, 1920);
+  assert.equal(resolvedCropped.sourceHeight, 1080);
+});
+
+test('browser_source display-scaled capture and idle capture sleep state machine pause only transparent idle pages and wake immediately', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] });
+  const {
+    shouldPauseIdleBrowserCapture,
+    BROWSER_ACTIVITY_IPC_CHANNEL,
+  } = createBrowserSourceRuntime;
+
+  // Pure state-machine checks
+  assert.equal(
+    shouldPauseIdleBrowserCapture({
+      native: true,
+      isCamera: false,
+      readyToPaint: true,
+      capturePaused: false,
+      lastActivityAt: 1000,
+      nowMs: 9000,
+      isAudible: false,
+      bounds: [0, 0, 0, 0],
+    }),
+    true
+  );
+  // Never pause visible overlays (non-zero bounds), audible overlays, cameras, or recent activity
+  assert.equal(
+    shouldPauseIdleBrowserCapture({
+      native: true,
+      isCamera: false,
+      readyToPaint: true,
+      capturePaused: false,
+      lastActivityAt: 1000,
+      nowMs: 20000,
+      isAudible: false,
+      bounds: [0.1, 0.1, 0.4, 0.4],
+    }),
+    false
+  );
+  assert.equal(
+    shouldPauseIdleBrowserCapture({
+      native: true,
+      isCamera: false,
+      readyToPaint: true,
+      capturePaused: false,
+      lastActivityAt: 1000,
+      nowMs: 20000,
+      isAudible: true,
+      bounds: [0, 0, 0, 0],
+    }),
+    false
+  );
+  assert.equal(
+    shouldPauseIdleBrowserCapture({
+      native: true,
+      isCamera: true,
+      readyToPaint: true,
+      capturePaused: false,
+      lastActivityAt: 1000,
+      nowMs: 20000,
+      isAudible: false,
+      bounds: [0, 0, 0, 0],
+    }),
+    false
+  );
+  assert.equal(
+    shouldPauseIdleBrowserCapture({
+      native: true,
+      isCamera: false,
+      readyToPaint: true,
+      capturePaused: false,
+      lastActivityAt: 5000,
+      nowMs: 12999,
+      isAudible: false,
+      bounds: [0, 0, 0, 0],
+    }),
+    false
+  );
+
+  // Full runtime test with mock ipcMain & BrowserWindow
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ttl-browser-idle-'));
+  try {
+    const appDir = path.join(tmpRoot, 'resources', 'app');
+    const plugin = path.join(appDir, 'electron/sdk/lib/MediaSDK_V2/plugins/browser_visual_source.dll');
+    fs.mkdirSync(path.dirname(plugin), { recursive: true });
+    fs.writeFileSync(plugin, 'plugin');
+    fs.writeFileSync(path.join(tmpRoot, 'capture_service_client.dll'), 'client');
+
+    const ipcMain = new EventEmitter();
+    const createdWindows = [];
+    const sampleAlphaById = new Map();
+    const audibleById = new Map();
+
+    class MockWin {
+      constructor(opts) {
+        this.opts = opts;
+        this.destroyed = false;
+        this.zoomHistory = [];
+        this.startCalls = [];
+        this.stopCalls = 0;
+        this.contentSize = [opts.width, opts.height];
+        const wc = new EventEmitter();
+        wc.id = createdWindows.length + 1;
+        wc.session = { getUserAgent: () => 'Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36' };
+        wc.setBackgroundThrottling = () => {};
+        wc.setZoomFactor = (z) => {
+          this.zoom = z;
+          this.zoomHistory.push(z);
+        };
+        wc.startCapture = (o) => {
+          this.capture = { ...o };
+          this.startCalls.push({ ...o });
+        };
+        wc.stopCapture = () => {
+          this.capture = null;
+          this.stopCalls += 1;
+        };
+        wc.isCurrentlyAudible = () => Boolean(audibleById.get(wc.id));
+        wc.setWindowOpenHandler = () => {};
+        wc.getUserAgent = () => wc.session.getUserAgent();
+        wc.setUserAgent = () => {};
+        wc.setAudioMuted = () => {};
+        wc.executeJavaScript = async () => ({ before: 'visible', after: 'visible', hasFocus: true });
+        wc.insertCSS = async () => {};
+        wc.getURL = () => 'https://example.org/overlay';
+        wc.capturePage = async () => {
+          const buf = Buffer.alloc(64 * 36 * 4, 0);
+          if (sampleAlphaById.get(wc.id)) {
+            buf[(10 * 64 + 10) * 4 + 3] = 255;
+            buf[(20 * 64 + 30) * 4 + 3] = 255;
+          }
+          return {
+            isEmpty: () => false,
+            getSize: () => ({ width: 64, height: 36 }),
+            resize: () => ({ toBitmap: () => buf }),
+            toBitmap: () => buf,
+          };
+        };
+        this.webContents = wc;
+        createdWindows.push(this);
+      }
+      isDestroyed() { return this.destroyed; }
+      destroy() { this.destroyed = true; }
+      setContentSize(w, h) { this.contentSize = [w, h]; }
+      async loadURL() {}
+    }
+
+    const state = { browserWindows: new Map(), mediaServerPid: 555, editorSampleMs: 0 };
+    const builtAttrs = [];
+    const runtime = createBrowserSourceRuntime({
+      BROWSER_DEBUG_LOG_KEEP_BYTES,
+      BROWSER_DEBUG_LOG_MAX_BYTES,
+      BROWSER_PREVIEW_MIN_INTERVAL_MS: 0,
+      BROWSER_SOURCE_PARTITION: 'persist:browser-sources',
+      BrowserWindow: MockWin,
+      electron: {
+        ipcMain,
+        webContents: {
+          captureServiceName: () => 'svc',
+          setupCaptureService: (_pid, ready) => ready(),
+          isCaptureServiceAlive: () => true,
+        },
+      },
+      app: { getName: () => 'TikTok LIVE Studio' },
+      appDir,
+      buildBrowserVisibilityOverrideScript,
+      buildVisualUniAttrFromLayer: (layer, cw, ch, fps, vt) => {
+        const attr = composeLayerTransformWithClientCrop(layer, cw, ch, fps, vt);
+        builtAttrs.push(attr);
+        return attr;
+      },
+      callMediaSdk: async (m) => (m === 'ls_browser.Create' ? { visualId: `v_${createdWindows.length}`, sourceId: 's1' } : { ok: true }),
+      serialize: (fn) => fn(),
+      clampBrowserSourceDimensions,
+      deleteBrowserFrameFiles,
+      fs,
+      isAllowedBrowserNavigationUrl,
+      isShuttingDown: () => false,
+      isSolidOpaqueWhiteBgra,
+      normalizeConsoleMessageArgs,
+      path,
+      redactInlineUrls,
+      redactUrl,
+      sanitizeBrowserLayerId,
+      sanitizeBrowserUserAgent,
+      sendEvent: () => {},
+      session: {},
+      state,
+      truncateDebugLogBuffer,
+      userDataDir: tmpRoot,
+      validateBrowserSourceUrl,
+      webFrameMain: null,
+    });
+
+    const flushAsync = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+    const advance = async (ms) => {
+      t.mock.timers.tick(ms);
+      await flushAsync();
+    };
+
+    // Source A: visible 444x250 avatar -> display-scaled to 556x312 @ zoom 0.2894, NEVER paused
+    const avatarCreated = await runtime.createBrowserVisualLayer(
+      { id: 'avatar_scaled', sourceWidth: 1920, sourceHeight: 1080, width: 444, height: 250, x: 20, y: 800, cameraFps: 60 },
+      { url: 'https://reactive.fugi.tech/avatar', autoFitBounds: false },
+      1920,
+      1080,
+      60
+    );
+    const avatarWin = createdWindows[0];
+    sampleAlphaById.set(avatarWin.webContents.id, true);
+    assert.equal(avatarCreated.sourceWidth, 1920);
+    assert.equal(avatarCreated.sourceHeight, 1080);
+    assert.equal(avatarCreated.captureWidth, 556);
+    assert.equal(avatarCreated.captureHeight, 314);
+    assert.deepEqual(avatarWin.contentSize, [556, 314]);
+    assert.equal(avatarWin.zoom, 0.2894);
+    assert.deepEqual([avatarWin.capture.width, avatarWin.capture.height], [556, 314]);
+    assert.deepEqual(builtAttrs[0].size, { x: 556, y: 314 });
+
+    // Navigation events must re-apply zoom
+    avatarWin.webContents.emit('dom-ready');
+    avatarWin.webContents.emit('did-finish-load');
+    avatarWin.webContents.emit('did-navigate');
+    await flushAsync();
+    assert.equal(avatarWin.zoomHistory.length >= 4, true);
+    assert.equal(avatarWin.zoomHistory.every((z) => z === 0.2894), true);
+
+    // Dynamic rescale (>20% larger): 444x250 -> 1200x675 updates capture size & zoom cleanly
+    const avatarRec = state.browserWindows.get('avatar_scaled');
+    const rescaled = avatarRec.syncDisplayScale({
+      width: 1200,
+      height: 675,
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      payload: { autoFitBounds: false },
+    });
+    assert.deepEqual([rescaled.width, rescaled.height], [1500, 844]);
+    assert.deepEqual(avatarWin.contentSize, [1500, 844]);
+    assert.deepEqual([avatarWin.capture.width, avatarWin.capture.height], [1500, 844]);
+    assert.equal(avatarWin.stopCalls, 1);
+    assert.equal(avatarWin.startCalls.length, 2);
+
+    // Source B: transparent alert overlay (autoFitBounds: true -> unscaled 1920x1080, pauses when idle+silent)
+    await runtime.createBrowserVisualLayer(
+      { id: 'sobuz_idle', sourceWidth: 1920, sourceHeight: 1080, width: 1518, height: 854, cameraFps: 60 },
+      { url: 'https://sociabuzz.com/alert', autoFitBounds: true },
+      1920,
+      1080,
+      60
+    );
+    const sobuzWin = createdWindows[1];
+    sampleAlphaById.set(sobuzWin.webContents.id, false);
+    sobuzWin.webContents.emit('did-finish-load');
+    await flushAsync();
+    assert.deepEqual(sobuzWin.contentSize, [1920, 1080]);
+    assert.equal(sobuzWin.zoom, 1);
+
+    // While audible, even a 100% transparent page must NOT pause after 12s
+    audibleById.set(sobuzWin.webContents.id, true);
+    await advance(12000);
+    assert.equal(state.browserWindows.get('sobuz_idle').capturePaused, false);
+    assert.equal(sobuzWin.stopCalls, 0);
+
+    // Once silent, after 8s idle -> sobuz pauses, while visible avatar stays running!
+    audibleById.set(sobuzWin.webContents.id, false);
+    await advance(8000);
+    assert.equal(state.browserWindows.get('sobuz_idle').capturePaused, true);
+    assert.equal(sobuzWin.stopCalls, 1);
+    assert.equal(sobuzWin.capture, null);
+    assert.equal(state.browserWindows.get('avatar_scaled').capturePaused, false);
+    assert.notEqual(avatarWin.capture, null);
+
+    // Instant wake on preload IPC activity
+    ipcMain.emit(BROWSER_ACTIVITY_IPC_CHANNEL, { sender: sobuzWin.webContents });
+    assert.equal(state.browserWindows.get('sobuz_idle').capturePaused, false);
+    assert.equal(sobuzWin.startCalls.length, 2);
+    assert.deepEqual([sobuzWin.capture.width, sobuzWin.capture.height], [1920, 1080]);
+
+    // Pause again after 8s idle, then verify instant wake on media-started-playing
+    await advance(8000);
+    assert.equal(state.browserWindows.get('sobuz_idle').capturePaused, true);
+    sobuzWin.webContents.emit('media-started-playing');
+    assert.equal(state.browserWindows.get('sobuz_idle').capturePaused, false);
+    assert.equal(sobuzWin.startCalls.length, 3);
+
+    // A transient capture failure must not lose a one-shot alert.
+    await advance(8000);
+    const resume = sobuzWin.webContents.startCapture;
+    let attempts = 0;
+    sobuzWin.webContents.startCapture = (opts) => {
+      if (++attempts === 1) throw new Error('capture service busy');
+      resume(opts);
+    };
+    sobuzWin.webContents.emit('media-started-playing');
+    assert.equal(state.browserWindows.get('sobuz_idle').capturePaused, true);
+    await advance(250);
+    assert.equal(attempts, 2);
+    assert.equal(state.browserWindows.get('sobuz_idle').capturePaused, false);
+    assert.equal(sobuzWin.startCalls.length, 4);
+
+    // One auto-fit overlay must not force unrelated hit tests in the background.
+    const setSampling = require('../app/rpc/scene.js')({ state })['mediasdk.setEditorSampling'];
+    const avatar = state.browserWindows.get('avatar_scaled');
+    const alert = state.browserWindows.get('sobuz_idle');
+    await setSampling({ seq: 2, interval: 1000, autoFitOnly: true });
+    await setSampling({ seq: 1, interval: 250, autoFitOnly: false });
+    assert.equal(avatar.captureTimer, null);
+    assert.ok(alert.captureTimer);
+    assert.ok(avatarWin.capture);
+    avatar.setAutoFit(true);
+    assert.ok(avatar.captureTimer);
+    avatar.setAutoFit(false);
+    assert.equal(avatar.captureTimer, null);
+    await setSampling({ seq: 3, interval: 250 });
+    assert.ok(avatar.captureTimer);
+
+    // With both timers due, take a single native snapshot and alpha scan.
+    let reads = 0;
+    let scans = 0;
+    const capturePage = sobuzWin.webContents.capturePage;
+    sobuzWin.webContents.capturePage = async () => {
+      reads++;
+      const image = await capturePage();
+      const bitmap = image.toBitmap;
+      image.toBitmap = () => { scans++; return bitmap(); };
+      return image;
+    };
+    await advance(8000);
+    assert.equal(reads, 1);
+    assert.equal(scans, 1);
+    assert.equal(alert.capturePaused, true);
+    // Simulate repeated one-shot alerts. Every wake must resume exactly once.
+    await setSampling({ seq: 4, interval: 0 });
+    const starts = sobuzWin.startCalls.length;
+    for (let i = 0; i < 100; i++) {
+      ipcMain.emit(BROWSER_ACTIVITY_IPC_CHANNEL, { sender: sobuzWin.webContents });
+      assert.ok(sobuzWin.capture);
+      assert.equal(sobuzWin.startCalls.length, starts + i + 1);
+      await advance(8000);
+      assert.equal(alert.capturePaused, true);
+    }
+
+    // Destroying all browser sources cleans up the shared ipcMain listener
+    runtime.destroyBrowserSource('avatar_scaled');
+    // Teardown during a wake retry must not restart a stale visual.
+    sobuzWin.webContents.startCapture = () => { attempts++; throw new Error('busy'); };
+    sobuzWin.webContents.emit('media-started-playing');
+    assert.ok(alert.wakeRetryTimer);
+    const beforeDestroy = attempts;
+    runtime.destroyBrowserSource('sobuz_idle');
+    await advance(500);
+    assert.equal(attempts, beforeDestroy);
+    assert.equal(alert.wakeRetryTimer, null);
+    assert.equal(ipcMain.listenerCount(BROWSER_ACTIVITY_IPC_CHANNEL), 0);
+
+    // Reuse a layer ID like a scene switch and check native handles and timers.
+    for (let i = 0; i < 50; i++) {
+      await runtime.createBrowserVisualLayer(
+        { id: 'reused', sourceWidth: 640, sourceHeight: 360, width: 640, height: 360 },
+        { url: 'https://example.org/overlay', autoFitBounds: false },
+        640, 360, 30
+      );
+      const current = state.browserWindows.get('reused');
+      current.win.webContents.emit('did-finish-load');
+      await flushAsync();
+      assert.ok(current.win.capture);
+      runtime.destroyBrowserSource('reused');
+      assert.equal(current.win.capture, null);
+      assert.equal(current.win.isDestroyed(), true);
+      assert.equal(current.idleTimer, null);
+      assert.equal(state.browserWindows.size, 0);
+    }
+    assert.equal(ipcMain.listenerCount(BROWSER_ACTIVITY_IPC_CHANNEL), 0);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

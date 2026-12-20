@@ -2,7 +2,65 @@ use super::*;
 
 const STRIP_GAP: f32 = 6.0;
 const STRIP_BUTTON: f32 = 24.0;
+const VSTRIP_BTN: f32 = 22.0;
+const VSTRIP_BTN_GAP: f32 = 1.0;
 const SCROLL_BAR: f32 = 6.0;
+
+fn audio_strip_filters_button(
+    ui: &mut egui::Ui,
+    size: f32,
+    active_count: usize,
+    total_count: usize,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+    let has_active = active_count > 0;
+    if has_active {
+        let fill = if resp.hovered() {
+            OBS_BLUE_SELECTED
+        } else {
+            Color32::from_rgba_unmultiplied(58, 102, 214, 46)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(4),
+            fill,
+            Stroke::new(1.0_f32, OBS_BLUE_ACCENT),
+            StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), BG_ROW_HOVER);
+    }
+
+    let icon_fg = if has_active {
+        if resp.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(132, 176, 255)
+        }
+    } else if resp.hovered() {
+        Color32::WHITE
+    } else {
+        ICON_IDLE
+    };
+    let icon_rect = rect.shrink((size * 0.14).max(2.0));
+    paint_icon(ui.painter(), icon_rect, ObsIcon::Filters, icon_fg);
+
+    if has_active {
+        let dot_pos = Pos2::new(rect.max.x - 3.5, rect.min.y + 3.5);
+        ui.painter().circle_filled(dot_pos, 3.1, BG_DOCK);
+        ui.painter().circle_filled(dot_pos, 2.1, STATE_EMERALD);
+    }
+
+    let tip = if active_count > 0 {
+        format!("Audio Filters ({active_count} active — Noise Gate, Compressor, Gain, Anti-Noise)")
+    } else if total_count > 0 {
+        format!("Audio Filters ({total_count} bypassed — Noise Gate, Compressor, Gain, Anti-Noise)")
+    } else {
+        "Audio Filters (Noise Gate, Compressor, Gain, Anti-Noise)".to_string()
+    };
+    resp.on_hover_text(tip)
+}
 
 fn mixer_body(inner: Rect) -> Rect {
     let top = inner.top() + 22.0 + 4.0;
@@ -44,7 +102,7 @@ impl VerticalStrip {
         let gain = row(name.bottom(), inner.width(), 14.0);
         let buttons = row(
             inner.bottom() - STRIP_BUTTON,
-            2.0 * STRIP_BUTTON + STRIP_GAP,
+            3.0 * VSTRIP_BTN + 2.0 * VSTRIP_BTN_GAP,
             STRIP_BUTTON,
         );
         // Stereo meter (16) and fader (20) share the remaining height.
@@ -152,6 +210,7 @@ impl StudioLiteApp {
         );
 
         let mut updated_idx = None;
+        let mut open_filters_idx = None;
         let mut menu_action: Option<(usize, AudioMenuAction)> = None;
         let mut rename_done: Option<(String, bool)> = None;
         let has_clip = self.audio_filter_clipboard.is_some();
@@ -241,6 +300,7 @@ impl StudioLiteApp {
                             }
                             let mut buttons = ui.new_child(row(strip.buttons));
                             let ui = &mut buttons;
+                            ui.spacing_mut().item_spacing.x = VSTRIP_BTN_GAP;
                             let mute_icon = if ch.muted {
                                 ObsIcon::SpeakerMuted
                             } else {
@@ -250,7 +310,7 @@ impl StudioLiteApp {
                             if icon_button(
                                 ui,
                                 mute_icon,
-                                STRIP_BUTTON,
+                                VSTRIP_BTN,
                                 mute_col,
                                 BG_ROW_HOVER,
                                 if ch.muted { "Unmute" } else { "Mute" },
@@ -260,11 +320,21 @@ impl StudioLiteApp {
                                 ch.muted = !ch.muted;
                                 updated_idx = Some(idx);
                             }
+                            if audio_strip_filters_button(
+                                ui,
+                                VSTRIP_BTN,
+                                ch.enabled_audio_filter_count(),
+                                ch.total_audio_filter_count(),
+                            )
+                            .clicked()
+                            {
+                                open_filters_idx = Some(idx);
+                            }
                             let dots_id = Id::new(("aud_v_dots", &ch.id));
                             let dots_resp = icon_button(
                                 ui,
                                 ObsIcon::DotsVertical,
-                                STRIP_BUTTON,
+                                VSTRIP_BTN,
                                 ICON_IDLE,
                                 BG_ROW_HOVER,
                                 "Select Device & Noise Suppression",
@@ -391,6 +461,16 @@ impl StudioLiteApp {
                                         }
                                     },
                                 );
+                                if audio_strip_filters_button(
+                                    ui,
+                                    24.0,
+                                    ch.enabled_audio_filter_count(),
+                                    ch.total_audio_filter_count(),
+                                )
+                                .clicked()
+                                {
+                                    open_filters_idx = Some(idx);
+                                }
                                 paint_obs_db_meter_horizontal(ui, peaks[0], peaks[1], ch.muted);
                             });
 
@@ -593,6 +673,9 @@ impl StudioLiteApp {
             self.push_single_audio_channel(&ch);
             self.save_profile();
         }
+        if let Some(idx) = open_filters_idx {
+            menu_action = Some((idx, AudioMenuAction::OpenFilters));
+        }
         if let Some((idx, act)) = menu_action {
             ui.memory_mut(|m| m.close_popup());
             match act {
@@ -630,16 +713,32 @@ impl StudioLiteApp {
                     if let Some(clip) = self.audio_filter_clipboard.clone()
                         && let Some(ch) = self.profile.audio_channels.get_mut(idx)
                     {
+                        let prev_lyrax = (ch.needs_lyrax_dsp(), ch.has_configured_lyrax_dsp());
                         ch.paste_filters(&clip);
+                        let lyrax_changed = ch.kind == AudioChannelKind::Mic
+                            && (ch.needs_lyrax_dsp(), ch.has_configured_lyrax_dsp()) != prev_lyrax;
                         let cloned = ch.clone();
                         self.push_single_audio_channel(&cloned);
+                        if lyrax_changed {
+                            self.mark_scene_dirty();
+                        }
                         self.save_profile();
                     }
                 }
                 AudioMenuAction::ToggleVerticalLayout => self.toggle_mixer_layout(),
                 AudioMenuAction::OpenFilters => {
-                    if let Some(ch) = self.profile.audio_channels.get(idx) {
-                        self.edit_audio_filters_channel_id = Some(ch.id.clone());
+                    if let Some(ch) = self.profile.audio_channels.get_mut(idx) {
+                        ch.ensure_audio_filters_migrated();
+                        let cid = ch.id.clone();
+                        let first_flt = ch.filters.first().map(|f| f.id.clone());
+                        if !self
+                            .selected_audio_filter_id
+                            .as_deref()
+                            .is_some_and(|sid| ch.filters.iter().any(|f| f.id == sid))
+                        {
+                            self.selected_audio_filter_id = first_flt;
+                        }
+                        self.edit_audio_filters_channel_id = Some(cid);
                     }
                 }
                 AudioMenuAction::OpenProperties => {
@@ -743,4 +842,18 @@ impl StudioLiteApp {
             self.show_add_audio_modal = true;
         }
     }
+}
+
+#[test]
+fn mixer_strip_filters_button_renders_active_and_idle_states() {
+    let ctx = egui::Context::default();
+    let out = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let r_idle = audio_strip_filters_button(ui, 24.0, 0, 0);
+            let r_active = audio_strip_filters_button(ui, 24.0, 2, 3);
+            assert_eq!(r_idle.rect.size(), Vec2::splat(24.0));
+            assert_eq!(r_active.rect.size(), Vec2::splat(24.0));
+        });
+    });
+    assert!(!out.shapes.is_empty());
 }

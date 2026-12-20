@@ -2,11 +2,11 @@
 
 Use **Help > LIVE Diagnostics** to inspect capture, encoder and outgoing video statistics. Compare the same scene, frame rate, resolution and encoder over the same interval. Record which other apps are using the GPU. GPU utilization and encoder utilization are separate counters.
 
-Include the editor, bridge, MediaSDK and browser processes when reporting memory. The application records memory pressure changes in `.userdata/memory.log`. Summed working sets can count shared pages multiple times. Private bytes measure committed memory and can include pages outside physical RAM.
+Include the editor, bridge, MediaSDK and browser processes when reporting memory. In development builds, open **Help > Open Log Folder** to find memory samples. Older builds wrote them to `.userdata/memory.log`. Summed working sets can count shared pages multiple times. Private bytes measure committed memory and can include pages outside physical RAM.
 
 **Smooth preview & 2-hour LIVE endurance tests on Windows, 16 December 2026**
 
-- Across a continuous **120.4-minute `1080p60` LIVE broadcast** (`124` periodic telemetry snapshots in `.userdata/memory.log` with Desktop Capture, Browser Source overlay, Mobile Cast, and Live Feed active), the Rust editor held **37 GDI objects** from start to finish (zero GDI or kernel handle leaks), and total process-tree working set plateaued steadily around `~1.03 GB`.
+- Across a continuous **120.4-minute `1080p60` LIVE broadcast** (`124` periodic telemetry snapshots in `.userdata/memory.log` with Desktop Capture, Browser Source overlay, Mobile Cast, and Live Feed active), the Rust editor held **37 GDI objects** from start to finish (no change in the sampled GDI count), and total process-tree working set plateaued steadily around `~1.03 GB`.
 - At startup with MediaSDK and `1080p60` preview active, the process tree measured **`~200 MB` working set** (`~357 MB` private commit) across `6` processes.
 - Unfocused gameplay pauses 1080p Browser Source hit-test readbacks automatically, rotating signed CDN avatar URLs share a single canonical texture slot without duplicating raw pixel buffers, and ending a broadcast trims transient viewer textures and working set pages immediately.
 - After 1,000 switches between 960 x 540 and 396 x 704 preview buffers, the isolated test process had one GDI object, the same count as before the loop.

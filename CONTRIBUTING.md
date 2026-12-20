@@ -44,7 +44,12 @@ foreach ($crate in @("auto-adapt-rs", "bandwidth-probe-rs", "ingest-selector-rs"
   Pop-Location
 }
 
-Push-Location bridge; node --test; Pop-Location
+Push-Location bridge/app
+npm ci --omit=dev
+Pop-Location
+Push-Location bridge
+node --test
+Pop-Location
 Push-Location reference-js; node --test test/bandwidth_and_adapt.test.js test/ingest_selector.test.js; Pop-Location
 ```
 

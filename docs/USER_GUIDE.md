@@ -1,5 +1,17 @@
 # Studio Lite user guide
 
+[Panduan Bahasa Indonesia](PANDUAN-ID.md) · [Troubleshooting](TROUBLESHOOTING.md)
+
+## Development build
+
+These controls describe the current public source. Older installers may show different menus.
+
+- **Account** — Stop recording and streaming first. Choose **+ Add account** or select a saved login. You can keep up to 12 sign-ins. The same scenes and settings are available to each account. Check the active profile before starting a broadcast.
+- **Scenes** — Each orientation has its own scene list. The first time you open an unused orientation, add its sources. Switching clears undo history. The audio mixer is shared.
+- **Tools > Mark LIVE Highlight** — Press **Ctrl+H** after two minutes on air. TikTok must enable highlights for the room and processes the request. Check LIVE Center for the result. Change the key under **Settings > Hotkeys** if a game uses it.
+- **Live Feed and Alert Box** — Start with Comic Pop, Royal Gold or Signal HUD. Use the preset files in [the source tree](../crates/studio-app/src/obs_model/presets) for examples of supported style variables.
+- **Tools > Extension Hub** — Install camera support, Mobile Casting or Viewer Wishes as needed. Wait until setup finishes before opening the device.
+
 ## Scene backup and restore
 
 Choose **Scenes > Export Scenes...** to save a Studio Lite JSON collection containing all scenes in both configured orientations, including layer order, crops, filters and browser URLs. Keep the file private. It omits account and audio mixer settings. Files such as videos, images, fonts and LUTs are not embedded. Keep them at their original paths or relink them in Properties.
@@ -29,7 +41,7 @@ Studio Lite checks the Program layout when streaming starts and about every eigh
 - **Browser Source**: native transparent web video and overlays for SociaBuzz, Saweria, StreamElements and custom URLs. New landscape and portrait sources use Full HD at the profile frame rate (up to 60 FPS). Existing sources keep their settings; adjust width, height and FPS in Properties.
 - **Auto-Sync & Dynamic Resize**: Low-latency ABR, automatic delay resync, and live game resize sync.
 - **Smooth Preview & Gaming**: configurable preview frame rate, low-latency NVENC, EcoQoS bypass, auto-default Windows audio, local recording, Game tags, and Boost Cards.
-- **Preview sharpness**: **Scale to Window** fits the canvas into the available panel. For small text, turn off Eco Mode and select **View > Actual Size (100%)**. Middle-drag to pan. With **View > Low Power Preview** enabled, landscape LIVE and recording previews use at most 960 pixels in focus or 640 in the background, reduced to 640 and 480 under load. Turn it off for finer detail. With it off, unfocused preview is capped at 960 pixels on the long edge or 640 under load. In focus, the load cap is 1280. The editor also limits the long edge to 1280 pixels with 3–4 available CPU threads or 960 with 1–2. Critical memory pressure also limits preview to 960 pixels. These limits and zoom do not change recording or LIVE resolution.
+- **Preview sharpness** — Select **Scale to Window** to fit the canvas or **Actual Size** to inspect small text. Turn off Low Power Preview before going live to request a full-resolution display.
 
 ## Source controls
 
@@ -81,4 +93,6 @@ This experimental output uses a separate readback worker. It adds load only when
 
 ## Shared texture
 
-Low Power Preview requests a display texture up to 960 pixels on the long edge in landscape or 704 in portrait. Both orientations target about 30 FPS in focus and 15 FPS in the background during LIVE or recording. Under load these targets drop to 20 and 10 FPS. During fullscreen gameplay the background target drops to 10 FPS, or 4 FPS under load. The JPEG fallback remains limited to eight requests per second during output. Unsupported compact requests retry at canvas size. The display copy is separate from the encoder resolution and canvas layout. Switch off Low Power Preview before going live and resync the scene to use native preview resolution. A working display is kept during streaming and recording. The SDK render clock stays active even if the editor preview is hidden.
+The editor reads a display copy of the Program canvas. Low Power Preview can request a smaller copy. The SDK may keep a full-size display for transitions or when a smaller surface is unavailable. Preview scaling does not change the resolution sent to viewers.
+
+For dropped frames, see [Troubleshooting](TROUBLESHOOTING.md).

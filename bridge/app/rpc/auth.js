@@ -220,20 +220,34 @@ module.exports = function createAuthRpcHandlers(ctx) {
         },
       });
       let finished = false;
+      let polling = false;
       const checkInterval = setInterval(async () => {
+        if (finished || polling) return;
+        polling = true;
         try {
-          const cookies = await session.defaultSession.cookies.get({});
-          const ok = cookies.some(
-            (c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt'
+          const results = await Promise.allSettled(
+            ['sessionid', 'sessionid_ss', 'sid_tt'].map(name => session.defaultSession.cookies.get({ name }))
           );
-          if (ok && !finished) {
-            finished = true;
-            clearInterval(checkInterval);
+          if (finished || !results.some(r => r.status === 'fulfilled' && r.value.length > 0)) return;
+          finished = true;
+          clearInterval(checkInterval);
+          let synced = false;
+          try {
             await syncSessionCookiesAcrossDomains();
-            if (!win.isDestroyed()) win.destroy();
-            resolve({ loggedIn: true });
+            synced = true;
+          } finally {
+            try {
+              if (!win.isDestroyed()) win.destroy();
+            } finally {
+              resolve({ loggedIn: synced });
+            }
           }
-        } catch {}
+        } catch (err) {
+          // A transient lookup failure can be retried. Never log cookie contents.
+          ctx.debugBridgeCatch?.('auth.browserLogin', new Error(err?.name || 'Login error'));
+        } finally {
+          polling = false;
+        }
       }, 1000);
 
       win.on('closed', () => {

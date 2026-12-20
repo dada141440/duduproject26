@@ -6,6 +6,10 @@ mod workers;
 
 pub(in crate::app) use workers::*;
 
+/// Default capture rate for newly added Browser Sources (halves software rasterizer
+/// and SharedMemory pressure compared to 60 FPS; users can still choose 60 in Properties).
+pub(in crate::app) const DEFAULT_BROWSER_SOURCE_FPS: u32 = 30;
+
 pub(in crate::app) fn native_capture_candidates(layers: &[Value]) -> Vec<Value> {
     if layers
         .iter()
@@ -155,7 +159,10 @@ pub(in crate::app) enum WorkerMsg {
         status: String,
         auth: Option<Value>,
     },
-    HardwareLoaded(Box<HardwareCatalog>),
+    HardwareLoaded {
+        catalog: Box<HardwareCatalog>,
+        cameras_enumerated: bool,
+    },
     GameTagsLoaded(Vec<GameTag>),
     GiftsLoaded((String, String), Vec<super::wishes::Gift>),
     BoostCardsLoaded(Vec<BoostCard>),
@@ -189,6 +196,13 @@ pub(in crate::app) enum WorkerMsg {
         path: String,
     },
     AlertBgImagePicked(String),
+    AlertCardRendered {
+        layer_id: String,
+        path: String,
+        width: u32,
+        height: u32,
+        seq: u64,
+    },
     ObsSceneFilePicked(String),
     ScenesExported(String),
     ScenesExportFailed(String),
@@ -206,6 +220,10 @@ pub(in crate::app) enum WorkerMsg {
     LiveStarted {
         room_id: String,
         stream_id: String,
+    },
+    HighlightResult {
+        room: String,
+        result: String,
     },
     LiveStopped,
     LiveDropped(String),
@@ -245,6 +263,23 @@ pub(in crate::app) enum WorkerMsg {
     MobileCastFirewallChecked(MobileCastFirewallStatus),
     MobileCastFirewallRepaired(Result<MobileCastFirewallStatus, String>),
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app) struct AlertPreviewCacheKey {
+    pub path: String,
+    pub asset_rev: u64,
+    pub mtime_ns: u128,
+    pub byte_len: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::app) struct PendingAlertWebRender {
+    pub seq: u64,
+    pub layer_id: String,
+    pub out_path: PathBuf,
+    pub params: Value,
+    pub due_at: Instant,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -887,6 +922,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) last_scene_sync: Instant,
     pub(in crate::app) browser_loading_layers: HashMap<String, Instant>,
     pub(in crate::app) browser_bounds: HashMap<String, Rect>,
+    pub(in crate::app) browser_frame_memo: HashMap<String, Rect>,
     pub(in crate::app) mobile_cast_states: HashMap<String, MobileCastRuntimeState>,
     pub(in crate::app) mobile_cast_reconnect_nonces: HashMap<String, u64>,
     pub(in crate::app) mobile_cast_firewall: Option<MobileCastFirewallStatus>,
@@ -956,6 +992,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) add_audio_name: String,
     pub(in crate::app) edit_audio_channel_id: Option<String>,
     pub(in crate::app) edit_audio_filters_channel_id: Option<String>,
+    pub(in crate::app) selected_audio_filter_id: Option<String>,
     pub(in crate::app) audio_filter_clipboard: Option<AudioFilterClipboard>,
     pub(in crate::app) audio_rename_id: Option<String>,
     pub(in crate::app) audio_rename_buf: String,
@@ -967,6 +1004,8 @@ pub struct StudioLiteApp {
 
     pub(in crate::app) show_settings_modal: bool,
     pub(in crate::app) settings_tab: SettingsTab,
+    pub(in crate::app) highlight_key: Option<HotkeyBinding>,
+    pub(in crate::app) highlight_seq: u64,
     pub(in crate::app) capturing_hotkey: Option<HotkeyAction>,
     pub(in crate::app) pending_confirm: Option<ConfirmAction>,
     pub(in crate::app) pending_auto_frame_layers: HashSet<String>,
@@ -1026,6 +1065,8 @@ pub struct StudioLiteApp {
     pub(in crate::app) live_feed_applied_topmost: Option<bool>,
     pub(in crate::app) live_feed_last_topmost_check: Option<Instant>,
     pub(in crate::app) live_feed_applied_transparency: Option<(bool, u8, bool)>,
+    pub(in crate::app) live_feed_applied_click_through: Option<bool>,
+    pub(in crate::app) live_feed_unlock_chord_down: bool,
     pub(in crate::app) live_feed_popout_icon_applied: bool,
     pub(in crate::app) live_feed_popout_detached: bool,
     pub(in crate::app) last_alert_sound_at: Option<Instant>,
@@ -1041,9 +1082,12 @@ pub struct StudioLiteApp {
     pub(in crate::app) alert_queue: VecDeque<LiveFeedItem>,
     pub(in crate::app) active_alert: Option<(LiveFeedItem, Instant)>,
     pub(in crate::app) test_alert: Option<(String, LiveFeedItem, Instant)>,
-    pub(in crate::app) alert_preview_texture: Option<(String, TextureHandle)>,
+    pub(in crate::app) alert_preview_texture: Option<(AlertPreviewCacheKey, TextureHandle)>,
     pub(in crate::app) alert_last_rendered_key: HashMap<String, String>,
-    pub(in crate::app) alert_bg_cached_image: Option<(String, Option<image::RgbaImage>)>,
+    pub(in crate::app) alert_bg_cached_image: Option<(String, Option<image::RgbaImage>, String)>,
+    pub(in crate::app) alert_render_seqs: HashMap<String, u64>,
+    pub(in crate::app) alert_pending_web_jobs: HashMap<String, PendingAlertWebRender>,
+    pub(in crate::app) alert_web_debounce_until: Option<Instant>,
     // Standalone Engine Status & Direct TikTok CDN Updater
     pub(in crate::app) engine_version: Option<String>,
     pub(in crate::app) engine_standalone: bool,
@@ -1077,6 +1121,7 @@ pub struct StudioLiteApp {
     pub(in crate::app) add_source_alert_share: bool,
     pub(in crate::app) add_source_alert_duration: f32,
     pub(in crate::app) add_source_alert_light: bool,
+    pub(in crate::app) idle_probe: Option<(Instant, bool)>,
     pub(in crate::app) last_fullscreen_probe: Option<(Instant, bool)>,
     pub(in crate::app) _win_timer_guard: Option<WinMultimediaTimerGuard>,
 }
@@ -1102,6 +1147,8 @@ impl StudioLiteApp {
             auto_open_modal.as_deref() == Some("extension_hub"),
         );
         hub.camera_active = studio_core::engine_updater::is_camera_installed(&project_root);
+        hub.camera_pending =
+            studio_core::engine_updater::is_camera_uninstall_pending(&project_root);
         let (mut profile, mut profile_warning, profile_read_only) =
             match load_saved_profile(&project_root) {
                 Ok((profile, warning)) => (profile, warning, false),
@@ -1113,6 +1160,12 @@ impl StudioLiteApp {
                     true,
                 ),
             };
+        if let Err(err) = actions::repair_color_assets(
+            &mut profile,
+            &userdata_dir(&project_root).join("generated"),
+        ) {
+            profile_warning.get_or_insert(err);
+        }
         if migrate_audio_defaults(&mut profile)
             && let Err(err) = save_profile_to_disk(&project_root, &profile)
         {
@@ -1131,9 +1184,7 @@ impl StudioLiteApp {
         let peaks_inflight = Arc::new(AtomicBool::new(false));
         let preview_worker = spawn_preview_worker(
             PreviewImageCache::default(),
-            Some(memory_guard::MemoryGuard::start(userdata_dir(
-                &project_root,
-            ))),
+            Some(memory_guard::MemoryGuard::start()),
             tx.clone(),
             cc.egui_ctx.clone(),
         );
@@ -1186,7 +1237,7 @@ impl StudioLiteApp {
         let _ = disable_current_process_eco_qos();
         let (default_browser_w, default_browser_h) =
             default_browser_source_dimensions(profile.width, profile.height);
-        let default_browser_fps = profile.fps.clamp(5, 60) as u32;
+        let default_browser_fps = DEFAULT_BROWSER_SOURCE_FPS;
 
         let edit_source_layer_id = auto_open_modal
             .as_deref()
@@ -1259,6 +1310,7 @@ impl StudioLiteApp {
             last_scene_sync: Instant::now(),
             browser_loading_layers: HashMap::new(),
             browser_bounds: HashMap::new(),
+            browser_frame_memo: HashMap::new(),
             mobile_cast_states: HashMap::new(),
             mobile_cast_reconnect_nonces: HashMap::new(),
             mobile_cast_firewall: None,
@@ -1333,6 +1385,7 @@ impl StudioLiteApp {
             },
             edit_audio_channel_id: None,
             edit_audio_filters_channel_id: None,
+            selected_audio_filter_id: None,
             audio_filter_clipboard: None,
             audio_rename_id: None,
             audio_rename_buf: String::new(),
@@ -1346,6 +1399,8 @@ impl StudioLiteApp {
             } else {
                 SettingsTab::Stream
             },
+            highlight_key: None,
+            highlight_seq: 0,
             capturing_hotkey: None,
             pending_confirm: None,
             pending_auto_frame_layers: HashSet::new(),
@@ -1396,6 +1451,8 @@ impl StudioLiteApp {
             live_feed_applied_topmost: None,
             live_feed_last_topmost_check: None,
             live_feed_applied_transparency: None,
+            live_feed_applied_click_through: None,
+            live_feed_unlock_chord_down: false,
             live_feed_popout_icon_applied: false,
             live_feed_popout_detached: false,
             last_alert_sound_at: None,
@@ -1414,6 +1471,9 @@ impl StudioLiteApp {
             alert_preview_texture: None,
             alert_last_rendered_key: HashMap::new(),
             alert_bg_cached_image: None,
+            alert_render_seqs: HashMap::new(),
+            alert_pending_web_jobs: HashMap::new(),
+            alert_web_debounce_until: None,
             live_report: live_report::LiveReportTracker::new(),
             engine_version: staged_runtime_version(&project_root),
             engine_standalone: is_standalone_runtime_ready(&project_root),
@@ -1447,6 +1507,7 @@ impl StudioLiteApp {
             add_source_alert_share: true,
             add_source_alert_duration: 5.0,
             add_source_alert_light: false,
+            idle_probe: None,
             last_fullscreen_probe: None,
             _win_timer_guard: Some(win_timer_guard),
         };
@@ -1466,7 +1527,8 @@ impl StudioLiteApp {
         }
         suppress_mobile_cast_auto_uac(&project_root);
         // Boot selects or repairs the runtime before the version guard checks the running bridge.
-        Self::spawn_bridge_boot(project_root, tx);
+        let eager_cameras = app.eager_cameras_for_boot();
+        Self::spawn_bridge_boot(project_root, eager_cameras, tx);
         app
     }
 

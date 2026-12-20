@@ -20,6 +20,7 @@ const {
   filterEnumeratedAppAudios,
   resolveAudioDeviceForChannel,
   detectDefaultAudioChanges,
+  normalizeMediaSdkPerf,
   resolveAppAudioTarget,
   normalizeEnumeratedAudioEncoders,
   resolveAudioEncoder,
@@ -1144,4 +1145,309 @@ test('audio_capture attaches Speex noise suppression on non-Lyrax mics and keeps
   assert.equal(lyraxEntry.speexFilterId, '');
   assert.equal(calls.some(([m]) => m === 'ls_audiofilter.Create'), false);
   assert.ok(calls.some(([m, p]) => m === 'ls_audio.SetAudioUniAttr' && p.audioUniAttr.ansOption === 2));
+});
+
+test('normalizeMediaSdkPerf normalizes 1.41.2 PerformanceInfo + VideoAdapterInfo and preserves legacy mock rates', () => {
+  const createStreamRpcHandlers = require('../app/rpc/stream.js');
+  assert.equal(createStreamRpcHandlers.normalizeMediaSdkPerf, normalizeMediaSdkPerf);
+
+  // Real 1.41.2 MediaSDK_Server.exe PerformanceInfo (0..100 floats) + VideoAdapterInfo (uint64 strings 0..100)
+  const rawPerf = {
+    info: {
+      cpuUsage: 0.23,
+      cpuGlobalUsage: 19.94,
+      cpuGlobalUtilization: 29.58,
+      memoryUsage: 64.26,
+      sdkMemoryUsage: 2.16,
+      totalMemory: '17179869184',
+      activeFps: 60,
+      presentReadyFps: 60,
+      commitMemoryUsage: 58.12,
+    },
+  };
+  const rawDeviceInfo = {
+    devices: [
+      {
+        adapterModel: 'NVIDIA GeForce RTX 4050 Laptop GPU',
+        gpu_3dTotal: '38',
+        gpu_3dUsage: '11',
+        gpuDedicatedMemoryTotal: '6439305216',
+        gpuDedicatedMemoryUsage: '1426063360',
+        isEncodeActive: true,
+      },
+      {
+        adapterModel: 'AMD Radeon(TM) Graphics',
+        gpu_3dTotal: '4',
+        gpu_3dUsage: '0',
+        isEncodeActive: false,
+      },
+    ],
+  };
+
+  const normalized = normalizeMediaSdkPerf(rawPerf, rawDeviceInfo);
+  assert.equal(normalized.cpuRate, 29.6);
+  assert.equal(normalized.memRate, 64.3);
+  assert.equal(normalized.gpuRate, 38);
+  assert.equal(normalized.info, rawPerf.info);
+
+  // Sub-1% percentages from MediaSDK_Server (e.g. 0.23% idle process CPU) stay 0.2%, never x100 -> 23%
+  const subPercent = normalizeMediaSdkPerf(
+    { info: { cpuUsage: 0.23, cpuGlobalUsage: 0, cpuGlobalUtilization: 0, sdkMemoryUsage: 0.84 } },
+    null
+  );
+  assert.equal(subPercent.cpuRate, 0.2);
+  assert.equal(subPercent.memRate, 0.8);
+  assert.equal(subPercent.gpuRate, 0);
+
+  // CPU fallback chain (cpuGlobalUtilization -> cpuGlobalUsage -> cpuUsage) and hybrid GPU fallback
+  const fallbackPerf = normalizeMediaSdkPerf(
+    { info: { cpuGlobalUtilization: 0, cpuGlobalUsage: 18.44, cpuUsage: 1.2, memoryUsage: 47.01 } },
+    {
+      devices: [
+        { adapterModel: 'Primary dGPU', gpu_3dTotal: '0', gpu_3dUsage: '0', isEncodeActive: true },
+        { adapterModel: 'Secondary iGPU', gpu_3dTotal: '27', gpu_3dUsage: '6', isEncodeActive: false },
+      ],
+    }
+  );
+  assert.equal(fallbackPerf.cpuRate, 18.4);
+  assert.equal(fallbackPerf.memRate, 47);
+  assert.equal(fallbackPerf.gpuRate, 27);
+
+  // Clamping and malformed input resilience
+  const clamped = normalizeMediaSdkPerf(
+    { info: { cpuGlobalUtilization: 142.7, memoryUsage: -5 } },
+    { devices: [{ gpu_3dUsage: '115', isEncodeActive: true }] }
+  );
+  assert.equal(clamped.cpuRate, 100);
+  assert.equal(clamped.memRate, 0);
+  assert.equal(clamped.gpuRate, 100);
+  assert.deepEqual(normalizeMediaSdkPerf(null, undefined), { cpuRate: 0, memRate: 0, gpuRate: 0 });
+  assert.deepEqual(normalizeMediaSdkPerf({}, null), { cpuRate: 0, memRate: 0, gpuRate: 0 });
+
+  // Backwards compatibility with direct cpuRate / memRate / gpuRate mocks (including partial overrides)
+  const legacyMock = normalizeMediaSdkPerf(
+    { cpuRate: 33.5, gpuRate: 48, info: { cpuGlobalUtilization: 91.2, memoryUsage: 51.24 } },
+    { devices: [{ gpu_3dTotal: '99', isEncodeActive: true }] }
+  );
+  assert.equal(legacyMock.cpuRate, 33.5);
+  assert.equal(legacyMock.memRate, 51.2);
+  assert.equal(legacyMock.gpuRate, 48);
+  assert.deepEqual(legacyMock.info, { cpuGlobalUtilization: 91.2, memoryUsage: 51.24 });
+});
+
+test('mediasdk.getStats skips GetDeviceInfo when idle and throttles GetDeviceInfo to >= 5000ms while streaming', async () => {
+  const createStreamRpcHandlers = require('../app/rpc/stream.js');
+  let fakeNow = 10_000;
+  let gpuTotalStr = '44';
+  let failDeviceInfo = false;
+  let perfPayload = {
+    info: {
+      cpuGlobalUtilization: 31.24,
+      memoryUsage: 62.81,
+      activeFps: 60,
+    },
+  };
+  const sdkCalls = [];
+  const monitorCalls = [];
+
+  const state = {
+    mediaSdkReady: false,
+    shuttingDown: false,
+    isStreaming: false,
+    activeStreamId: null,
+    mediaServerPid: 22276,
+    activeVideoEncoder: 'H264_NVENC_EX',
+    activeAudioEncoder: 'FDK_AAC',
+    lastStreamError: null,
+  };
+
+  const handlers = createStreamRpcHandlers({
+    now: () => fakeNow,
+    state,
+    streamEventListeners: new Set(),
+    captureGuard: {
+      takeScreenChecks: () => ({ checked: 1 }),
+      monitor: () => monitorCalls.push(fakeNow),
+    },
+    async callMediaSdk(method, params) {
+      sdkCalls.push({ method, params, at: fakeNow });
+      if (method === 'ls_config.GetPerformance') return perfPayload;
+      if (method === 'ls_config.GetDeviceInfo') {
+        if (failDeviceInfo) throw new Error('DXGI adapter query failed');
+        return {
+          devices: [
+            {
+              adapterModel: 'NVIDIA GeForce RTX 4050 Laptop GPU',
+              gpu_3dTotal: gpuTotalStr,
+              gpu_3dUsage: '12',
+              isEncodeActive: true,
+            },
+          ],
+        };
+      }
+      if (method === 'ls_rtmp.GetActiveStatistic') {
+        return { videoSendBitrate: 6000, videoSendFps: 60 };
+      }
+      if (method === 'ls_rtmp.IsStreamInProcess') {
+        return { isStreaming: true };
+      }
+      return {};
+    },
+  });
+
+  // 1. Offline before MediaSDK ready: zero IPC calls
+  const offlineStats = await handlers['mediasdk.getStats']();
+  assert.equal(offlineStats.ready, false);
+  assert.deepEqual(offlineStats.perf, {});
+  assert.equal(sdkCalls.length, 0);
+
+  // 2. Idle ready state (not streaming, no streamId): calls GetPerformance ONLY, zero GetDeviceInfo IPC
+  state.mediaSdkReady = true;
+  const idleStats = await handlers['mediasdk.getStats']();
+  assert.equal(idleStats.ready, true);
+  assert.equal(idleStats.isStreaming, false);
+  assert.equal(idleStats.perf.cpuRate, 31.2);
+  assert.equal(idleStats.perf.memRate, 62.8);
+  assert.equal(idleStats.perf.gpuRate, 0);
+  assert.equal(idleStats.perf.info.activeFps, 60);
+  assert.deepEqual(
+    sdkCalls.map((c) => c.method),
+    ['ls_config.GetPerformance']
+  );
+  assert.equal(monitorCalls.length, 0);
+
+  // 3. Active stream: queries GetDeviceInfo once and caches across polls within 5000ms
+  sdkCalls.length = 0;
+  state.activeStreamId = 'stream_live_1';
+  state.isStreaming = true;
+  const liveStats1 = await handlers['mediasdk.getStats']();
+  assert.equal(liveStats1.isStreaming, true);
+  assert.equal(liveStats1.perf.gpuRate, 44);
+  assert.equal(sdkCalls.filter((c) => c.method === 'ls_config.GetDeviceInfo').length, 1);
+  assert.equal(monitorCalls.length, 1);
+
+  fakeNow += 2000;
+  gpuTotalStr = '59';
+  const liveStatsCached = await handlers['mediasdk.getStats']();
+  assert.equal(liveStatsCached.perf.gpuRate, 44);
+  assert.equal(sdkCalls.filter((c) => c.method === 'ls_config.GetDeviceInfo').length, 1);
+
+  fakeNow += 2999; // 4999ms elapsed (< 5000ms)
+  const liveStatsStillCached = await handlers['mediasdk.getStats']();
+  assert.equal(liveStatsStillCached.perf.gpuRate, 44);
+  assert.equal(sdkCalls.filter((c) => c.method === 'ls_config.GetDeviceInfo').length, 1);
+
+  // 4. At >= 5000ms elapsed, refreshes GetDeviceInfo snapshot
+  fakeNow += 1; // 5000ms elapsed
+  const liveStatsRefreshed = await handlers['mediasdk.getStats']();
+  assert.equal(liveStatsRefreshed.perf.gpuRate, 59);
+  assert.equal(sdkCalls.filter((c) => c.method === 'ls_config.GetDeviceInfo').length, 2);
+
+  // 5. Graceful fallback to null/0 when GetDeviceInfo throws (and throttles error retries for 5000ms)
+  fakeNow += 5000;
+  failDeviceInfo = true;
+  const errStats = await handlers['mediasdk.getStats']();
+  assert.equal(errStats.perf.cpuRate, 31.2);
+  assert.equal(errStats.perf.gpuRate, 0);
+  assert.equal(sdkCalls.filter((c) => c.method === 'ls_config.GetDeviceInfo').length, 3);
+
+  fakeNow += 1000;
+  await handlers['mediasdk.getStats']();
+  assert.equal(sdkCalls.filter((c) => c.method === 'ls_config.GetDeviceInfo').length, 3);
+
+  // 6. Legacy mock perf object returned directly by GetPerformance remains backwards-compatible
+  perfPayload = { cpuRate: 22.5, memRate: 49, gpuRate: 71.5 };
+  const mockPerfStats = await handlers['mediasdk.getStats']();
+  assert.deepEqual(mockPerfStats.perf, { cpuRate: 22.5, memRate: 49, gpuRate: 71.5 });
+});
+
+test('cold-boot listSources({ includeCameras: false }) and browser_source runtime avoid eager camera or partition init', async () => {
+  const createSceneRpcHandlers = require('../app/rpc/scene.js');
+  const createBrowserSourceRuntime = require('../app/runtime/browser_source.js');
+
+  const sdkMethods = [];
+  const sceneHandlers = createSceneRpcHandlers({
+    state: { mediaServerPid: 22276 },
+    fs: { existsSync: () => false },
+    path,
+    initMediaSdk: async () => {},
+    enumerateMediaEncoders: async () => ({
+      audioEncoders: ['FDK_AAC'],
+      videoEncoders: ['H264_NVENC_EX'],
+    }),
+    filterEnumeratedAppAudios,
+    mergeCaptureWindows,
+    sendEvent() {},
+    async callMediaSdk(method) {
+      sdkMethods.push(method);
+      return {};
+    },
+  });
+
+  const coldRes = await sceneHandlers['mediasdk.listSources']({ includeCameras: false });
+  assert.deepEqual(coldRes.cameras, []);
+  assert.equal(sdkMethods.includes('ls_camera.EnumInputs'), false);
+
+  sdkMethods.length = 0;
+  await sceneHandlers['mediasdk.listSources']({});
+  assert.equal(sdkMethods.includes('ls_camera.EnumInputs'), true);
+
+  // Browser partition session is untouched until createBrowserVisualLayer actually opens a Browser Source
+  const partitionCalls = [];
+  const browserRt = createBrowserSourceRuntime({
+    BROWSER_DEBUG_LOG_KEEP_BYTES: 32768,
+    BROWSER_DEBUG_LOG_MAX_BYTES: 65536,
+    BROWSER_PREVIEW_MIN_INTERVAL_MS: 200,
+    BROWSER_SOURCE_PARTITION: 'persist:browser-sources',
+    BrowserWindow: function UnusedWin() {
+      throw new Error('BrowserWindow must not be constructed while idle');
+    },
+    electron: {},
+    app: { getName: () => 'TikTok LIVE Studio' },
+    appDir: path.join(__dirname, '..', 'app'),
+    buildBrowserVisibilityOverrideScript,
+    buildVisualUniAttrFromLayer: () => ({}),
+    callMediaSdk: async () => ({}),
+    clampBrowserSourceDimensions,
+    deleteBrowserFrameFiles,
+    fs,
+    isAllowedBrowserNavigationUrl,
+    isShuttingDown: () => false,
+    isSolidOpaqueWhiteBgra,
+    normalizeConsoleMessageArgs,
+    path,
+    redactInlineUrls,
+    redactUrl,
+    sanitizeBrowserLayerId,
+    sanitizeBrowserUserAgent,
+    sendEvent() {},
+    serialize: (fn) => fn(),
+    session: {
+      fromPartition(name) {
+        partitionCalls.push(name);
+        return {};
+      },
+    },
+    state: { browserWindows: new Map() },
+    truncateDebugLogBuffer,
+    userDataDir: os.tmpdir(),
+    validateBrowserSourceUrl,
+    webFrameMain: {},
+  });
+  assert.equal(typeof browserRt.createBrowserVisualLayer, 'function');
+  assert.equal(partitionCalls.length, 0);
+});
+
+test('LIVE rejects layout changes, FPS increases and stale adaptive requests before SDK calls', async () => {
+  const calls = [];
+  const state = {activeStreamId:'live',canvasWidth:1080,canvasHeight:1920,canvasFps:30};
+  const rpc = require('../app/rpc/stream.js')({state,callMediaSdk:async (method,data)=>calls.push([method,data])});
+  const change = rpc['mediasdk.reconfigVideo'];
+  const base = {streamId:'live',width:1080,height:1920,fps:30};
+  for (const patch of [{width:720,height:1280},{fps:60},{streamId:'old'}]) {
+    await assert.rejects(change({...base,...patch}), /active canvas/);
+  }
+  assert.equal(calls.length,0);
+  await change(base);
+  assert.deepEqual(calls,[['ls_videoqualitymanager.ReconfigVideoOutput',{...base,reason:'perf',abrStrategy:'{}'}]]);
 });

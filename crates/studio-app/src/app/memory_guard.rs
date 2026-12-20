@@ -1,5 +1,57 @@
 //! Passive monitoring only. The preview scheduler and worker share the pressure signal.
-use std::path::PathBuf;
+
+// The existing memory worker samples this counter without querying the GPU.
+static UI_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREVIEW_IDLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) fn ui_tick(idle: bool) {
+    PREVIEW_IDLE.store(idle, std::sync::atomic::Ordering::Relaxed);
+    UI_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(any(windows, test))]
+fn idle_for_five_minutes(now: u32, last_input: u32) -> bool {
+    let elapsed = now.wrapping_sub(last_input);
+    // GetLastInputInfo can briefly be ahead of the current tick count.
+    (300_000..=i32::MAX as u32).contains(&elapsed)
+}
+
+#[test]
+fn desktop_idle_threshold_handles_clock_wrap() {
+    assert!(!idle_for_five_minutes(299999, 0));
+    assert!(idle_for_five_minutes(300000, 0));
+    assert!(idle_for_five_minutes(250000, u32::MAX - 50000));
+    assert!(!idle_for_five_minutes(2000, 2001));
+}
+
+#[cfg(windows)]
+pub(super) fn desktop_idle() -> bool {
+    #[repr(C)]
+    struct LastInput {
+        size: u32,
+        tick: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetLastInputInfo(input: *mut LastInput) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    let mut input = LastInput {
+        size: std::mem::size_of::<LastInput>() as u32,
+        tick: 0,
+    };
+    // SAFETY: the caller provides the full LASTINPUTINFO and reads only its time.
+    unsafe {
+        GetLastInputInfo(&mut input) != 0 && idle_for_five_minutes(GetTickCount(), input.tick)
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn desktop_idle() -> bool {
+    false
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -27,12 +79,21 @@ pub(super) struct MemoryGuard {
 }
 
 impl MemoryGuard {
-    pub(super) fn start(userdata_dir: PathBuf) -> Self {
-        #[cfg(not(windows))]
-        let _ = userdata_dir;
+    pub(super) fn start() -> Self {
         Self {
             #[cfg(windows)]
-            watch: monitor::Watch::start(userdata_dir),
+            watch: monitor::Watch::start(),
+        }
+    }
+
+    pub(super) fn sample_mib(&self) -> Option<(u64, u64, u64)> {
+        #[cfg(windows)]
+        {
+            *self.watch.latest.lock().ok()?
+        }
+        #[cfg(not(windows))]
+        {
+            None
         }
     }
 
@@ -61,9 +122,9 @@ fn classify(previous: Pressure, editor: u64, tree: u64, total: u64, available: u
         return Pressure::Critical;
     }
     let (editor_mib, tree_percent, system_low) = if previous != Pressure::Normal {
-        (1280, 20, low(15, 3072))
+        (330, 20, low(15, 3072))
     } else {
-        (1536, 25, low(10, 2048))
+        (400, 25, low(10, 2048))
     };
     let large_tree = total != 0 && tree >= total * tree_percent / 100;
     if editor >= editor_mib * MIB || large_tree || system_low {
@@ -98,6 +159,7 @@ fn collect_tree<T>(
         for &(pid, parent) in edges {
             if parent == tree[i].pid
                 && pid != root
+                && !tree.iter().any(|member| member.pid == pid)
                 && let Some(child) = open(pid, parent)
                 && (tree[i].created..=cutoff).contains(&child.created)
             {
@@ -110,15 +172,14 @@ fn collect_tree<T>(
 
 #[cfg(windows)]
 mod monitor {
-    use super::{Member, PathBuf, Pressure, classify, collect_tree};
+    use super::{Member, Pressure, classify, collect_tree};
     use std::ffi::{CStr, c_char};
     use std::fmt::Write as _;
-    use std::io::Write as _;
-    use std::path::Path;
+
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::{Arc, Mutex, Weak, mpsc};
-    use std::time::{Duration, Instant, SystemTime};
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, SetLastError};
     use windows::Win32::System::Threading::{
         GetProcessHandleCount, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -126,18 +187,19 @@ mod monitor {
     use windows::core::Owned;
 
     const INTERVAL: Duration = Duration::from_secs(5);
-    const LOG_INTERVAL: Duration = Duration::from_secs(60);
+    const LOG_INTERVAL: Duration = Duration::from_secs(600);
     const LOG_LIMIT: usize = 256 * 1024;
 
     pub(super) struct Watch {
         level: AtomicU8,
+        pub(super) latest: Mutex<Option<(u64, u64, u64)>>,
         // The last guard disconnects recv_timeout immediately. Never join on the UI
         // thread: a driver counter or a write may still be completing in the worker.
         _lifetime: mpsc::Sender<()>,
     }
 
     impl Watch {
-        pub(super) fn start(dir: PathBuf) -> Arc<Self> {
+        pub(super) fn start() -> Arc<Self> {
             static CURRENT: Mutex<Weak<Watch>> = Mutex::new(Weak::new());
             let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(watch) = current.upgrade() {
@@ -145,6 +207,7 @@ mod monitor {
             }
             let (tx, rx) = mpsc::channel();
             let watch = Arc::new(Self {
+                latest: Mutex::new(None),
                 level: AtomicU8::new(Pressure::Normal as u8),
                 _lifetime: tx,
             });
@@ -152,7 +215,7 @@ mod monitor {
             let weak = current.clone();
             let _ = std::thread::Builder::new()
                 .name("ttl-memory-guard".into())
-                .spawn(move || run(dir, weak, rx));
+                .spawn(move || run(weak, rx));
             watch
         }
 
@@ -165,10 +228,12 @@ mod monitor {
         }
     }
 
-    fn run(dir: PathBuf, watch: Weak<Watch>, stop: mpsc::Receiver<()>) {
+    fn run(watch: Weak<Watch>, stop: mpsc::Receiver<()>) {
         crate::win_preview::set_current_thread_below_normal();
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("memory.log");
+
+        let mut last_detail = Instant::now();
+        let mut last_heartbeat = Instant::now();
+        let mut last_ticks = 0;
         let mut last_log = None;
         let mut previous = Pressure::Normal;
         let mut previous_count = 0;
@@ -178,7 +243,20 @@ mod monitor {
         let mut gpu = GpuQuery::open();
         while watch.strong_count() != 0 {
             let start = Instant::now();
+            if last_heartbeat.elapsed() >= Duration::from_secs(30) {
+                let ticks = super::UI_TICKS.load(Ordering::Relaxed);
+                studio_core::diagnostic_log::heartbeat(
+                    start.duration_since(last_heartbeat).as_secs(),
+                    ticks.wrapping_sub(last_ticks),
+                    super::PREVIEW_IDLE.load(Ordering::Relaxed),
+                );
+                last_ticks = ticks;
+                last_heartbeat = start;
+            }
+            use studio_core::diagnostic_log::{Phase, guard_phase};
+            guard_phase(Phase::Snapshot);
             let cutoff = snapshot(&mut edges);
+            guard_phase(Phase::Processes);
             collect_tree(&mut tree, std::process::id(), cutoff, &edges, process);
             let mut ram = MemoryStatus {
                 length: size_of::<MemoryStatus>() as u32,
@@ -193,6 +271,12 @@ mod monitor {
             let level = classify(previous, editor, private, ram.total, ram.available);
             if let Some(owner) = watch.upgrade() {
                 owner.level.store(level as u8, Ordering::Relaxed);
+                if let Ok(mut slot) = owner.latest.lock() {
+                    *slot = (ram.total != 0
+                        && !tree.is_empty()
+                        && tree.iter().all(|p| p.data.private.is_some()))
+                    .then_some((editor >> 20, private >> 20, ram.available >> 20));
+                }
             } else {
                 break;
             }
@@ -204,14 +288,38 @@ mod monitor {
                 && watch.strong_count() != 0
             {
                 if let Some(query) = &mut gpu {
+                    guard_phase(Phase::Gpu);
                     query.sample(&mut tree);
                 }
-                log_sample(&path, &mut text, level, &ram, private, &tree);
+                guard_phase(Phase::MemoryLog);
+                log_sample(&mut text, level, &ram, private, &tree);
                 last_log = Some(start);
+            }
+            if start.duration_since(last_detail) >= Duration::from_secs(20) {
+                guard_phase(Phase::MemoryLog);
+                text.clear();
+                let _ = write!(
+                    text,
+                    "processes={} pid:cpu_total_ms:private_mib:handles",
+                    tree.len()
+                );
+                for p in tree.iter().take(32) {
+                    let _ = write!(
+                        text,
+                        " {}:{}:{}:{}",
+                        p.pid,
+                        p.data.cpu_ms,
+                        Metric(p.data.private.map(|v| v >> 20)),
+                        Metric(p.data.handles)
+                    );
+                }
+                studio_core::diagnostic_log::memory_sample(&text);
+                last_detail = start;
             }
             previous = level;
             previous_count = tree.len();
             tree.clear(); // Close process handles before sleeping.
+            guard_phase(Phase::Waiting);
             let delay = INTERVAL.saturating_sub(start.elapsed());
             if !matches!(
                 stop.recv_timeout(delay),
@@ -316,6 +424,7 @@ mod monitor {
     struct Usage {
         // Keep the PID pinned through the PDH query, not between samples.
         _handle: Owned<HANDLE>,
+        cpu_ms: u64,
         private: Option<u64>,
         working_set: Option<u64>,
         handles: Option<u64>,
@@ -348,6 +457,7 @@ mod monitor {
                 created: ticks(created),
                 data: Usage {
                     _handle: h,
+                    cpu_ms: ticks(kernel).saturating_add(ticks(user)) / 10000,
                     private: measured.then_some(mem.private as u64),
                     working_set: measured.then_some(mem.working_set as u64),
                     handles: counted.then_some(u64::from(handles)),
@@ -473,6 +583,8 @@ mod monitor {
                     }
                 }
             }
+            // PDH counter arrays can exceed 100 KB and are only sampled once per LOG_INTERVAL.
+            self.buffer = Vec::new();
         }
     }
 
@@ -488,23 +600,18 @@ mod monitor {
     }
 
     fn log_sample(
-        path: &Path,
         text: &mut String,
         level: Pressure,
         ram: &MemoryStatus,
         private: u64,
         tree: &[Member<Usage>],
     ) {
-        let time = SystemTime::UNIX_EPOCH
-            .elapsed()
-            .unwrap_or_default()
-            .as_secs();
         let resident: u64 = tree.iter().filter_map(|p| p.data.working_set).sum();
         let measured = tree.iter().filter(|p| p.data.private.is_some()).count();
         text.clear();
         let _ = writeln!(
             text,
-            "{time} pressure={level:?} editor_pid={} measured={measured}/{} tree_private_bytes={private} tree_working_set_sum_bytes={resident} physical_available_bytes={} physical_total_bytes={}",
+            "pressure={level:?} editor_pid={} measured={measured}/{} tree_private_bytes={private} tree_working_set_sum_bytes={resident} physical_available_bytes={} physical_total_bytes={}",
             std::process::id(),
             tree.len(),
             Metric((ram.total != 0).then_some(ram.available)),
@@ -530,15 +637,10 @@ mod monitor {
                 break;
             }
         }
-        let full = std::fs::metadata(path).is_ok_and(|m| m.len() > (LOG_LIMIT - text.len()) as u64);
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(!full)
-            .truncate(full)
-            .open(path)
-        {
-            let _ = file.write_all(text.as_bytes());
+        studio_core::diagnostic_log::memory_sample(text);
+        text.clear();
+        if text.capacity() > 16 * 1024 {
+            text.shrink_to(16 * 1024);
         }
     }
 }
@@ -558,9 +660,9 @@ mod tests {
         let sample = |last, editor: u64, tree: u64| {
             classify(last, editor * MIB, tree * MIB, 16384 * MIB, 8192 * MIB)
         };
-        assert_eq!(sample(Normal, 1536, 1536), High);
-        assert_eq!(sample(High, 1400, 1400), High);
-        assert_eq!(sample(High, 1279, 1279), Normal);
+        assert_eq!(sample(Normal, 400, 400), High);
+        assert_eq!(sample(High, 380, 380), High);
+        assert_eq!(sample(High, 329, 329), Normal);
         assert_eq!(sample(Normal, 100, 4096), High);
         assert_eq!(sample(High, 100, 3300), High);
         assert_eq!(sample(High, 100, 3200), Normal);
@@ -604,5 +706,21 @@ mod tests {
             Some(23)
         );
         assert_eq!(gpu_pid("pid_23x_luid_0"), None);
+    }
+
+    #[test]
+    fn collect_tree_ignores_duplicate_or_cyclic_pids_with_equal_timestamps() {
+        let edges = [(3, 2), (4, 3), (3, 4), (4, 3)];
+        let mut tree = Vec::new();
+        collect_tree(&mut tree, 2, 100, &edges, |pid, parent| {
+            Some(Member {
+                pid,
+                parent,
+                created: 10,
+                data: 1_u64,
+            })
+        });
+        let pids: Vec<u32> = tree.iter().map(|p| p.pid).collect();
+        assert_eq!(pids, [2, 3, 4]);
     }
 }

@@ -67,13 +67,18 @@ pub fn render_color_source_png(
     std::fs::create_dir_all(gen_dir).map_err(|e| format!("Failed to create generated dir: {e}"))?;
     let w = width.clamp(16, 1920);
     let h = height.clamp(16, 1920);
-    // Use compact 64x64 texture for pure solid color unless small; aspect/transform scales cleanly in GPU.
-    let tex_w = w.clamp(16, 128);
-    let tex_h = h.clamp(16, 128);
-    let img = RgbaImage::from_pixel(tex_w, tex_h, Rgba(rgba));
+    // MediaSDK scales the decoded pixels using the declared source dimensions.
+    let img = RgbaImage::from_pixel(w, h, Rgba(rgba));
     let out = gen_dir.join(format!("color_{}.png", sanitize_id(layer_id)));
-    img.save(&out)
-        .map_err(|e| format!("Failed to save color source PNG: {e}"))?;
+    let tmp = out.with_extension(format!("{}.tmp.png", std::process::id()));
+    let result = img
+        .save(&tmp)
+        .map_err(|e| e.to_string())
+        .and_then(|_| std::fs::rename(&tmp, &out).map_err(|e| e.to_string()));
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("Failed to save color source PNG: {err}"));
+    }
     Ok((out, w, h))
 }
 
@@ -233,13 +238,13 @@ fn draw_rounded_body(
     y: i32,
     w: i32,
     h: i32,
-    radius: f32,
+    radius: [f32; 4],
     border_px: f32,
     fill_rgba: [u8; 4],
     border_rgba: [u8; 4],
     bg_image: Option<&RgbaImage>,
 ) {
-    let r = radius.clamp(0.0, (h as f32 * 0.5) - 1.0);
+    let radii = radius.map(|r| r.clamp(0., h as f32 * 0.5 - 1.));
     let resized_bg = bg_image.map(|src| {
         // Cover-crop background image so any aspect ratio fills the alert card cleanly without distortion
         let sw = src.width().max(1) as f32;
@@ -264,6 +269,14 @@ fn draw_rounded_body(
 
     for py in y..(y + h) {
         for px in x..(x + w) {
+            let right = px - x >= w / 2;
+            let bottom = py - y >= h / 2;
+            let r = radii[match (right, bottom) {
+                (false, false) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+                (false, true) => 3,
+            }];
             let d = rounded_box_sdf(
                 px as f32 + 0.5,
                 py as f32 + 0.5,
@@ -401,7 +414,110 @@ fn draw_heart_icon(img: &mut RgbaImage, cx: f32, cy: f32, r: f32) {
     );
 }
 
-/// Renders a Follow / Gift / Share alert card PNG matching the Live Feed tactical card design.
+/// Encodes an `RgbaImage` into a `data:image/png;base64,...` data URL for Web CSS rendering.
+pub fn encode_rgba_png_data_url(img: &RgbaImage) -> Option<String> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut cursor, image::ImageFormat::Png).ok()?;
+    let b64 = crate::obs_model::encode_base64_bytes(&cursor.into_inner());
+    Some(format!("data:image/png;base64,{b64}"))
+}
+
+struct CircularAvatarSpec<'a> {
+    x: i32,
+    y: i32,
+    size: i32,
+    avatar: Option<&'a RgbaImage>,
+    username: &'a str,
+    disc_rgba: [u8; 4],
+    monogram_rgba: [u8; 4],
+    ring_rgba: [u8; 4],
+}
+
+fn draw_circular_avatar(img: &mut RgbaImage, spec: &CircularAvatarSpec<'_>) {
+    let av_x = spec.x;
+    let av_y = spec.y;
+    let av_sz = spec.size;
+    let av_cx = av_x as f32 + av_sz as f32 * 0.5;
+    let av_cy = av_y as f32 + av_sz as f32 * 0.5;
+    let av_r = av_sz as f32 * 0.5;
+
+    if let Some(av) = spec.avatar {
+        let resized = image::imageops::resize(
+            av,
+            av_sz.max(1) as u32,
+            av_sz.max(1) as u32,
+            image::imageops::FilterType::CatmullRom,
+        );
+        for py in 0..av_sz {
+            for px in 0..av_sz {
+                let dx = (av_x + px) as f32 + 0.5 - av_cx;
+                let dy = (av_y + py) as f32 + 0.5 - av_cy;
+                let cov = (av_r - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let mut p = resized.get_pixel(px as u32, py as u32).0;
+                    p[3] = ((p[3] as f32) * cov).round() as u8;
+                    blend_rgba(img, av_x + px, av_y + py, p);
+                }
+            }
+        }
+    } else {
+        for py in 0..av_sz {
+            for px in 0..av_sz {
+                let dx = (av_x + px) as f32 + 0.5 - av_cx;
+                let dy = (av_y + py) as f32 + 0.5 - av_cy;
+                let cov = (av_r - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let mut dc = spec.disc_rgba;
+                    dc[3] = ((dc[3] as f32) * cov).round() as u8;
+                    blend_rgba(img, av_x + px, av_y + py, dc);
+                }
+            }
+        }
+        let monogram: String = spec
+            .username
+            .chars()
+            .find(|c| c.is_ascii_alphanumeric())
+            .or_else(|| spec.username.chars().find(|c| c.is_alphanumeric()))
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "U".to_string());
+        #[cfg(target_os = "windows")]
+        win32_text::draw_text_onto(
+            img,
+            &monogram,
+            "Segoe UI",
+            (av_sz * 32 / 76).max(20),
+            true,
+            spec.monogram_rgba,
+            av_x,
+            av_y,
+            av_sz,
+            av_sz,
+            true,
+        );
+        #[cfg(not(target_os = "windows"))]
+        let _ = (monogram, spec.monogram_rgba);
+    }
+
+    if spec.ring_rgba[3] > 0 {
+        for py in (av_y - 3)..=(av_y + av_sz + 3) {
+            for px in (av_x - 3)..=(av_x + av_sz + 3) {
+                let dist = (px as f32 + 0.5 - av_cx).hypot(py as f32 + 0.5 - av_cy);
+                let ring_d = (dist - (av_r - 1.25)).abs();
+                let cov = (1.75 - ring_d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let mut rc = spec.ring_rgba;
+                    rc[3] = ((rc[3] as f32) * cov).round() as u8;
+                    blend_rgba(img, px, py, rc);
+                }
+            }
+        }
+    }
+}
+
+/// Renders a Follow / Gift / Share alert card PNG.
+/// When custom CSS disables tactical RPG chrome (`!corner_bars && !avatar_brackets && inner_border.is_none()`),
+/// renders a clean, unlocked modern card respecting `card_bg` (including transparent), `card_text`,
+/// `corner_radius`, `border_width`, event accent stripe/border, `bg_image`, and `bg_override_rgba`.
 pub fn render_alert_box_png(
     out_path: &Path,
     spec: &AlertCardSpec<'_>,
@@ -433,14 +549,33 @@ pub fn render_alert_box_png(
     let body_bg = spec.bg_override_rgba.unwrap_or(theme.card_bg);
     let body_fg = theme.card_text;
     let inner_gold_opt = theme.inner_border;
-    let radius_2x = (theme.corner_radius as f32) * 2.0;
+    let radius_2x = theme.corner_radius.map(|v| v as f32 * 2.);
     let border_2x = (theme.border_width * 2.0).clamp(0.0, 14.0);
+    let unlocked_modern =
+        !theme.corner_bars && !theme.avatar_brackets && theme.inner_border.is_none();
 
     // Full-card custom image mode: replaces the entire tactical frame/ribbon with the user's
     // imported PNG/JPG/WEBP/GIF artwork and renders only clean dynamic placeholders on top
     // (circular profile avatar, uppercase username + event tag, and alert message text).
     if let Some(bg_src) = spec.bg_image {
-        let tint_rgba = spec.bg_override_rgba.unwrap_or([0, 0, 0, 0]);
+        let tint_rgba =
+            spec.bg_override_rgba
+                .unwrap_or(if unlocked_modern && theme.card_bg[3] < 240 {
+                    theme.card_bg
+                } else {
+                    [0, 0, 0, 0]
+                });
+        let img_border_px = if unlocked_modern { border_2x } else { 0.0 };
+        let img_border_col = if unlocked_modern && border_2x > 0.05 {
+            [
+                pal.frame_outer[0],
+                pal.frame_outer[1],
+                pal.frame_outer[2],
+                220,
+            ]
+        } else {
+            [0, 0, 0, 0]
+        };
         draw_rounded_body(
             &mut img,
             0,
@@ -448,9 +583,9 @@ pub fn render_alert_box_png(
             w as i32,
             h as i32,
             radius_2x,
-            0.0,
+            img_border_px,
             tint_rgba,
-            [0, 0, 0, 0],
+            img_border_col,
             Some(bg_src),
         );
 
@@ -622,6 +757,241 @@ pub fn render_alert_box_png(
         return Ok((w, h));
     }
 
+    // Clean unlocked modern card mode for Custom CSS themes without tactical RPG chrome.
+    if unlocked_modern {
+        let card_x = 12_i32;
+        let card_y = 10_i32;
+        let card_w = (w as i32) - 24;
+        let card_h = (h as i32) - 20;
+        let accent = pal.frame_outer;
+        let border_col = if border_2x > 0.05 {
+            [accent[0], accent[1], accent[2], 215]
+        } else {
+            [0, 0, 0, 0]
+        };
+        draw_rounded_body(
+            &mut img, card_x, card_y, card_w, card_h, radius_2x, border_2x, body_bg, border_col,
+            None,
+        );
+
+        // Clean left accent stripe clipped inside the rounded card SDF when border_width > 0.
+        if border_2x > 0.05 {
+            let stripe_w = (border_2x.round() as i32 + 3).clamp(5, 10);
+            let r_clamped = radius_2x.map(|r| r.clamp(0.0, (card_h as f32 * 0.5) - 1.0));
+            for py in card_y..(card_y + card_h) {
+                for px in card_x..(card_x + stripe_w) {
+                    let d = rounded_box_sdf(
+                        px as f32 + 0.5,
+                        py as f32 + 0.5,
+                        card_x as f32,
+                        card_y as f32,
+                        card_w as f32,
+                        card_h as f32,
+                        r_clamped[if py - card_y < card_h / 2 { 0 } else { 3 }],
+                    );
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        blend_rgba(
+                            &mut img,
+                            px,
+                            py,
+                            [accent[0], accent[1], accent[2], (255.0 * cov).round() as u8],
+                        );
+                    }
+                }
+            }
+        }
+
+        let bg_lum = 0.2126 * (body_bg[0] as f32)
+            + 0.7152 * (body_bg[1] as f32)
+            + 0.0722 * (body_bg[2] as f32);
+        let is_light_surface = body_bg[3] >= 128 && bg_lum > 165.0;
+        let effective_fg = if body_bg[3] >= 128
+            && body_fg == default_theme.card_text
+            && is_light_surface != spec.light_card
+        {
+            if is_light_surface {
+                [24, 30, 40, 255]
+            } else {
+                [241, 245, 249, 255]
+            }
+        } else {
+            body_fg
+        };
+
+        let av_sz = 76_i32;
+        let av_x = card_x + 22;
+        let av_y = card_y + (card_h - av_sz) / 2;
+        let (disc_rgba, mono_rgba) = if is_light_surface {
+            (
+                [accent[0], accent[1], accent[2], 38],
+                [
+                    (accent[0] as u16 * 3 / 4) as u8,
+                    (accent[1] as u16 * 3 / 4) as u8,
+                    (accent[2] as u16 * 3 / 4) as u8,
+                    255,
+                ],
+            )
+        } else {
+            (
+                [pal.avatar_bg[0], pal.avatar_bg[1], pal.avatar_bg[2], 235],
+                [pal.avatar_fg[0], pal.avatar_fg[1], pal.avatar_fg[2], 255],
+            )
+        };
+        draw_circular_avatar(
+            &mut img,
+            &CircularAvatarSpec {
+                x: av_x,
+                y: av_y,
+                size: av_sz,
+                avatar: spec.avatar,
+                username: spec.username,
+                disc_rgba,
+                monogram_rgba: mono_rgba,
+                ring_rgba: [accent[0], accent[1], accent[2], 235],
+            },
+        );
+
+        let badge_label = match spec.kind {
+            AlertKind::Follow => "NEW FOLLOWER".to_string(),
+            AlertKind::Gift => {
+                if spec.diamonds > 0 {
+                    format!("GIFT x{} • {}", spec.count.max(1), spec.diamonds)
+                } else {
+                    format!("GIFT x{}", spec.count.max(1))
+                }
+            }
+            AlertKind::Share => "SHARED LIVE".to_string(),
+        };
+        let display_name: String = spec.username.trim().chars().take(24).collect();
+        let display_name = if display_name.is_empty() {
+            "Viewer".to_string()
+        } else {
+            display_name
+        };
+
+        let text_x = av_x + av_sz + 20;
+        let text_w = (card_x + card_w - text_x - 20).max(120);
+        let pill_w = ((badge_label.chars().count() as i32) * 10 + 22).clamp(96, text_w);
+        draw_rounded_body(
+            &mut img,
+            text_x,
+            card_y + 14,
+            pill_w,
+            24,
+            [6.0; 4],
+            0.0,
+            [
+                accent[0],
+                accent[1],
+                accent[2],
+                if is_light_surface { 34 } else { 48 },
+            ],
+            [0, 0, 0, 0],
+            None,
+        );
+
+        let accent_lum =
+            0.2126 * (accent[0] as f32) + 0.7152 * (accent[1] as f32) + 0.0722 * (accent[2] as f32);
+        let badge_fg = if is_light_surface && accent_lum > 155.0 {
+            [
+                (accent[0] as u16 * 3 / 5) as u8,
+                (accent[1] as u16 * 3 / 5) as u8,
+                (accent[2] as u16 * 3 / 5) as u8,
+                255,
+            ]
+        } else {
+            [accent[0], accent[1], accent[2], 255]
+        };
+        let needs_shadow = body_bg[3] < 110;
+        let body_font_px = (theme.font_size * 1.95).round().clamp(17.0, 32.0) as i32;
+        let sub_fg = [
+            effective_fg[0],
+            effective_fg[1],
+            effective_fg[2],
+            effective_fg[3].min(226),
+        ];
+
+        #[cfg(target_os = "windows")]
+        {
+            win32_text::draw_text_onto(
+                &mut img,
+                &badge_label,
+                "Segoe UI",
+                15,
+                true,
+                badge_fg,
+                text_x,
+                card_y + 14,
+                pill_w,
+                24,
+                true,
+            );
+            if needs_shadow {
+                win32_text::draw_text_onto(
+                    &mut img,
+                    &display_name,
+                    "Segoe UI",
+                    25,
+                    true,
+                    [0, 0, 0, 195],
+                    text_x + 2,
+                    card_y + 42 + 2,
+                    text_w,
+                    34,
+                    false,
+                );
+            }
+            win32_text::draw_text_onto(
+                &mut img,
+                &display_name,
+                "Segoe UI",
+                25,
+                true,
+                effective_fg,
+                text_x,
+                card_y + 42,
+                text_w,
+                34,
+                false,
+            );
+            if needs_shadow {
+                win32_text::draw_text_onto(
+                    &mut img,
+                    spec.body_text,
+                    "Segoe UI",
+                    body_font_px,
+                    false,
+                    [0, 0, 0, 195],
+                    text_x + 2,
+                    card_y + 76 + 2,
+                    text_w,
+                    42,
+                    false,
+                );
+            }
+            win32_text::draw_text_onto(
+                &mut img,
+                spec.body_text,
+                "Segoe UI",
+                body_font_px,
+                false,
+                sub_fg,
+                text_x,
+                card_y + 76,
+                text_w,
+                42,
+                false,
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (display_name, badge_fg, needs_shadow, body_font_px, sub_fg);
+
+        img.save(out_path)
+            .map_err(|e| format!("Failed to save Alert Box PNG: {e}"))?;
+        return Ok((w, h));
+    }
+
     // 1. Left tactical avatar frame (64x64) with optional 4 L-shaped corner brackets + gold bezel
     let av_x = 18_i32;
     let av_y = 32_i32;
@@ -733,7 +1103,7 @@ pub fn render_alert_box_png(
         spec.bg_image,
     );
 
-    if theme.corner_bars && radius_2x < 2.0 {
+    if theme.corner_bars && radius_2x.iter().all(|&r| r < 2.) {
         let corner_bar_w = ((body_w as f32) * 0.14).clamp(36.0, 64.0) as i32;
         let dark_col = [
             pal.frame_corner_dark[0],
@@ -957,7 +1327,74 @@ pub(crate) fn wish_dimensions(count: usize, horizontal: bool) -> (u32, u32) {
     }
 }
 
-/// Transparent gift bar. The action remains readable over bright games.
+/// Card look of the Viewer Wishes bar. Colors are straight (non-premultiplied) RGBA.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WishStyle {
+    pub card: [u8; 4],
+    pub active: [u8; 4],
+    pub border: [u8; 4],
+    pub accent: [u8; 4],
+    pub radius: f32,
+    pub border_px: f32,
+}
+
+impl Default for WishStyle {
+    fn default() -> Self {
+        Self {
+            card: [24, 10, 14, 176],
+            active: [6, 143, 83, 205],
+            border: [255, 255, 255, 46],
+            accent: [106, 245, 226, 255],
+            radius: 18.0,
+            border_px: 1.5,
+        }
+    }
+}
+
+impl WishStyle {
+    /// Optional overrides from the layer payload, e.g.
+    /// `"wishStyle": {"card":[24,10,14,176],"active":[6,143,83,205],"border":[255,255,255,46],
+    /// "accent":[106,245,226,255],"radius":18,"borderPx":1.5}`. Invalid fields keep defaults.
+    pub fn from_payload(payload: &serde_json::Value) -> Self {
+        let mut style = Self::default();
+        let Some(obj) = payload.get("wishStyle").and_then(|v| v.as_object()) else {
+            return style;
+        };
+        let rgba = |key: &str| -> Option<[u8; 4]> {
+            let arr = obj.get(key)?.as_array()?;
+            if arr.len() != 4 {
+                return None;
+            }
+            let mut out = [0u8; 4];
+            for (dst, v) in out.iter_mut().zip(arr) {
+                *dst = v.as_u64().filter(|n| *n <= 255)? as u8;
+            }
+            Some(out)
+        };
+        if let Some(c) = rgba("card") {
+            style.card = c;
+        }
+        if let Some(c) = rgba("active") {
+            style.active = c;
+        }
+        if let Some(c) = rgba("border") {
+            style.border = c;
+        }
+        if let Some(c) = rgba("accent") {
+            style.accent = c;
+        }
+        if let Some(r) = obj.get("radius").and_then(|v| v.as_f64()) {
+            style.radius = (r as f32).clamp(0.0, 36.0);
+        }
+        if let Some(b) = obj.get("borderPx").and_then(|v| v.as_f64()) {
+            style.border_px = (b as f32).clamp(0.0, 6.0);
+        }
+        style
+    }
+}
+
+/// Transparent gift bar with the default card style.
+#[cfg(test)]
 pub fn render_wishes(
     path: &Path,
     rows: &[crate::obs_model::ViewerWish],
@@ -965,6 +1402,27 @@ pub fn render_wishes(
     labels: &[&str; 6],
     icons: &[Option<&RgbaImage>],
     horizontal: bool,
+) -> Result<(), String> {
+    render_wishes_styled(
+        path,
+        rows,
+        points,
+        labels,
+        icons,
+        horizontal,
+        &WishStyle::default(),
+    )
+}
+
+/// Transparent gift bar. The action remains readable over bright games.
+pub fn render_wishes_styled(
+    path: &Path,
+    rows: &[crate::obs_model::ViewerWish],
+    points: &[u64; 6],
+    labels: &[&str; 6],
+    icons: &[Option<&RgbaImage>],
+    horizontal: bool,
+    style: &WishStyle,
 ) -> Result<(), String> {
     let (w, h) = wish_dimensions(rows.len(), horizontal);
     let mut img = RgbaImage::new(w, h);
@@ -976,17 +1434,17 @@ pub fn render_wishes(
             (0, (i * 80) as i32)
         };
         let active = high > 0 && points[i] == high;
-        fill_rect(
+        draw_rounded_body(
             &mut img,
             x,
             y + 4,
             if horizontal { 250 } else { 640 },
             if horizontal { 128 } else { 72 },
-            if active {
-                [6, 143, 83, 190]
-            } else {
-                [12, 15, 22, 148]
-            },
+            [style.radius; 4],
+            style.border_px,
+            if active { style.active } else { style.card },
+            style.border,
+            None,
         );
         let local = if row.icon.trim().is_empty() {
             None
@@ -1032,7 +1490,7 @@ pub fn render_wishes(
                         "Segoe UI",
                         20,
                         true,
-                        [106, 245, 226, 255],
+                        style.accent,
                         x + 4,
                         8,
                         if points[i] == 0 { 242 } else { 145 },
@@ -1078,7 +1536,7 @@ pub fn render_wishes(
                     "Segoe UI",
                     20,
                     true,
-                    [106, 245, 226, 255],
+                    style.accent,
                     left,
                     y + 5,
                     500,
@@ -1699,6 +2157,28 @@ mod win32_text {
 mod tests {
     use super::*;
 
+    #[test]
+    fn wish_style_reads_valid_payload_fields_and_ignores_invalid_ones() {
+        assert_eq!(
+            WishStyle::from_payload(&serde_json::json!({})),
+            WishStyle::default()
+        );
+        let style = WishStyle::from_payload(&serde_json::json!({
+            "wishStyle": {
+                "card": [1, 2, 3, 4],
+                "active": [1, 2, 3],
+                "border": [0, 0, 0, 300],
+                "radius": 99,
+                "borderPx": 2
+            }
+        }));
+        assert_eq!(style.card, [1, 2, 3, 4]);
+        assert_eq!(style.active, WishStyle::default().active);
+        assert_eq!(style.border, WishStyle::default().border);
+        assert_eq!(style.radius, 36.0);
+        assert_eq!(style.border_px, 2.0);
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn wishes_hide_empty_counts_and_show_received_gifts_in_both_layouts() {
@@ -1748,6 +2228,20 @@ mod tests {
         assert_eq!((cw, ch), (640, 360));
         assert!(color_path.is_file());
         let decoded_color = image::open(&color_path).expect("open color").to_rgba8();
+        assert_eq!(decoded_color.dimensions(), (cw, ch));
+        assert_eq!(
+            decoded_color.get_pixel(cw - 1, ch - 1).0,
+            [225, 29, 72, 255]
+        );
+        render_color_source_png(&tmp, "col_1", [1, 2, 3, 90], 640, 360).unwrap();
+        assert_eq!(
+            image::open(&color_path)
+                .unwrap()
+                .to_rgba8()
+                .get_pixel(639, 359)
+                .0,
+            [1, 2, 3, 90]
+        );
         assert_eq!(decoded_color.get_pixel(0, 0).0, [225, 29, 72, 255]);
 
         let (text_path, tw, th) = render_text_gdi_png(
@@ -1829,6 +2323,93 @@ mod tests {
         render_transparent_alert_png(&empty_path).expect("render empty alert");
         let decoded_empty = image::open(&empty_path).expect("open empty").to_rgba8();
         assert!(decoded_empty.pixels().all(|p| p.0[3] == 0));
+
+        // Unlocked modern card mode: cream background + emerald follow accent, zero tactical ribbon/gold chrome
+        let mut cream_theme = crate::obs_model::CompiledFeedTheme::default_for(false);
+        cream_theme.card_bg = [250, 248, 242, 245];
+        cream_theme.corner_radius = [6; 4];
+        cream_theme.border_width = 1.5;
+        cream_theme.corner_bars = false;
+        cream_theme.avatar_brackets = false;
+        cream_theme.inner_border = None;
+        cream_theme.follow = crate::obs_model::FeedEventColors::from_accent([16, 185, 129]);
+        let unlocked_cream_path = tmp.join("alert_unlocked_cream.png");
+        render_alert_box_png(
+            &unlocked_cream_path,
+            &AlertCardSpec {
+                kind: AlertKind::Follow,
+                username: "ZallGaming",
+                body_text: "New follower! Followed your channel",
+                count: 1,
+                diamonds: 0,
+                light_card: false,
+                avatar: None,
+                theme: Some(&cream_theme),
+                bg_override_rgba: None,
+                bg_image: None,
+            },
+        )
+        .expect("render unlocked cream card");
+        let cream_img = image::open(&unlocked_cream_path)
+            .expect("open cream card")
+            .to_rgba8();
+        assert_eq!(cream_img.get_pixel(0, 0).0[3], 0);
+        // Right interior of the card must be cream (~250, 248, 242), NOT dark RPG [20, 24, 33]
+        let bg_px = cream_img.get_pixel(710, 40).0;
+        assert!(
+            bg_px[0] > 235 && bg_px[1] > 230 && bg_px[2] > 220 && bg_px[3] > 220,
+            "expected cream card background, got {bg_px:?}"
+        );
+        // Left accent stripe must be emerald (#10B981)
+        let stripe_px = cream_img.get_pixel(15, 74).0;
+        assert!(
+            stripe_px[1] > 150 && stripe_px[1] > stripe_px[0] + 80 && stripe_px[3] > 200,
+            "expected emerald left accent stripe, got {stripe_px:?}"
+        );
+
+        // Unlocked transparent card (`--card-bg: transparent; --border-width: 0`) stays truly transparent
+        let mut trans_theme = cream_theme;
+        trans_theme.card_bg = [0, 0, 0, 0];
+        trans_theme.border_width = 0.0;
+        let unlocked_trans_path = tmp.join("alert_unlocked_transparent.png");
+        render_alert_box_png(
+            &unlocked_trans_path,
+            &AlertCardSpec {
+                kind: AlertKind::Share,
+                username: "TransparentHost",
+                body_text: "Shared the LIVE stream!",
+                count: 1,
+                diamonds: 0,
+                light_card: false,
+                avatar: None,
+                theme: Some(&trans_theme),
+                bg_override_rgba: None,
+                bg_image: None,
+            },
+        )
+        .expect("render unlocked transparent card");
+        let trans_img = image::open(&unlocked_trans_path)
+            .expect("open transparent card")
+            .to_rgba8();
+        assert_eq!(
+            trans_img.get_pixel(710, 40).0[3],
+            0,
+            "transparent card interior outside text/avatar must keep alpha == 0"
+        );
+        assert!(
+            trans_img.pixels().filter(|p| p.0[3] > 180).count() > 400,
+            "expected avatar and text pixels on transparent card"
+        );
+
+        let tiny = RgbaImage::from_pixel(4, 4, Rgba([16, 185, 129, 255]));
+        let url = encode_rgba_png_data_url(&tiny).expect("png data url");
+        assert!(url.starts_with("data:image/png;base64,"));
+        let raw_png = crate::obs_model::decode_base64_bytes(&url).expect("decode png data url");
+        let roundtrip = image::load_from_memory(&raw_png)
+            .expect("decode png")
+            .to_rgba8();
+        assert_eq!(roundtrip.dimensions(), (4, 4));
+        assert_eq!(roundtrip.get_pixel(0, 0).0, [16, 185, 129, 255]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

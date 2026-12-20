@@ -383,6 +383,8 @@ pub const HEADLESS_ELECTRON_ARGS: &[&str] = &[
     "--no-sandbox",
     "--disable-gpu",
     "--in-process-gpu",
+    "--enable-low-end-device-mode",
+    "--num-raster-threads=1",
     "--autoplay-policy=no-user-gesture-required",
     "--disable-background-networking",
     "--disable-component-update",
@@ -397,11 +399,12 @@ pub const HEADLESS_ELECTRON_ARGS: &[&str] = &[
     "--disable-gpu-shader-disk-cache",
     "--no-default-browser-check",
     "--metrics-recording-only",
-    "--disable-features=MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,DIPS",
+    "--disable-features=MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,DIPS,GlobalMediaControls,AutofillServerCommunication,HeavyAdIntervention,InterestFeedContentSuggestions",
+    "--disable-site-isolation-trials",
     "--disk-cache-size=1048576",
     "--media-cache-size=1048576",
-    "--renderer-process-limit=4",
-    "--js-flags=--max-old-space-size=144",
+    "--renderer-process-limit=1",
+    "--js-flags=--max-old-space-size=64",
 ];
 
 fn instance_mutex_name(project_root: &Path) -> String {
@@ -953,6 +956,12 @@ impl BridgeClient {
             ("PATH".into(), merged_path),
             ("TTL_PARENT_PID".into(), std::process::id().to_string()),
             (
+                "TTL_ACCOUNT_DIR".into(),
+                crate::session_import::account_dir(&userdata_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
                 "TTL_USERDATA_DIR".into(),
                 userdata_dir.to_string_lossy().into_owned(),
             ),
@@ -1124,7 +1133,17 @@ impl BridgeClient {
         })
     }
 
+    #[track_caller]
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let trace = crate::diagnostic_log::rpc_begin(method);
+        let result = self.call_inner(method, params, timeout);
+        crate::diagnostic_log::rpc_done(trace);
+        if let Err(err) = &result {
+            crate::diagnostic_log::rpc_error(method, err);
+        }
+        result
+    }
+    fn call_inner(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         if !self.is_connected() {
             return Err("Bridge is not connected".into());
         }
@@ -1344,14 +1363,14 @@ mod tests {
         assert!(HEADLESS_ELECTRON_ARGS.contains(&"--no-sandbox"));
         assert!(HEADLESS_ELECTRON_ARGS.contains(&"--disable-gpu"));
         assert!(HEADLESS_ELECTRON_ARGS.contains(&"--in-process-gpu"));
+        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--enable-low-end-device-mode"));
+        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--num-raster-threads=1"));
+        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--disable-site-isolation-trials"));
+        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--renderer-process-limit=1"));
+        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--js-flags=--max-old-space-size=64"));
         assert!(HEADLESS_ELECTRON_ARGS.contains(&"--autoplay-policy=no-user-gesture-required"));
         // Keep software compositing enabled so offscreen Browser Source paint events fire cleanly.
         assert!(!HEADLESS_ELECTRON_ARGS.contains(&"--disable-gpu-compositing"));
-        assert!(
-            HEADLESS_ELECTRON_ARGS
-                .iter()
-                .any(|a| a.starts_with("--js-flags=--max-old-space-size="))
-        );
         // Never disable software rasterizer so on-demand Browser Login still renders if opened.
         assert!(!HEADLESS_ELECTRON_ARGS.contains(&"--disable-software-rasterizer"));
     }

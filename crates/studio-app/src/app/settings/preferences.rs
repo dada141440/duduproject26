@@ -39,7 +39,7 @@ impl StudioLiteApp {
         if let Some(name) = choice
             && name != preference
         {
-            name.clone_into(&mut self.profile.video_codec_name);
+            self.profile.select_video_encoder(name);
             self.save_profile();
         }
     }
@@ -104,16 +104,45 @@ impl StudioLiteApp {
                         ui.set_min_width(400.0);
                         match self.settings_tab {
                             SettingsTab::Stream => {
-                                ui.label(RichText::new("Title").color(TEXT_SECONDARY).size(12.0));
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Title").color(TEXT_SECONDARY).size(12.0),
+                                    );
+                                    let title_chars = self.profile.room_title.chars().count();
+                                    let counter_col =
+                                        if title_chars > crate::obs_model::ROOM_TITLE_MAX_CHARS {
+                                            STATE_RED
+                                        } else if title_chars
+                                            == crate::obs_model::ROOM_TITLE_MAX_CHARS
+                                        {
+                                            STATE_AMBER
+                                        } else {
+                                            TEXT_MUTED
+                                        };
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{title_chars} / {}",
+                                                crate::obs_model::ROOM_TITLE_MAX_CHARS
+                                            ))
+                                            .color(counter_col)
+                                            .size(11.0),
+                                        );
+                                    });
+                                });
                                 if ui
                                     .add_enabled(
                                         !self.is_live,
                                         egui::TextEdit::singleline(&mut self.profile.room_title)
-                                            .hint_text("Stream title...")
+                                            .hint_text("Live Stream")
+                                            .char_limit(crate::obs_model::ROOM_TITLE_MAX_CHARS)
                                             .desired_width(f32::INFINITY),
                                     )
                                     .changed()
                                 {
+                                    crate::obs_model::clamp_room_title_input(
+                                        &mut self.profile.room_title,
+                                    );
                                     self.save_profile();
                                 }
                                 ui.add_space(6.0);
@@ -265,6 +294,14 @@ impl StudioLiteApp {
                             SettingsTab::Output => {
                                 ui.label(RichText::new("Streaming").strong().size(12.5));
                                 self.ui_video_encoder(ui);
+                                if let Some(cpu) = self.catalog.cpu_h264() {
+                                    let enabled = !self.is_live && !self.is_recording && self.busy_label.is_none();
+                                    if ui.add_enabled(enabled, egui::Button::new("Use CPU H.264")).clicked() {
+                                        self.profile.select_video_encoder(&cpu.name);
+                                        self.save_profile();
+                                    }
+                                    ui.small("Uses more CPU. Canvas, sources and FPS stay unchanged.");
+                                }
 
                                 ui.horizontal(|ui| {
                                     ui.label("Video Bitrate");
@@ -454,15 +491,45 @@ impl StudioLiteApp {
                                 ui.label(
                                     RichText::new("Resolution").color(TEXT_SECONDARY).size(12.0),
                                 );
-                                ui.horizontal(|ui| {
-                                    for (w, h, label) in [(1920, 1080, "1920 x 1080"), (1280, 720, "1280 x 720"),
-                                        (1080, 1920, "1080 x 1920"), (720, 1280, "720 x 1280")] {
-                                        let current = self.profile.width == w && self.profile.height == h;
-                                        let allowed = self.can_resize_canvas() && self.profile.allows_canvas_size(w, h);
-                                        if ui.add_enabled(allowed, egui::SelectableLabel::new(current, label)).clicked() && !current {
-                                            canvas_size = Some((w,h));
-                                        }
-                                    }
+                                let res_presets: &[(i32, i32, &str)] = &[
+                                    (1920, 1080, "1080p (1920×1080)"),
+                                    (1280, 720, "720p (1280×720)"),
+                                    (854, 480, "480p (854×480)"),
+                                    (640, 360, "360p (640×360)"),
+                                    (256, 144, "144p (256×144)"),
+                                    (1080, 1920, "1080p Portrait (1080×1920)"),
+                                    (720, 1280, "720p Portrait (720×1280)"),
+                                    (480, 854, "480p Portrait (480×854)"),
+                                    (360, 640, "360p Portrait (360×640)"),
+                                    (144, 256, "144p Portrait (144×256)"),
+                                ];
+                                let cur_res_label = res_presets
+                                    .iter()
+                                    .find(|(w, h, _)| {
+                                        *w == self.profile.width && *h == self.profile.height
+                                    })
+                                    .map(|(_, _, lbl)| (*lbl).to_string())
+                                    .unwrap_or_else(|| {
+                                        format!("{} × {}", self.profile.width, self.profile.height)
+                                    });
+                                ui.add_enabled_ui(self.can_resize_canvas(), |ui| {
+                                    egui::ComboBox::from_id_salt("settings_video_resolution")
+                                        .selected_text(cur_res_label)
+                                        .width(240.0)
+                                        .show_ui(ui, |ui| {
+                                            for &(w, h, label) in res_presets {
+                                                if !self.profile.allows_canvas_size(w, h) {
+                                                    continue;
+                                                }
+                                                let current = self.profile.width == w
+                                                    && self.profile.height == h;
+                                                if ui.selectable_label(current, label).clicked()
+                                                    && !current
+                                                {
+                                                    canvas_size = Some((w, h));
+                                                }
+                                            }
+                                        });
                                 });
 
                                 if ui
@@ -504,10 +571,11 @@ impl StudioLiteApp {
                                 }
                             }
                             SettingsTab::AutoAdapt => {
+                                ui.small("Applies on the next LIVE. Keeps canvas resolution fixed and never increases FPS.");
                                 if ui
                                     .checkbox(
                                         &mut self.profile.auto_adapt_enabled,
-                                        "Adaptive Bitrate & Resolution",
+                                        "Adaptive bitrate and frame rate",
                                     )
                                     .changed()
                                 {
@@ -515,6 +583,7 @@ impl StudioLiteApp {
                                 }
                             }
                             SettingsTab::Hotkeys => {
+                                ui.small("LIVE highlights require TikTok access and 2 minutes on air. For games, use Ctrl or Alt with a key, or F1–F12.");
                                 let mut reset_defaults = false;
                                 let mut clear_action = None;
                                 egui::ScrollArea::vertical()

@@ -48,6 +48,45 @@ fn menu(ui: &mut egui::Ui, label: &str, content: impl FnOnce(&mut egui::Ui)) {
 }
 
 impl StudioLiteApp {
+    fn open_log_folder(&mut self) {
+        let Some(dir) = studio_core::diagnostic_log::path()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+        else {
+            self.error_banner = Some("Log folder unavailable.".into());
+            return;
+        };
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        if Command::new(std::path::PathBuf::from(windows).join("explorer.exe"))
+            .arg(dir)
+            .spawn()
+            .is_err()
+        {
+            self.error_banner = Some("Could not open the log folder in File Explorer.".into());
+        }
+    }
+
+    fn open_error_log(&mut self) {
+        let Some(path) = studio_core::diagnostic_log::path().filter(|p| p.is_file()) else {
+            self.error_banner = Some(
+                "Log unavailable. Check write access to the Studio Lite user data folder.".into(),
+            );
+            return;
+        };
+        let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        if Command::new(
+            std::path::PathBuf::from(windows)
+                .join("System32")
+                .join("notepad.exe"),
+        )
+        .arg(path)
+        .spawn()
+        .is_err()
+        {
+            self.error_banner = Some("Could not open studio-lite.log in Notepad.".into());
+        }
+    }
+
     pub(super) fn choose_source(&mut self, choice: AddSourceChoice) {
         match choice {
             AddSourceChoice::Layer(LayerKind::Group) => {
@@ -87,11 +126,22 @@ impl StudioLiteApp {
                     self.show_add_source_modal = true;
                 }
             }
+            AddSourceChoice::Layer(LayerKind::Camera) => {
+                if !self.hub.camera_active
+                    || !studio_core::engine_updater::is_camera_installed(&self.project_root)
+                {
+                    self.hub.camera_active = false;
+                    self.hub.open = true;
+                } else {
+                    self.open_add_source_modal_for(LayerKind::Camera);
+                    self.refresh_sources_with_cameras();
+                }
+            }
             AddSourceChoice::Layer(kind) => {
                 self.open_add_source_modal_for(kind);
                 if matches!(
                     kind,
-                    LayerKind::Monitor | LayerKind::Game | LayerKind::Window | LayerKind::Camera
+                    LayerKind::Monitor | LayerKind::Game | LayerKind::Window
                 ) {
                     self.refresh_sources_silent();
                 }
@@ -214,6 +264,22 @@ impl StudioLiteApp {
             if self.can_resize_canvas() && !self.studio_mode {
                 self.trigger_scene_sync();
             }
+        }
+        if checked(
+            ui,
+            "Compatibility Preview (8 FPS)",
+            self.profile.compatibility_preview,
+        ) {
+            self.profile.compatibility_preview = !self.profile.compatibility_preview;
+            self.preview_worker.release_idle_cache();
+            self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+            self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
+            self.save_profile();
+            studio_core::diagnostic_log::live_sample(if self.profile.compatibility_preview {
+                "editor_preview=compatibility"
+            } else {
+                "editor_preview=normal"
+            });
         }
         if checked(ui, "Eco Mode", self.profile.eco_mode) {
             self.execute_hotkey_action(HotkeyAction::ToggleEcoMode);
@@ -382,7 +448,26 @@ impl StudioLiteApp {
                     if self.virtual_camera.is_some() && ui.button(RichText::new("CAM ON • Stop").color(Color32::LIGHT_RED)).clicked() {
                         self.virtual_camera = None;
                     }
+                    if self.live_feed_popped_out && self.profile.live_feed_settings.popout_click_through {
+                        let unlock_btn = egui::Button::new(
+                            RichText::new("Unlock Live Chat (Ctrl+Shift+L)")
+                                .color(Color32::WHITE)
+                                .strong()
+                                .size(11.0),
+                        )
+                        .fill(Color32::from_rgb(185, 28, 28))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(248, 113, 113)))
+                        .corner_radius(CornerRadius::same(4));
+                        if ui.add(unlock_btn).clicked() {
+                            self.profile.live_feed_settings.popout_click_through = false;
+                            self.live_feed_applied_click_through = None;
+                            self.save_profile();
+                        }
+                    }
                     menu(ui, "Tools", |ui| {
+                        if menu_command(ui,"Mark LIVE Highlight", self.is_live,self.profile.hotkeys.get(HotkeyAction::Highlight)) {
+                            self.execute_hotkey_action(HotkeyAction::Highlight);
+                        }
                         #[cfg(windows)]
                         if self.virtual_camera.is_some() {
                             if menu_command(ui, "Stop Virtual Camera", true, None) {
@@ -400,6 +485,7 @@ impl StudioLiteApp {
                         if menu_command(ui, "Advanced Audio Properties...", true, None) {
                             self.show_advanced_audio_modal = true;
                         }
+                        ui.separator();
                         if menu_command(
                             ui,
                             "Refresh Devices",
@@ -451,6 +537,12 @@ impl StudioLiteApp {
                         }
                         if menu_command(ui, "LIVE Diagnostics...", true, None) {
                             self.diagnostics.open = true;
+                        }
+                        if menu_command(ui, "Open Error Log", true, None) {
+                            self.open_error_log();
+                        }
+                        if menu_command(ui, "Open Log Folder", true, None) {
+                            self.open_log_folder();
                         }
                         for (label, tab) in [
                             ("Keyboard Shortcuts...", SettingsTab::Hotkeys),

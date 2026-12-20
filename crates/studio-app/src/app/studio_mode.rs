@@ -1,6 +1,43 @@
 use super::*;
 use crate::obs_model::canonical_avatar_key;
 
+// The generic ladder can choose 720p60 after 1080p30. MediaSDK shares
+// the Program canvas with scene transforms, so never resize it during LIVE.
+fn constrain_live_adaptation(
+    mut next: AutoAdaptDecision,
+    current: (i32, i32, i32, i32),
+) -> Option<AutoAdaptDecision> {
+    let (w, h, fps, kbps) = current;
+    if next.action != "downgrade" || next.fps <= 0 || next.bitrate_kbps <= 0 {
+        return None;
+    }
+    next.width = w;
+    next.height = h;
+    next.fps = next.fps.min(fps);
+    next.bitrate_kbps = next.bitrate_kbps.min(kbps);
+    if next.fps == fps && next.bitrate_kbps == kbps {
+        return None;
+    }
+    next.min_bitrate_kbps = next.min_bitrate_kbps.clamp(1, next.bitrate_kbps);
+    next.abr_strategy = json!({"up":next.bitrate_kbps,"down":next.min_bitrate_kbps}).to_string();
+    Some(next)
+}
+
+fn highlight_message(result: &str) -> &'static str {
+    match result {
+        "accepted" => "TikTok accepted the highlight. Check LIVE Center after processing.",
+        "offline" => "Highlights require an active TikTok LIVE.",
+        "unavailable" => "TikTok has not enabled highlights for this account or LIVE.",
+        "early" => "Wait until you have been LIVE for 2 minutes.",
+        "busy" => "A highlight was just requested. Please wait.",
+        "conflict" => {
+            "Global highlight shortcut unavailable. Choose another in Settings > Hotkeys."
+        }
+        "rejected" => "TikTok declined this highlight.",
+        _ => "Highlight unconfirmed. Check LIVE Center before trying again.",
+    }
+}
+
 /// Converts raw internal/OS/IPC error messages into clean user-facing text without exposing
 /// internal pipe paths, OS error codes, or raw exit codes in the UI banner.
 fn friendly_user_error(raw: &str) -> String {
@@ -56,13 +93,36 @@ fn browser_hit_uv(layer: &ObsLayer, bounds: Rect) -> Rect {
     uv
 }
 
-// Only the selected source gets a fallback frame. Canvas picking must still
-// pass through an empty browser to the sources underneath it.
-fn selected_frame_uv(layer: &ObsLayer, content: Rect) -> Rect {
-    if layer.kind == LayerKind::Browser && !content.is_positive() {
-        FULL_VIEWPORT
-    } else {
-        content
+// Keep the selected frame independent of instantaneous picking.
+const DEFAULT_IDLE_FRAME: Rect = Rect::from_min_max(
+    // Centered 30% of viewport width and height before the first alert.
+    Pos2::new(0.35, 0.35),
+    Pos2::new(0.65, 0.65),
+);
+
+fn remember_browser_frame(memo: &mut HashMap<String, Rect>, layer: &ObsLayer, bounds: Rect) {
+    let rect = bounds.intersect(FULL_VIEWPORT);
+    if !rect.is_positive()
+        || rect.width() * layer.source_width < 24.0
+        || rect.height() * layer.source_height < 24.0
+        || rect.area() >= 0.9
+    {
+        return;
+    }
+    memo.entry(layer.id.clone())
+        .and_modify(|m| *m = m.union(rect))
+        .or_insert(rect);
+}
+
+fn selected_frame_uv(layer: &ObsLayer, content: Rect, memo: Option<Rect>) -> Rect {
+    if layer.kind != LayerKind::Browser {
+        return content;
+    }
+    match (content.is_positive(), memo.filter(Rect::is_positive)) {
+        (true, Some(m)) => m.union(content),
+        (true, None) => content,
+        (false, Some(m)) => m,
+        (false, None) => DEFAULT_IDLE_FRAME,
     }
 }
 
@@ -239,6 +299,55 @@ fn stop_broadcast_output(
     stopped.map(|_| ())
 }
 
+const PINNED_RECENT_FEED_AVATARS: usize = 32;
+
+/// Evicts oldest avatar entries until `textures.len() < max_entries`.
+/// Prefers evicting avatars no longer in the Live Feed first, then older off-screen
+/// feed entries while pinning the host, active alert, and most recent rows.
+fn evict_avatar_cache<T, R>(
+    textures: &mut HashMap<String, T>,
+    raw_images: &mut HashMap<String, R>,
+    lru: &mut VecDeque<String>,
+    max_entries: usize,
+    active_canon: &HashSet<&str>,
+    pinned_canon: &HashSet<&str>,
+) {
+    if max_entries == 0 {
+        textures.clear();
+        raw_images.clear();
+        lru.clear();
+        return;
+    }
+    for protected in [active_canon, pinned_canon] {
+        let scan_limit = lru.len();
+        for _ in 0..scan_limit {
+            if textures.len() < max_entries {
+                return;
+            }
+            let Some(candidate) = lru.pop_front() else {
+                break;
+            };
+            if !textures.contains_key(&candidate) {
+                raw_images.remove(&candidate);
+                continue;
+            }
+            if protected.contains(canonical_avatar_key(&candidate)) {
+                lru.push_back(candidate);
+            } else {
+                textures.remove(&candidate);
+                raw_images.remove(&candidate);
+            }
+        }
+    }
+    while textures.len() >= max_entries {
+        let Some(candidate) = lru.pop_front() else {
+            break;
+        };
+        textures.remove(&candidate);
+        raw_images.remove(&candidate);
+    }
+}
+
 fn appended_feed_items(feed: &LiveFeedState, added: usize) -> std::ops::Range<usize> {
     // Each insertion can also evict an item from the front of the bounded feed.
     let len = feed.items.len();
@@ -298,6 +407,19 @@ thread_local! {
     };
 }
 
+fn reclaim_completed_upload_frames(frames: &mut Vec<Arc<ColorImage>>) {
+    let mut i = 0;
+    while i < frames.len() {
+        if Arc::strong_count(&frames[i]) == 1 {
+            if let Some(done) = Arc::into_inner(frames.swap_remove(i)) {
+                recycle_frame_buffer(done.pixels);
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
 // A paused preview has no next upload to reclaim renderer references.
 pub(super) fn release_upload_frames() {
     IN_FLIGHT.with_borrow_mut(|frames| frames.clear());
@@ -313,16 +435,7 @@ fn upload_frame(
     options: TextureOptions,
 ) {
     IN_FLIGHT.with_borrow_mut(|frames| {
-        let mut i = 0;
-        while i < frames.len() {
-            if Arc::strong_count(&frames[i]) == 1 {
-                if let Some(done) = Arc::into_inner(frames.swap_remove(i)) {
-                    recycle_frame_buffer(done.pixels);
-                }
-            } else {
-                i += 1;
-            }
-        }
+        reclaim_completed_upload_frames(frames);
         track_frame(frames, &image);
     });
     let image = egui::ImageData::Color(image);
@@ -459,7 +572,7 @@ impl StudioLiteApp {
         let audio_bitrate_kbps = self.profile.audio_bitrate_kbps;
         let video_codec_name = self.profile.video_codec_name.clone();
         let preview_enabled = self.profile.preview_enabled;
-        let compact_preview = self.profile.low_power_preview;
+        let compact_preview = self.profile.compact_display();
         let uid = self.uid.clone();
         let auto_adapt_on = self.profile.auto_adapt_enabled;
 
@@ -535,11 +648,10 @@ impl StudioLiteApp {
             if status_code != 0 {
                 let prompt = room_resp["data"]["prompts"]
                     .as_str()
-                    .or_else(|| room_resp["data"]["message"].as_str())
-                    .unwrap_or("Live access required on this account.");
-                let _ = tx.send(WorkerMsg::Error(format!(
-                    "Live room rejected ({status_code}): {prompt}"
-                )));
+                    .or_else(|| room_resp["data"]["message"].as_str());
+                let _ = tx.send(WorkerMsg::Error(
+                    crate::obs_model::format_create_room_rejection(status_code, prompt),
+                ));
                 return;
             }
 
@@ -667,6 +779,15 @@ impl StudioLiteApp {
                 let _ = stop_broadcast_output(&client, &stream_id, &room_id);
                 return;
             }
+            diagnostics::Sample::new(
+                0,
+                (width, height, fps, bitrate_kbps),
+                &start_resp,
+                &StreamSyncAction::None,
+            )
+            .log_live();
+            let mut next_log = 0;
+            let mut was_stalled = false;
             optimize_bridge_response_pids(&start_resp);
 
             let _ = tx.send(WorkerMsg::LiveStarted {
@@ -675,8 +796,8 @@ impl StudioLiteApp {
             });
 
             let started = Instant::now();
-            let mut cur_w = width;
-            let mut cur_h = height;
+            let cur_w = width;
+            let cur_h = height;
             let mut cur_fps = fps;
             let mut cur_br = bitrate_kbps;
             let mut adapt_stress_streak: u32 = 0;
@@ -723,6 +844,9 @@ impl StudioLiteApp {
                         .as_str()
                         .map(str::trim)
                         .unwrap_or("");
+                    if !last_err.is_empty() {
+                        studio_core::diagnostic_log::error("live/rtmp", last_err);
+                    }
                     let rtmp = &stats["rtmp"];
                     let perf = &stats["perf"];
                     let send_br = rtmp["sendBitrate"].as_f64().unwrap_or(0.0);
@@ -738,9 +862,24 @@ impl StudioLiteApp {
                         last_resync_at.elapsed().as_secs(),
                         last_err,
                     );
-                    let _ = tx.send(WorkerMsg::LiveSample(diagnostics::Sample::new(
-                        elapsed, output, &stats, &action,
-                    )));
+                    let sample = diagnostics::Sample::new(elapsed, output, &stats, &action);
+                    let stalled = !is_streaming_now
+                        || enc_fps < 1.0
+                        || send_br <= 0.0
+                        || !last_err.is_empty();
+                    if elapsed >= next_log
+                        || stalled != was_stalled
+                        || matches!(
+                            action,
+                            StreamSyncAction::ResyncStream { .. }
+                                | StreamSyncAction::GiveUpDisconnect(_)
+                        )
+                    {
+                        sample.log_live();
+                        next_log = elapsed + 15;
+                    }
+                    was_stalled = stalled;
+                    let _ = tx.send(WorkerMsg::LiveSample(sample));
                     match action {
                         StreamSyncAction::SetAbrOffset(offset) => {
                             let _ = client.call(
@@ -866,7 +1005,7 @@ impl StudioLiteApp {
                             current_bitrate_kbps: cur_br,
                             is_portrait,
                         })
-                        && decision.action == "downgrade"
+                        && let Some(decision) = constrain_live_adaptation(decision, output)
                     {
                         let reconfigured = client.call(
                             "mediasdk.reconfigVideo",
@@ -881,11 +1020,13 @@ impl StudioLiteApp {
                             Duration::from_secs(8),
                         );
                         if reconfigured.is_ok() {
-                            cur_w = decision.width;
-                            cur_h = decision.height;
+                            next_log = 0;
                             cur_fps = decision.fps;
                             cur_br = decision.bitrate_kbps;
                             applied_adapt = Some(decision);
+                        }
+                        if reconfigured.is_err() {
+                            studio_core::diagnostic_log::error("live/adapt", "failed");
                         }
                         adapt_stress_streak = 0;
                         last_reconfig_at = Instant::now();
@@ -901,6 +1042,7 @@ impl StudioLiteApp {
                         adapt: applied_adapt,
                     });
                 } else {
+                    studio_core::diagnostic_log::error("live/stats", "failed");
                     let _ = tx.send(WorkerMsg::LiveSample(diagnostics::Sample::new(
                         elapsed,
                         output,
@@ -1021,6 +1163,7 @@ impl StudioLiteApp {
         self.live_feed.transport.clear();
         self.clear_active_boost();
         self.avatar_failed.clear();
+        self.avatar_failed.shrink_to_fit();
         // Reclaim transient viewer avatar textures & raw buffers that are no longer visible
         // in the retained feed or host header, then advise Windows to trim idle pages.
         let keep: HashSet<String> = self
@@ -1033,6 +1176,7 @@ impl StudioLiteApp {
                 (!self.host_avatar_url.is_empty())
                     .then(|| canonical_avatar_key(&self.host_avatar_url).to_string()),
             )
+            .chain(self.live_report.ranked_avatar_keys().map(str::to_owned))
             .collect();
         self.avatar_textures.retain(|k, _| keep.contains(k));
         self.avatar_textures.shrink_to_fit();
@@ -1040,11 +1184,19 @@ impl StudioLiteApp {
         self.avatar_raw_images.shrink_to_fit();
         self.avatar_lru.retain(|k| keep.contains(k));
         self.avatar_lru.shrink_to_fit();
+        if self.bridge.is_none() {
+            self.avatar_pending.clear();
+            self.avatar_pending.shrink_to_fit();
+        } else if self.avatar_pending.len() > crate::obs_model::MAX_AVATAR_PENDING {
+            self.avatar_pending.retain(|k| keep.contains(k));
+            self.avatar_pending.shrink_to_fit();
+        }
         trim_process_working_set();
     }
 
     fn output_disconnected(&mut self, bridge_lost: bool) {
         self.browser_bounds.clear();
+        self.browser_frame_memo.clear();
         if bridge_lost {
             self.bridge = None;
             self.ttnet_ready = false;
@@ -1084,7 +1236,10 @@ impl StudioLiteApp {
         } else {
             "obs_live_canvas_1"
         };
+        use studio_core::diagnostic_log::{Phase, ui_phase};
+        ui_phase(Phase::Upload);
         upload_frame(ctx, &mut self.preview_texture, name, img, tex_opts);
+        ui_phase(Phase::Preview);
         if let Some(tr) = &mut self.active_transition
             && !tr.target_program
             && tr.started_at.is_none()
@@ -1126,6 +1281,10 @@ impl StudioLiteApp {
                     if !self.hub.camera_busy {
                         self.hub.camera_active =
                             studio_core::engine_updater::is_camera_installed(&self.project_root);
+                        self.hub.camera_pending =
+                            studio_core::engine_updater::is_camera_uninstall_pending(
+                                &self.project_root,
+                            );
                     }
                     self.engine_bootstrap_open = false;
                     let bridge_ready_ver = client
@@ -1212,13 +1371,19 @@ impl StudioLiteApp {
                         self.qr_client_secret.clear();
                     }
                 }
-                WorkerMsg::HardwareLoaded(cat) => {
+                WorkerMsg::HardwareLoaded {
+                    catalog: mut cat,
+                    cameras_enumerated,
+                } => {
                     if !self
                         .bridge
                         .as_ref()
                         .is_some_and(|client| client.is_connected())
                     {
                         continue;
+                    }
+                    if !cameras_enumerated && self.hub.camera_active && cat.cameras.is_empty() {
+                        cat.cameras = std::mem::take(&mut self.catalog.cameras);
                     }
                     self.busy_label = None;
                     self.mediasdk_ready = true;
@@ -1310,6 +1475,7 @@ impl StudioLiteApp {
                                 }
                                 if idx == preview {
                                     self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+                                    self.preview_frames_after_sync = 0;
                                 }
                             }
                             break;
@@ -1406,10 +1572,21 @@ impl StudioLiteApp {
                     self.profile.live_feed_settings.alert_bg_image_path = path;
                     self.alert_bg_cached_image = None;
                     self.alert_last_rendered_key.clear();
+                    self.alert_preview_texture = None;
+                    self.alert_web_debounce_until = None;
                     self.save_profile();
                     if let Some(id) = self.edit_source_layer_id.clone() {
                         self.trigger_test_alert(&id, LiveFeedKind::Follow);
                     }
+                }
+                WorkerMsg::AlertCardRendered {
+                    layer_id,
+                    path,
+                    width,
+                    height,
+                    seq,
+                } => {
+                    self.handle_alert_card_rendered(layer_id, path, width, height, seq);
                 }
                 WorkerMsg::ScenesExported(path) => {
                     self.scene_export_busy = false;
@@ -1451,6 +1628,7 @@ impl StudioLiteApp {
                     match saved_path {
                         Ok(path) => self.record_output_path = path,
                         Err(err) => {
+                            studio_core::diagnostic_log::error("recording", &err);
                             self.error_banner = Some(format!("Recording failed: {err}"));
                         }
                     }
@@ -1506,6 +1684,7 @@ impl StudioLiteApp {
                     } = match result {
                         Ok(layers) => layers,
                         Err(err) => {
+                            studio_core::diagnostic_log::error("scene/sync", &err);
                             self.scene_synced_once = false;
                             self.error_banner = Some(err);
                             continue;
@@ -1560,6 +1739,11 @@ impl StudioLiteApp {
                             })
                         }));
                 }
+                WorkerMsg::HighlightResult { room, result } => {
+                    if self.is_live && self.active_room_id == room {
+                        self.host_notices.show_message(highlight_message(&result));
+                    }
+                }
                 WorkerMsg::LiveStarted { room_id, stream_id } => {
                     if !self.mediasdk_ready || self.live_stop_flag.is_none() {
                         continue;
@@ -1608,6 +1792,7 @@ impl StudioLiteApp {
                 }
                 WorkerMsg::LiveDropped(reason) => {
                     self.busy_label = None;
+                    studio_core::diagnostic_log::error("live/dropped", &reason);
                     let clean_reason = friendly_user_error(&reason);
                     self.live_report.finish_session(
                         &self.live_feed,
@@ -1640,8 +1825,13 @@ impl StudioLiteApp {
                             &self.host_avatar_url,
                             &content,
                         );
-                        self.live_report.record_host_chat(&self.nickname, &content);
+                        self.live_report.record_host_chat(
+                            &self.nickname,
+                            &content,
+                            &self.host_avatar_url,
+                        );
                     } else if let Some(err) = error {
+                        studio_core::diagnostic_log::error("live/chat", &err);
                         self.error_banner = Some(err);
                     }
                 }
@@ -1682,9 +1872,9 @@ impl StudioLiteApp {
                         self.avatar_failed.remove(&store_key);
                         // Store strictly one entry per canonical URL (zero duplicate RgbaImage
                         // clones or rotating-token leaks) and never evict visible avatars.
-                        const MAX_AVATAR_TEXTURES: usize = 512;
+                        let max_avatar_textures = crate::obs_model::MAX_AVATAR_TEXTURES;
                         if !self.avatar_textures.contains_key(&store_key)
-                            && self.avatar_textures.len() >= MAX_AVATAR_TEXTURES
+                            && self.avatar_textures.len() >= max_avatar_textures
                         {
                             let active_canon: HashSet<&str> = self
                                 .live_feed
@@ -1702,21 +1892,32 @@ impl StudioLiteApp {
                                         .then(|| canonical_avatar_key(&self.host_avatar_url)),
                                 )
                                 .collect();
-                            let scan_limit = self.avatar_lru.len();
-                            for _ in 0..scan_limit {
-                                if self.avatar_textures.len() < MAX_AVATAR_TEXTURES {
-                                    break;
-                                }
-                                let Some(candidate) = self.avatar_lru.pop_front() else {
-                                    break;
-                                };
-                                if active_canon.contains(canonical_avatar_key(&candidate)) {
-                                    self.avatar_lru.push_back(candidate);
-                                } else {
-                                    self.avatar_textures.remove(&candidate);
-                                    self.avatar_raw_images.remove(&candidate);
-                                }
-                            }
+                            let pinned_canon: HashSet<&str> = self
+                                .live_feed
+                                .items
+                                .iter()
+                                .rev()
+                                .take(PINNED_RECENT_FEED_AVATARS)
+                                .filter(|it| !it.avatar_url.is_empty())
+                                .map(|it| canonical_avatar_key(&it.avatar_url))
+                                .chain(
+                                    self.active_alert
+                                        .as_ref()
+                                        .map(|(it, _)| canonical_avatar_key(&it.avatar_url)),
+                                )
+                                .chain(
+                                    (!self.host_avatar_url.is_empty())
+                                        .then(|| canonical_avatar_key(&self.host_avatar_url)),
+                                )
+                                .collect();
+                            evict_avatar_cache(
+                                &mut self.avatar_textures,
+                                &mut self.avatar_raw_images,
+                                &mut self.avatar_lru,
+                                max_avatar_textures,
+                                &active_canon,
+                                &pinned_canon,
+                            );
                         }
                         let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
                         if let Some(rgba) =
@@ -1727,9 +1928,12 @@ impl StudioLiteApp {
                         self.avatar_tex_seq = self.avatar_tex_seq.wrapping_add(1);
                         let tex_name = format!("live_avatar_{}", self.avatar_tex_seq);
                         let tex = ctx.load_texture(tex_name, img, TextureOptions::LINEAR);
-                        if !self.avatar_textures.contains_key(&store_key) {
-                            self.avatar_lru.push_back(store_key.clone());
+                        if self.avatar_textures.contains_key(&store_key)
+                            && let Some(pos) = self.avatar_lru.iter().position(|k| k == &store_key)
+                        {
+                            self.avatar_lru.remove(pos);
                         }
+                        self.avatar_lru.push_back(store_key.clone());
                         self.avatar_textures.insert(store_key.clone(), tex);
                         self.wish_image_ready(&url);
                         if self.active_alert.as_ref().is_some_and(|(it, _)| {
@@ -1739,16 +1943,12 @@ impl StudioLiteApp {
                             self.alert_last_rendered_key.clear();
                         }
                     } else {
-                        if self.avatar_failed.len() >= 256 {
-                            self.avatar_failed.clear();
-                        }
-                        let prev_tries = self
-                            .avatar_failed
-                            .get(&store_key)
-                            .or_else(|| self.avatar_failed.get(&url))
-                            .map_or(0, |(_, n)| *n);
-                        self.avatar_failed
-                            .insert(store_key, (Instant::now(), prev_tries.saturating_add(1)));
+                        crate::obs_model::record_avatar_failure(
+                            &mut self.avatar_failed,
+                            store_key,
+                            &url,
+                            Instant::now(),
+                        );
                     }
                 }
                 WorkerMsg::TelemetryTick {
@@ -1881,7 +2081,11 @@ impl StudioLiteApp {
                                         OwnedWin32WindowIcons::load_from_ico(&icon.ico_path);
                                     self.win32_icons_applied = false;
                                 }
-                                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+                                Self::spawn_bridge_boot(
+                                    self.project_root.clone(),
+                                    self.eager_cameras_for_boot(),
+                                    self.tx.clone(),
+                                );
                             }
                         }
                         Err(err) => {
@@ -1894,27 +2098,49 @@ impl StudioLiteApp {
                                 && self.bridge.is_none()
                             {
                                 self.busy_label = Some("Restarting engine...".into());
-                                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+                                Self::spawn_bridge_boot(
+                                    self.project_root.clone(),
+                                    self.eager_cameras_for_boot(),
+                                    self.tx.clone(),
+                                );
                             }
                         }
                     }
                 }
                 WorkerMsg::CameraProgress(prog) => {
-                    let frac = prog.downloaded_bytes as f32 / prog.total_bytes.max(1) as f32;
                     self.hub.camera_busy = true;
-                    self.busy_label = Some(format!(
-                        "Preparing camera support... {:.0}%",
-                        (frac * 100.0).clamp(0.0, 100.0)
-                    ));
+                    self.hub.camera_status = prog.stage.clone();
+                    if self.bridge.is_none() {
+                        let frac = prog.downloaded_bytes as f32 / prog.total_bytes.max(1) as f32;
+                        self.busy_label = Some(format!(
+                            "Preparing camera support... {:.0}%",
+                            (frac * 100.0).clamp(0.0, 100.0)
+                        ));
+                    }
+                    self.hub.camera_progress = Some(prog);
                 }
                 WorkerMsg::CameraInstalled(result) => {
                     self.hub.camera_busy = false;
+                    self.hub.camera_progress = None;
                     self.hub.camera_active =
                         studio_core::engine_updater::is_camera_installed(&self.project_root);
-                    if let Err(err) = result {
-                        self.error_banner = Some(format!(
-                            "Camera support could not be prepared ({err}). It will retry on the next launch."
-                        ));
+                    self.hub.camera_pending =
+                        studio_core::engine_updater::is_camera_uninstall_pending(
+                            &self.project_root,
+                        );
+                    match result {
+                        Ok(()) => {
+                            self.hub.camera_status.clear();
+                            if self.bridge.is_some() {
+                                self.refresh_sources_with_cameras();
+                            }
+                            if self.profile_uses_camera() {
+                                self.mark_scene_dirty();
+                            }
+                        }
+                        Err(err) => {
+                            self.hub.camera_status = err;
+                        }
                     }
                     if self.bridge.is_none() {
                         self.busy_label = Some("Starting engine...".into());
@@ -1974,6 +2200,7 @@ impl StudioLiteApp {
                     }
                 }
                 WorkerMsg::Error(err) => {
+                    studio_core::diagnostic_log::error("app/worker", &err);
                     self.busy_label = None;
                     self.error_banner = Some(friendly_user_error(&err));
                 }
@@ -1984,7 +2211,14 @@ impl StudioLiteApp {
             let bridge_lost = !client.is_connected();
             let mut sdk_lost = false;
             for (evt, data) in client.drain_events() {
-                if evt == "mediasdk.disconnected" {
+                if evt == "highlight.result" {
+                    if self.is_live && data["roomId"] == self.active_room_id {
+                        self.host_notices.show_message(highlight_message(
+                            data["result"].as_str().unwrap_or("unknown"),
+                        ));
+                    }
+                } else if evt == "mediasdk.disconnected" {
+                    studio_core::diagnostic_log::error("media/sdk", "disconnected");
                     sdk_lost = true;
                 } else if evt == "audio.defaultDeviceChanged" {
                     if let Some(id) = data["defaultMicId"].as_str()
@@ -2065,7 +2299,7 @@ impl StudioLiteApp {
                         for index in appended_feed_items(&self.live_feed, added) {
                             let item = &self.live_feed.items[index];
                             let enabled = match item.kind {
-                                LiveFeedKind::Follow => allow_follow,
+                                LiveFeedKind::Follow | LiveFeedKind::Subscribe => allow_follow,
                                 LiveFeedKind::Gift => allow_gift,
                                 LiveFeedKind::Share => allow_share,
                                 _ => false,
@@ -2080,7 +2314,7 @@ impl StudioLiteApp {
                         && let Some(alert_kind) =
                             detect_alert_sound_kind(&data, &self.profile.live_feed_settings)
                         && match alert_kind {
-                            LiveFeedKind::Follow => allow_follow,
+                            LiveFeedKind::Follow | LiveFeedKind::Subscribe => allow_follow,
                             LiveFeedKind::Gift => allow_gift,
                             LiveFeedKind::Share => allow_share,
                             _ => false,
@@ -2117,6 +2351,7 @@ impl StudioLiteApp {
                             .as_str()
                             .unwrap_or("Open Properties and select the source again.")
                             .trim_start_matches("Error: ");
+                        studio_core::diagnostic_log::error("capture/source", hint);
                         self.error_banner = Some(format!("Cannot capture {}: {hint}", layer.name));
                     }
                 } else if evt == "browser.bounds" {
@@ -2124,10 +2359,18 @@ impl StudioLiteApp {
                         && let Ok([left, top, right, bottom]) =
                             <[f32; 4] as serde::Deserialize>::deserialize(&data["bounds"])
                     {
-                        self.browser_bounds.insert(
-                            id.to_owned(),
-                            Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom)),
-                        );
+                        let rect =
+                            Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom));
+                        self.browser_bounds.insert(id.to_owned(), rect);
+                        if let Some(layer) = self
+                            .profile
+                            .scenes
+                            .iter()
+                            .flat_map(|s| &s.layers)
+                            .find(|l| l.id == id && l.kind == LayerKind::Browser)
+                        {
+                            remember_browser_frame(&mut self.browser_frame_memo, layer, rect);
+                        }
                     }
                 } else if evt == "browser.status" {
                     let layer_id = data["layerId"].as_str().unwrap_or("").trim();
@@ -2224,6 +2467,9 @@ impl StudioLiteApp {
                 }
             }
             // Drain final host control notices before releasing a broken bridge.
+            if bridge_lost {
+                studio_core::diagnostic_log::error("bridge/process", "disconnected");
+            }
             if bridge_lost || sdk_lost {
                 self.output_disconnected(bridge_lost);
             }
@@ -2233,6 +2479,14 @@ impl StudioLiteApp {
         let (preview, program) = self
             .preview_worker
             .take_frames(self.preview_scene_gen, self.program_scene_gen);
+        self.sample_preview(if self.studio_mode {
+            program.is_some()
+        } else {
+            preview.is_some()
+        });
+        if preview.is_none() && program.is_none() {
+            IN_FLIGHT.with_borrow_mut(reclaim_completed_upload_frames);
+        }
         if let Some(image) = preview {
             if self.scene_synced_once {
                 self.preview_frames_after_sync = self.preview_frames_after_sync.saturating_add(1);
@@ -2303,6 +2557,26 @@ impl StudioLiteApp {
         });
     }
 
+    fn selected_transform_uv(&self, layer: &ObsLayer) -> Rect {
+        if let Some(drag) = &self.active_drag
+            && drag.layer_id == layer.id
+        {
+            return drag.hit_uv;
+        }
+        // Missing bounds during a reload mean no sample yet for the frame only.
+        let content =
+            if layer.kind == LayerKind::Browser && !self.browser_bounds.contains_key(&layer.id) {
+                Rect::NOTHING
+            } else {
+                self.selection_uv(layer)
+            };
+        let memo = self
+            .browser_frame_memo
+            .get(&layer.id)
+            .map(|&raw| browser_hit_uv(layer, raw));
+        selected_frame_uv(layer, content, memo)
+    }
+
     fn selection_uv(&self, layer: &ObsLayer) -> Rect {
         if layer.kind != LayerKind::Browser {
             return FULL_VIEWPORT;
@@ -2349,6 +2623,7 @@ impl StudioLiteApp {
                                             Some("Reconnecting streaming engine...".into());
                                         Self::spawn_bridge_boot(
                                             self.project_root.clone(),
+                                            self.eager_cameras_for_boot(),
                                             self.tx.clone(),
                                         );
                                     }
@@ -2464,7 +2739,10 @@ impl StudioLiteApp {
                     self.canvas_pan,
                     ppp,
                 );
-                self.last_stage_phys_size = Some(stage_phys_size);
+                if self.last_stage_phys_size != Some(stage_phys_size) {
+                    self.last_stage_phys_size = Some(stage_phys_size);
+                    self.preview_frames_after_sync = 0;
+                }
                 self.last_canvas_scale = eff_scale;
 
                 let stage_painter = painter.with_clip_rect(preview_inner.shrink(2.0));
@@ -2522,6 +2800,9 @@ impl StudioLiteApp {
                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                         Color32::WHITE,
                     );
+                } else if self.idle_probe.is_some_and(|(_,idle)|idle) && self.profile.preview_enabled && !stage_empty {
+                    stage_painter.text(stage_rect.center(),egui::Align2::CENTER_CENTER,
+                        "Preview idle • Move the mouse to resume",FontId::proportional(12.0),TEXT_SECONDARY);
                 } else if self.preview_paused_by_eco && !stage_empty {
                     let banner =
                         Rect::from_center_size(stage_rect.center(), Vec2::new(260.0, 56.0));
@@ -2993,7 +3274,7 @@ impl StudioLiteApp {
                             .iter()
                             .find(|l| &l.id == sel_id && l.visible)
                     {
-                        let uv = selected_frame_uv(sel_layer, self.selection_uv(sel_layer));
+                        let uv = self.selected_transform_uv(sel_layer);
                         let lr = on_screen(selection_rect(sel_layer, uv));
                         if uv.is_positive() && let Some(handle) = hit_test_handles(lr, pos, 9.0)
                             && sel_layer.allows_drag(handle)
@@ -3095,7 +3376,7 @@ impl StudioLiteApp {
                         continue;
                     }
                     if self.selected_layer_id.as_deref() == Some(layer.id.as_str()) {
-                        let uv = selected_frame_uv(layer, self.selection_uv(layer));
+                        let uv = self.selected_transform_uv(layer);
                         if !uv.is_positive() { continue; }
                         let bounds = selection_rect(layer, uv);
                         let lr = on_screen(bounds);
@@ -3441,6 +3722,9 @@ impl StudioLiteApp {
                 };
                 let mut changed_layer = None;
                 let mut bar_action = None;
+                let is_portrait = self.profile.is_portrait;
+                let cw = self.profile.width as f32;
+                let ch = self.profile.height as f32;
 
                 if let Some(layer) = self
                     .active_scene_mut()
@@ -3542,6 +3826,67 @@ impl StudioLiteApp {
                                         bar_action = Some(action);
                                     }
                                 }
+                                if is_portrait && !layer.locked {
+                                    ui.separator();
+                                    for (lbl, tip, slot) in [
+                                        (
+                                            "Auto Portrait",
+                                            "Fit width cleanly and center for 9:16 portrait",
+                                            3u8,
+                                        ),
+                                        (
+                                            "Bot",
+                                            "Snap layer to bottom of 9:16 portrait canvas",
+                                            2u8,
+                                        ),
+                                        (
+                                            "Mid",
+                                            "Center layer vertically on 9:16 portrait canvas",
+                                            1u8,
+                                        ),
+                                        ("Top", "Snap layer to top of 9:16 portrait canvas", 0u8),
+                                    ] {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(RichText::new(lbl).size(11.0))
+                                                    .min_size(Vec2::new(0.0, DOCK_BUTTON_H)),
+                                            )
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                        {
+                                            let aspect = if layer.source_width > 1.0
+                                                && layer.source_height > 1.0
+                                            {
+                                                layer.source_width / layer.source_height
+                                            } else if layer.width > 1.0 && layer.height > 1.0 {
+                                                layer.width / layer.height
+                                            } else {
+                                                16.0 / 9.0
+                                            };
+                                            if slot == 3 {
+                                                // Auto Portrait: full width, preserve aspect, center vertically
+                                                let w = cw;
+                                                let h = (w / aspect).min(ch).max(64.0);
+                                                layer.width = w;
+                                                layer.height = h;
+                                                layer.x = (cw - w) * 0.5;
+                                                layer.y = (ch - h) * 0.5;
+                                            } else {
+                                                let w = cw;
+                                                let h = (w / aspect).min(ch * 0.5).max(64.0);
+                                                layer.width = w;
+                                                layer.height = h;
+                                                layer.x = (cw - w) * 0.5;
+                                                layer.y = match slot {
+                                                    0 => 0.0,
+                                                    1 => (ch - h) * 0.5,
+                                                    _ => (ch - h).max(0.0),
+                                                };
+                                            }
+                                            modified = true;
+                                        }
+                                    }
+                                }
                             });
                         }
 
@@ -3566,6 +3911,33 @@ impl StudioLiteApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_adaptation_keeps_canvas_and_never_raises_fps_or_bitrate() {
+        for (w, h) in [(1080, 1920), (1920, 1080)] {
+            let metrics = LiveHealthMetrics {
+                cpu_usage: 1.0,
+                memory_usage: 0.5,
+                gpu3d_usage: 0.5,
+                render_no_stutter_ratio: 1.0,
+                encode_no_stutter_ratio: 1.0,
+                push_no_stutter_ratio: 1.0,
+                current_width: w,
+                current_height: h,
+                current_fps: 30,
+                current_bitrate_kbps: 6000,
+                is_portrait: h > w,
+            };
+            let proposal = evaluate_auto_adapt(&metrics).unwrap();
+            let safe = constrain_live_adaptation(proposal.clone(), (w, h, 30, 6000)).unwrap();
+            assert_eq!(
+                (safe.width, safe.height, safe.fps, safe.bitrate_kbps),
+                (w, h, 30, 4000)
+            );
+            assert!(constrain_live_adaptation(proposal.clone(), (w, h, 30, 4000)).is_none());
+            assert!(constrain_live_adaptation(proposal, (w, h, 30, 2500)).is_none());
+        }
+    }
 
     #[test]
     fn default_canvas_drag_preserves_ratio_and_shift_drag_stretches_freely() {
@@ -3700,6 +4072,79 @@ mod tests {
     }
 
     #[test]
+    fn alert_frame_survives_idle_and_only_grows() {
+        let layer = ObsLayer {
+            kind: LayerKind::Browser,
+            source_width: 1000.,
+            source_height: 1000.,
+            ..Default::default()
+        };
+        let mut memo = HashMap::new();
+        let a = Rect::from_min_max(Pos2::new(0.1, 0.2), Pos2::new(0.5, 0.6));
+        let b = Rect::from_min_max(Pos2::new(0.3, 0.4), Pos2::new(0.7, 0.5));
+        remember_browser_frame(&mut memo, &layer, a);
+        let idle = browser_hit_uv(&layer, Rect::ZERO);
+        assert!(!idle.is_positive());
+        assert_eq!(
+            selected_frame_uv(&layer, idle, memo.get(&layer.id).copied()),
+            a
+        );
+        remember_browser_frame(&mut memo, &layer, b);
+        remember_browser_frame(&mut memo, &layer, Rect::ZERO);
+        let union = memo[&layer.id];
+        assert_eq!(union, a.union(b));
+        assert_eq!(selected_frame_uv(&layer, b, Some(union)), union);
+        assert_eq!(selected_frame_uv(&layer, idle, Some(union)), union);
+    }
+
+    #[test]
+    fn browser_frame_ignores_glints_and_full_overlays() {
+        let layer = ObsLayer {
+            kind: LayerKind::Browser,
+            source_width: 1000.,
+            source_height: 1000.,
+            ..Default::default()
+        };
+        let mut memo = HashMap::new();
+        for end in [
+            Pos2::new(0.9, 1.),
+            Pos2::new(1., 1.),
+            Pos2::new(0.023, 0.7),
+            Pos2::new(0.7, 0.023),
+        ] {
+            remember_browser_frame(&mut memo, &layer, Rect::from_min_max(Pos2::ZERO, end));
+        }
+        assert!(memo.is_empty());
+    }
+
+    #[test]
+    fn browser_frame_maps_crop_and_both_flips() {
+        let layer = ObsLayer {
+            kind: LayerKind::Browser,
+            source_width: 800.,
+            source_height: 800.,
+            crop_left: 200.,
+            crop_top: 200.,
+            crop_bottom: 200.,
+            crop_right: 200.,
+            flip_h: true,
+            flip_v: true,
+            ..Default::default()
+        };
+        let raw = Rect::from_min_max(Pos2::new(0.25, 0.375), Pos2::new(0.5, 0.5));
+        let mapped = browser_hit_uv(&layer, raw);
+        assert_eq!(
+            selected_frame_uv(&layer, Rect::ZERO, Some(mapped)),
+            Rect::from_min_max(Pos2::new(0.5, 0.5), Pos2::new(1., 0.75))
+        );
+        let outside = Rect::from_min_max(Pos2::ZERO, Pos2::new(0.125, 0.125));
+        assert_eq!(
+            selected_frame_uv(&layer, Rect::ZERO, Some(browser_hit_uv(&layer, outside))),
+            DEFAULT_IDLE_FRAME
+        );
+    }
+
+    #[test]
     fn idle_browser_is_click_through_but_has_a_selected_transform_frame() {
         for (width, height) in [(1080.0, 1920.0), (1920.0, 1080.0)] {
             let layer = ObsLayer {
@@ -3712,10 +4157,10 @@ mod tests {
             };
             let idle = browser_hit_uv(&layer, Rect::from_min_max(Pos2::ZERO, Pos2::ZERO));
             assert!(!idle.is_positive());
-            let frame = selected_frame_uv(&layer, idle);
-            assert_eq!(frame, FULL_VIEWPORT);
+            let frame = selected_frame_uv(&layer, idle, None);
+            assert_eq!(frame, DEFAULT_IDLE_FRAME);
             let bounds = selection_rect(&layer, frame);
-            assert_eq!(bounds.size(), Vec2::new(width, height));
+            assert!((bounds.size() - Vec2::new(width, height) * 0.3).length() < 0.001);
             assert_eq!(
                 hit_test_handles(bounds, bounds.center(), 9.0),
                 Some(DragHandle::MoveInside)
@@ -3725,7 +4170,7 @@ mod tests {
             }
             let alert = Rect::from_min_max(Pos2::ZERO, Pos2::new(0.5, 0.25));
             assert_eq!(
-                selected_frame_uv(&layer, browser_hit_uv(&layer, alert)),
+                selected_frame_uv(&layer, browser_hit_uv(&layer, alert), None),
                 alert
             );
         }
@@ -3973,5 +4418,46 @@ mod reconnect_and_frame_tests {
         drop(image);
         assert_eq!(frames.len(), 1);
         assert!(Arc::into_inner(frames.pop().unwrap()).is_some());
+    }
+
+    #[test]
+    fn avatar_lru_eviction_keeps_budget_at_128_and_pins_host_and_recent_rows() {
+        assert_eq!(crate::obs_model::MAX_AVATAR_TEXTURES, 128);
+        let mut textures = HashMap::new();
+        let mut raw_images = HashMap::new();
+        let mut lru = VecDeque::new();
+        for key in [
+            "https://cdn/host.png",
+            "https://cdn/old.png",
+            "https://cdn/recent.png",
+        ] {
+            textures.insert(key.to_string(), ());
+            raw_images.insert(key.to_string(), ());
+            lru.push_back(key.to_string());
+        }
+        // All three are still in the 300-item feed, but only host + recent are pinned.
+        let active: HashSet<&str> = [
+            "https://cdn/host.png",
+            "https://cdn/old.png",
+            "https://cdn/recent.png",
+        ]
+        .into_iter()
+        .collect();
+        let pinned: HashSet<&str> = ["https://cdn/host.png", "https://cdn/recent.png"]
+            .into_iter()
+            .collect();
+        evict_avatar_cache(
+            &mut textures,
+            &mut raw_images,
+            &mut lru,
+            3,
+            &active,
+            &pinned,
+        );
+        assert_eq!(textures.len(), 2);
+        assert_eq!(raw_images.len(), 2);
+        assert!(textures.contains_key("https://cdn/host.png"));
+        assert!(textures.contains_key("https://cdn/recent.png"));
+        assert!(!textures.contains_key("https://cdn/old.png"));
     }
 }

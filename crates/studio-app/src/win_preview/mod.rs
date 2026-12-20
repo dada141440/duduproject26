@@ -20,14 +20,16 @@ pub use pool::{clear_frame_buffers, recycle_frame_buffer, take_frame_buffer};
 const MAX_ICO_BYTES: u64 = 4 * 1024 * 1024;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
+#[cfg(test)]
+use composer::{
+    FRAME_DIGEST_IV, compute_image_alpha_bounds, compute_preview_dimensions, mix_frame_digest,
+};
 pub use composer::{PreviewImageCache, compose_local_obs_preview, preview_frame_fingerprint};
 #[cfg(any(test, target_os = "windows"))]
 use composer::{
     compute_cropped_source_rect, is_valid_print_window_bgra, map_source_rect_for_dc_dpi,
     rects_overlap_meaningfully,
 };
-#[cfg(test)]
-use composer::{compute_image_alpha_bounds, compute_preview_dimensions};
 #[cfg(test)]
 use media::decode_ico_best_rgba;
 pub use media::{
@@ -37,11 +39,11 @@ pub use media::{
 #[cfg(target_os = "windows")]
 use win32::win32_gdi;
 pub use win32::{
-    OwnedWin32WindowIcons, WinMultimediaTimerGuard, apply_window_topmost_titled,
-    apply_window_transparency_titled, attach_parent_console_if_needed,
+    OwnedWin32WindowIcons, WinMultimediaTimerGuard, apply_window_click_through_titled,
+    apply_window_topmost_titled, apply_window_transparency_titled, attach_parent_console_if_needed,
     augment_catalog_with_win32_windows, detach_window_owner_titled,
     disable_current_process_eco_qos, enable_per_monitor_dpi_awareness,
-    focus_existing_window_titled, foreground_fullscreen_other_process,
+    focus_existing_window_titled, foreground_fullscreen_other_process, is_global_ctrl_shift_l_down,
     optimize_media_child_processes, set_current_thread_below_normal, trim_process_working_set,
 };
 
@@ -558,6 +560,15 @@ mod tests {
         assert_ne!(preview_frame_fingerprint(&a), preview_frame_fingerprint(&b));
         let c = ColorImage::new([320, 181], Color32::from_rgb(12, 34, 56));
         assert_ne!(preview_frame_fingerprint(&b), preview_frame_fingerprint(&c));
+        assert_eq!(FRAME_DIGEST_IV, studio_core::PIPE_TAG_IV);
+        assert_eq!(
+            mix_frame_digest(1920, 1080, 0x89ab_cdef),
+            0xc9ff_b981_f00e_b191
+        );
+        assert_eq!(
+            mix_frame_digest(1280, 720, 0x0000_0000),
+            0xc58d_8f1d_9ec2_84f8
+        );
     }
 
     #[cfg(target_os = "windows")]

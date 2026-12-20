@@ -550,6 +550,22 @@ function resolveLayerWithLiveSourceSize(layer, entry = null) {
     return safeLayer;
   }
   const backend = String(entry.backend || '');
+  // Display-scaled native Browser Sources deliver a smaller SharedMemory texture while keeping
+  // logical sourceWidth/sourceHeight intact for the editor UI; map the capture texture to layer.width/height.
+  if (backend === 'ls_browser' && String(entry.kind || '').toLowerCase() === 'browser') {
+    const capW = Number(entry.captureWidth) || 0;
+    const capH = Number(entry.captureHeight) || 0;
+    const hasCrop =
+      (Number(safeLayer.cropLeft) || 0) > 0 ||
+      (Number(safeLayer.cropTop) || 0) > 0 ||
+      (Number(safeLayer.cropRight) || 0) > 0 ||
+      (Number(safeLayer.cropBottom) || 0) > 0;
+    if (!hasCrop && Number.isFinite(capW) && capW >= 16 && Number.isFinite(capH) && capH >= 16) {
+      safeLayer.sourceWidth = capW;
+      safeLayer.sourceHeight = capH;
+    }
+    return safeLayer;
+  }
   const isLiveCaptureBackend =
     backend === 'ls_game' ||
     backend === 'ls_game_client_wgc' ||

@@ -1,5 +1,9 @@
 'use strict';
 
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
 const BLOAT_EXCLUSIONS = Object.freeze([
   'lynx.dll',
   'lynx_core.js',
@@ -1124,6 +1128,873 @@ function buildAudioSettingParam(ch = {}) {
   return param;
 }
 
+// Provenance: mediasdk_proto.json ls_audiofilter.AUDIO_FILTER_TYPE & MediaSDK_V2/plugins/*_audio_filter.dll
+// Verified against MediaSDK_Server.exe (1.41.2), mediasdk.dll, sami_mdsp_effect_audio_filter.dll, and audioeffect.dll (Jukedeck::MusicDSP v16.0.0).
+const AUDIO_FILTER_TYPE = Object.freeze({
+  NONE: 0,
+  SPEEX_NOISE_SUPPRESS: 1,
+  SAMI_NOISE_SUPPRESS: 2,
+  SAMI_COMMON_METRICS: 3,
+  SAMI_MDSP_EFFECT: 4,
+});
+
+const AUDIO_FILTER_KINDS = Object.freeze([
+  'noise_suppression',
+  'gain',
+  'noise_gate',
+  'compressor',
+  'limiter',
+  'equalizer',
+  'auto_gain',
+  'echo_cancellation',
+]);
+
+const DEFAULT_AUDIO_FILTER_NAMES = Object.freeze({
+  noise_suppression: 'Noise Suppression',
+  gain: 'Gain',
+  noise_gate: 'Noise Gate',
+  compressor: 'Compressor',
+  limiter: 'Limiter',
+  equalizer: '3-Band Equalizer',
+  auto_gain: 'Auto Gain (AGC)',
+  echo_cancellation: 'Echo Cancellation (AEC)',
+});
+
+const AUDIO_FILTER_DEFAULTS = Object.freeze({
+  noise_suppression: Object.freeze({ method: 'auto', suppressDb: -30 }),
+  gain: Object.freeze({ gainDb: 0 }),
+  noise_gate: Object.freeze({
+    closeThresholdDb: -32,
+    openThresholdDb: -26,
+    attackMs: 25,
+    holdMs: 200,
+    releaseMs: 150,
+    attenuationDb: -75,
+  }),
+  compressor: Object.freeze({
+    ratio: 4,
+    thresholdDb: -18,
+    kneeDb: 6,
+    attackMs: 6,
+    releaseMs: 60,
+    outputGainDb: 0,
+    autoMakeupGain: false,
+  }),
+  limiter: Object.freeze({
+    thresholdDb: -6,
+    inputGainDb: 0,
+    releaseMs: 60,
+  }),
+  equalizer: Object.freeze({
+    lowGainDb: 0,
+    midGainDb: 0,
+    highGainDb: 0,
+  }),
+  auto_gain: Object.freeze({ mode: 'on' }),
+  echo_cancellation: Object.freeze({ mode: 'on' }),
+});
+
+function pickFirstDefined(...vals) {
+  for (const v of vals) {
+    if (v !== undefined && v !== null) return v;
+  }
+  return undefined;
+}
+
+function normalizeAudioFilterKind(rawKind) {
+  const s = String(rawKind || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  switch (s) {
+    case 'noise_suppression':
+    case 'noisesuppression':
+    case 'denoise':
+    case 'ans':
+    case 'speex':
+      return 'noise_suppression';
+    case 'gain':
+      return 'gain';
+    case 'noise_gate':
+    case 'noisegate':
+    case 'gate':
+      return 'noise_gate';
+    case 'compressor':
+      return 'compressor';
+    case 'limiter':
+      return 'limiter';
+    case 'equalizer':
+    case 'equaliser':
+    case 'eq':
+    case 'eq_3band':
+    case 'three_band_eq':
+      return 'equalizer';
+    case 'auto_gain':
+    case 'autogain':
+    case 'agc':
+      return 'auto_gain';
+    case 'echo_cancellation':
+    case 'echocancellation':
+    case 'aec':
+      return 'echo_cancellation';
+    default:
+      return '';
+  }
+}
+
+function normalizeNoiseSuppressionMethod(rawMethod) {
+  const s = String(rawMethod || '')
+    .trim()
+    .toLowerCase();
+  if (s === 'speex' || s === 'low_cpu') return 'speex';
+  if (s === 'ai' || s === 'lyrax' || s === 'rnnoise') return 'ai';
+  return 'auto';
+}
+
+function normalizeDspToggleMode(rawMode) {
+  const s = String(rawMode || '')
+    .trim()
+    .toLowerCase();
+  return s === 'auto' ? 'auto' : 'on';
+}
+
+function normalizeAudioFilterConfig(rawFilter, fallbackIndex = 0) {
+  if (!rawFilter || typeof rawFilter !== 'object') return null;
+  const kind = normalizeAudioFilterKind(rawFilter.kind || rawFilter.type);
+  if (!kind) return null;
+
+  const rawId = String(rawFilter.id || '').trim();
+  const id = rawId || `flt_${kind}_${fallbackIndex}`;
+  const rawName = String(rawFilter.name || '').trim();
+  const name = rawName || DEFAULT_AUDIO_FILTER_NAMES[kind] || kind;
+  const enabled = rawFilter.enabled === undefined ? true : Boolean(rawFilter.enabled);
+
+  switch (kind) {
+    case 'noise_suppression': {
+      const method = normalizeNoiseSuppressionMethod(rawFilter.method);
+      const rawDb = pickFirstDefined(
+        rawFilter.suppressDb,
+        rawFilter.suppress_db,
+        rawFilter.suppressLevel,
+        rawFilter.suppress_level
+      );
+      const suppressDb = Math.round(clampFinite(rawDb, -60, -1, -30));
+      const rawPreset = String(rawFilter.preset || '').trim().toLowerCase();
+      const preset = rawPreset === 'auto' || Number(rawFilter.ansOption) === 5 ? 'auto' : '';
+      return { id, kind, name, enabled, method, suppressDb, ...(preset ? { preset } : {}) };
+    }
+    case 'gain': {
+      const rawDb = pickFirstDefined(rawFilter.gainDb, rawFilter.gain_db, rawFilter.db);
+      return {
+        id,
+        kind,
+        name,
+        enabled,
+        gainDb: clampFinite(rawDb, -30, 30, 0),
+      };
+    }
+    case 'noise_gate': {
+      const openThresholdDb = clampFinite(
+        pickFirstDefined(rawFilter.openThresholdDb, rawFilter.open_threshold_db),
+        -70,
+        0,
+        -26
+      );
+      const rawClose = clampFinite(
+        pickFirstDefined(rawFilter.closeThresholdDb, rawFilter.close_threshold_db),
+        -70,
+        0,
+        -32
+      );
+      const closeThresholdDb = Math.min(openThresholdDb, rawClose);
+      return {
+        id,
+        kind,
+        name,
+        enabled,
+        closeThresholdDb,
+        openThresholdDb,
+        attackMs: clampFinite(pickFirstDefined(rawFilter.attackMs, rawFilter.attack_ms), 1, 150, 25),
+        holdMs: clampFinite(pickFirstDefined(rawFilter.holdMs, rawFilter.hold_ms), 1, 1500, 200),
+        releaseMs: clampFinite(
+          pickFirstDefined(rawFilter.releaseMs, rawFilter.release_ms),
+          1,
+          3000,
+          150
+        ),
+        attenuationDb: clampFinite(
+          pickFirstDefined(
+            rawFilter.attenuationDb,
+            rawFilter.attenuation_db,
+            rawFilter.noiseFloorDb,
+            rawFilter.noise_floor_db
+          ),
+          -75,
+          0,
+          -75
+        ),
+      };
+    }
+    case 'compressor': {
+      const rawAutoMakeup = pickFirstDefined(
+        rawFilter.autoMakeupGain,
+        rawFilter.auto_makeup_gain
+      );
+      return {
+        id,
+        kind,
+        name,
+        enabled,
+        ratio: clampFinite(rawFilter.ratio, 1, 32, 4),
+        thresholdDb: clampFinite(
+          pickFirstDefined(rawFilter.thresholdDb, rawFilter.threshold_db),
+          -60,
+          0,
+          -18
+        ),
+        kneeDb: clampFinite(pickFirstDefined(rawFilter.kneeDb, rawFilter.knee_db), 0, 24, 6),
+        attackMs: clampFinite(
+          pickFirstDefined(rawFilter.attackMs, rawFilter.attack_ms),
+          0.1,
+          250,
+          6
+        ),
+        releaseMs: clampFinite(
+          pickFirstDefined(rawFilter.releaseMs, rawFilter.release_ms),
+          1,
+          1000,
+          60
+        ),
+        outputGainDb: clampFinite(
+          pickFirstDefined(
+            rawFilter.outputGainDb,
+            rawFilter.output_gain_db,
+            rawFilter.makeupGainDb,
+            rawFilter.makeup_gain_db
+          ),
+          -32,
+          32,
+          0
+        ),
+        autoMakeupGain: Boolean(rawAutoMakeup),
+      };
+    }
+    case 'limiter': {
+      return {
+        id,
+        kind,
+        name,
+        enabled,
+        thresholdDb: clampFinite(
+          pickFirstDefined(
+            rawFilter.thresholdDb,
+            rawFilter.threshold_db,
+            rawFilter.ceilingDb,
+            rawFilter.ceiling_db
+          ),
+          -24,
+          0,
+          -6
+        ),
+        inputGainDb: clampFinite(
+          pickFirstDefined(rawFilter.inputGainDb, rawFilter.input_gain_db),
+          0,
+          24,
+          0
+        ),
+        releaseMs: clampFinite(
+          pickFirstDefined(rawFilter.releaseMs, rawFilter.release_ms),
+          1,
+          1000,
+          60
+        ),
+      };
+    }
+    case 'equalizer': {
+      return {
+        id,
+        kind,
+        name,
+        enabled,
+        lowGainDb: clampFinite(
+          pickFirstDefined(rawFilter.lowGainDb, rawFilter.low_gain_db),
+          -20,
+          20,
+          0
+        ),
+        midGainDb: clampFinite(
+          pickFirstDefined(rawFilter.midGainDb, rawFilter.mid_gain_db),
+          -20,
+          20,
+          0
+        ),
+        highGainDb: clampFinite(
+          pickFirstDefined(rawFilter.highGainDb, rawFilter.high_gain_db),
+          -20,
+          20,
+          0
+        ),
+      };
+    }
+    case 'auto_gain': {
+      return {
+        id,
+        kind,
+        name,
+        enabled,
+        mode: normalizeDspToggleMode(rawFilter.mode),
+      };
+    }
+    case 'echo_cancellation': {
+      return {
+        id,
+        kind,
+        name,
+        enabled,
+        mode: normalizeDspToggleMode(rawFilter.mode),
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+function normalizeChannelAudioFilters(ch = {}, options = {}) {
+  const c = ch && typeof ch === 'object' ? ch : {};
+  if (Array.isArray(c.filters)) {
+    const out = [];
+    const seenIds = new Set();
+    for (let i = 0; i < c.filters.length; i += 1) {
+      const norm = normalizeAudioFilterConfig(c.filters[i], i);
+      if (!norm) continue;
+      let uniqueId = norm.id;
+      if (seenIds.has(uniqueId)) {
+        uniqueId = `${uniqueId}__${i}`;
+      }
+      seenIds.add(uniqueId);
+      out.push(uniqueId === norm.id ? norm : { ...norm, id: uniqueId });
+    }
+    return out;
+  }
+
+  // Backward-compatible synthesis when ch.filters is undefined (legacy ansOption/agcOption/aecOption).
+  const effKind = String(options.channelKind || c.kind || 'mic')
+    .trim()
+    .toLowerCase();
+  if (effKind !== 'mic') {
+    return [];
+  }
+  const { ansOption, agcOption } = normalizeAudioOptions(c.ansOption, c.agcOption);
+  const aecOption = normalizeAecOption(c.aecOption);
+  const legacy = [];
+  if (ansOption !== 0) {
+    legacy.push({
+      id: '__legacy_ans__',
+      kind: 'noise_suppression',
+      name: DEFAULT_AUDIO_FILTER_NAMES.noise_suppression,
+      enabled: true,
+      method: 'auto',
+      suppressDb: ansOptionToSpeexSuppressDb(ansOption),
+      ...(ansOption === 5 ? { preset: 'auto' } : {}),
+    });
+  }
+  if (agcOption !== 1) {
+    legacy.push({
+      id: '__legacy_agc__',
+      kind: 'auto_gain',
+      name: DEFAULT_AUDIO_FILTER_NAMES.auto_gain,
+      enabled: true,
+      mode: agcOption === 0 ? 'auto' : 'on',
+    });
+  }
+  if (aecOption !== 0) {
+    legacy.push({
+      id: '__legacy_aec__',
+      kind: 'echo_cancellation',
+      name: DEFAULT_AUDIO_FILTER_NAMES.echo_cancellation,
+      enabled: true,
+      mode: aecOption === 2 ? 'auto' : 'on',
+    });
+  }
+  return legacy;
+}
+
+function suppressDbToLyraxAnsOption(suppressDb, preset = '') {
+  if (String(preset || '').trim().toLowerCase() === 'auto') {
+    return 5; // AUDIO_ANS_AUTO
+  }
+  const db = clampFinite(suppressDb, -60, -1, -30);
+  if (db >= -20) return 1; // AUDIO_ANS_LOW (~ -15 dB)
+  if (db >= -37) return 2; // AUDIO_ANS_MEDIUM (~ -30 dB)
+  return 3; // AUDIO_ANS_HIGH (~ -45 dB)
+}
+
+function resolveEffectiveLyraxOptions(ch = {}) {
+  const c = ch && typeof ch === 'object' ? ch : {};
+  if (!Array.isArray(c.filters)) {
+    const { ansOption, agcOption } = normalizeAudioOptions(c.ansOption, c.agcOption);
+    const aecOption = normalizeAecOption(c.aecOption);
+    return {
+      ansOption,
+      agcOption,
+      aecOption,
+      lyraxAnsFilterId: ansOption !== 0 ? '__legacy_ans__' : '',
+    };
+  }
+
+  const filters = normalizeChannelAudioFilters(c, { channelKind: 'mic' });
+  let ansOption = 0;
+  let agcOption = 1;
+  let aecOption = 0;
+  let lyraxAnsFilterId = '';
+
+  const enabledLyraxAns = filters.find(
+    (f) => f.kind === 'noise_suppression' && f.enabled && f.method !== 'speex'
+  );
+  if (enabledLyraxAns) {
+    lyraxAnsFilterId = enabledLyraxAns.id;
+    ansOption = suppressDbToLyraxAnsOption(enabledLyraxAns.suppressDb, enabledLyraxAns.preset);
+  } else {
+    const dormantLyraxAns = filters.find(
+      (f) => f.kind === 'noise_suppression' && f.method !== 'speex'
+    );
+    if (dormantLyraxAns) {
+      lyraxAnsFilterId = dormantLyraxAns.id;
+    }
+  }
+
+  for (const f of filters) {
+    if (!f.enabled) continue;
+    if (f.kind === 'auto_gain') {
+      agcOption = f.mode === 'auto' ? 0 : 2;
+    } else if (f.kind === 'echo_cancellation') {
+      aecOption = f.mode === 'auto' ? 2 : 1;
+    }
+  }
+
+  return { ansOption, agcOption, aecOption, lyraxAnsFilterId };
+}
+
+function channelNeedsLyraxDsp(ch = {}) {
+  if (!ch || typeof ch !== 'object' || ch.isLyrax === false) return false;
+  if (ch.kind !== undefined && String(ch.kind || 'mic').trim().toLowerCase() !== 'mic') {
+    return false;
+  }
+  const { ansOption, agcOption, aecOption } = resolveEffectiveLyraxOptions(ch);
+  return ansOption !== 0 || agcOption !== 1 || aecOption !== 0;
+}
+
+function channelHasConfiguredLyraxDsp(ch = {}) {
+  if (!ch || typeof ch !== 'object' || ch.isLyrax === false) return false;
+  if (ch.kind !== undefined && String(ch.kind || 'mic').trim().toLowerCase() !== 'mic') {
+    return false;
+  }
+  if (!Array.isArray(ch.filters)) {
+    return channelNeedsLyraxDsp(ch);
+  }
+  const filters = normalizeChannelAudioFilters(ch, { channelKind: 'mic' });
+  return filters.some(
+    (f) =>
+      f.kind === 'auto_gain' ||
+      f.kind === 'echo_cancellation' ||
+      (f.kind === 'noise_suppression' && f.method !== 'speex')
+  );
+}
+
+// Disassembled from audioeffect.dll (Jukedeck::MusicDSP v16.0.0) plainToNormalised curves (RVA 0x5721e0..0x572530):
+function linNormMdsp(val, min, max) {
+  const t = Math.max(0, Math.min(1, (Number(val) - min) / (max - min)));
+  return Number(t.toFixed(7));
+}
+
+function skewNormMdsp(val, min, max, skew) {
+  const t = Math.max(0, Math.min(1, (Number(val) - min) / (max - min)));
+  return Number(Math.pow(t, 1 / skew).toFixed(7));
+}
+
+function buildSingleNodeMdspGraph(processorName, hasSidechainBus, parameters) {
+  const inputs = [{ audio_channels_layout: 'Stereo', is_active: true }];
+  if (hasSidechainBus) {
+    inputs.push({ audio_channels_layout: 'Stereo', is_active: false });
+  }
+  return {
+    connections: null,
+    node_id: 'processor_graph',
+    node_type: 'graph_container_node',
+    nodes: [
+      {
+        node_id: 'fx',
+        node_type: 'processor_node',
+        processor_audio_buses_configuration: {
+          inputs,
+          outputs: [{ audio_channels_layout: 'Stereo', is_active: true }],
+        },
+        processor_name: processorName,
+        processor_state: {
+          parameters,
+          version: '16.0.0',
+        },
+        version: '16.0.0',
+      },
+    ],
+    ports: [
+      {
+        internal_node_id: 'fx',
+        internal_node_port_index: 0,
+        port_direction: 'input',
+        port_index: 0,
+        port_type: 'audio',
+      },
+      {
+        internal_node_id: 'fx',
+        internal_node_port_index: 0,
+        port_direction: 'input',
+        port_index: 0,
+        port_type: 'parameter_change',
+      },
+      {
+        internal_node_id: 'fx',
+        internal_node_port_index: 0,
+        port_direction: 'output',
+        port_index: 0,
+        port_type: 'audio',
+      },
+    ],
+    version: '16.0.0',
+  };
+}
+
+const MDSP_GRAPH_SPECS = Object.freeze({
+  gain: Object.freeze({
+    fileName: 'mdsp_gain.json',
+    processorName: 'Gain',
+    hasSidechainBus: false,
+    parameters: Object.freeze({ 'Gain dB': 0.0 }),
+  }),
+  noise_gate: Object.freeze({
+    fileName: 'mdsp_gate.json',
+    processorName: 'Gate',
+    hasSidechainBus: true,
+    parameters: Object.freeze({
+      'Attack Time ms': 25.0,
+      'Hold Time ms': 200.0,
+      'Hysteresis dB': 6.0,
+      'Look Ahead': '1.5 ms',
+      'Noise Floor dB': -75.0,
+      'Release Time ms': 150.0,
+      'Threshold dB': -26.0,
+      'Use External Sidechain': false,
+    }),
+  }),
+  compressor: Object.freeze({
+    fileName: 'mdsp_compressor.json',
+    processorName: 'Compressor',
+    hasSidechainBus: true,
+    parameters: Object.freeze({
+      Attack: 6.0,
+      'Auto Makeup Gain': false,
+      Bypass: false,
+      'Knee dB': 6.0,
+      Lookahead: 0.0,
+      'Output Gain dB': 0.0,
+      Ratio: 4.0,
+      Release: 60.0,
+      'Sidechain Audition': false,
+      'Sidechain Filter Cutoff Frequency': 1000.0,
+      'Sidechain Filter Enabled': false,
+      'Sidechain Filter Mode': 'LowPass',
+      'Sidechain Filter Resonance': 1.0,
+      'Threshold dB': -18.0,
+      'Use External Sidechain': false,
+    }),
+  }),
+  limiter: Object.freeze({
+    fileName: 'mdsp_limiter.json',
+    processorName: 'Limiter',
+    hasSidechainBus: false,
+    parameters: Object.freeze({
+      'Audition Unity Gain': false,
+      Bypass: false,
+      'Ceiling dB': -6.0,
+      'Input Gain dB': 0.0,
+      Lookahead: 0.0,
+      Release: 60.0,
+    }),
+  }),
+  equalizer: Object.freeze({
+    fileName: 'mdsp_equalizer.json',
+    processorName: 'Equaliser',
+    hasSidechainBus: false,
+    parameters: Object.freeze({
+      'Filter 1 Bypass': false,
+      'Filter 1 Freq': 100.0,
+      'Filter 1 Gain dB': 0.0,
+      'Filter 1 Mode': 'LowShelf',
+      'Filter 1 Q': 0.70710678,
+      'Filter 2 Bypass': false,
+      'Filter 2 Freq': 1000.0,
+      'Filter 2 Gain dB': 0.0,
+      'Filter 2 Mode': 'Bell',
+      'Filter 2 Q': 1.0,
+      'Filter 3 Bypass': false,
+      'Filter 3 Freq': 8000.0,
+      'Filter 3 Gain dB': 0.0,
+      'Filter 3 Mode': 'HighShelf',
+      'Filter 3 Q': 0.70710678,
+      'Filter 4 Bypass': true,
+      'Filter 4 Freq': 500.0,
+      'Filter 4 Gain dB': 0.0,
+      'Filter 4 Mode': 'Bell',
+      'Filter 4 Q': 1.0,
+      'Filter 5 Bypass': true,
+      'Filter 5 Freq': 1000.0,
+      'Filter 5 Gain dB': 0.0,
+      'Filter 5 Mode': 'Bell',
+      'Filter 5 Q': 1.0,
+      'Filter 6 Bypass': true,
+      'Filter 6 Freq': 2000.0,
+      'Filter 6 Gain dB': 0.0,
+      'Filter 6 Mode': 'Bell',
+      'Filter 6 Q': 1.0,
+      'Filter 7 Bypass': true,
+      'Filter 7 Freq': 4000.0,
+      'Filter 7 Gain dB': 0.0,
+      'Filter 7 Mode': 'Bell',
+      'Filter 7 Q': 1.0,
+      'Filter 8 Bypass': true,
+      'Filter 8 Freq': 8000.0,
+      'Filter 8 Gain dB': 0.0,
+      'Filter 8 Mode': 'Bell',
+      'Filter 8 Q': 1.0,
+      'Gain dB': 0.0,
+    }),
+  }),
+});
+
+function buildMdspGraphObject(processorKey) {
+  const spec = MDSP_GRAPH_SPECS[processorKey];
+  if (!spec) {
+    throw new Error(`Unsupported MDSP processor key: ${processorKey}`);
+  }
+  return buildSingleNodeMdspGraph(spec.processorName, spec.hasSidechainBus, {
+    ...spec.parameters,
+  });
+}
+
+function buildMdspGraphJson(processorKey) {
+  return JSON.stringify(buildMdspGraphObject(processorKey));
+}
+
+function resolveDefaultMdspGraphDir(customDir) {
+  const explicit = String(customDir || process.env.TTL_MDSP_GRAPH_DIR || '').trim();
+  if (explicit) return explicit;
+  const userData = String(process.env.TTL_USERDATA_DIR || '').trim();
+  if (userData) return path.join(userData, 'mdsp_graphs_v1');
+  return path.join(os.tmpdir(), 'tiktok-studio-lite-mdsp-v1');
+}
+
+const mdspGraphFileCache = new Map();
+
+function ensureMdspGraphFile(processorKey, customDir) {
+  const spec = MDSP_GRAPH_SPECS[processorKey];
+  if (!spec) {
+    throw new Error(`Unsupported MDSP processor key: ${processorKey}`);
+  }
+  const dir = resolveDefaultMdspGraphDir(customDir);
+  const targetPath = path.join(dir, spec.fileName);
+  if (mdspGraphFileCache.get(targetPath) && fs.existsSync(targetPath)) {
+    return targetPath;
+  }
+  fs.mkdirSync(dir, { recursive: true });
+  const jsonText = buildMdspGraphJson(processorKey);
+  let needsWrite = true;
+  try {
+    const st = fs.statSync(targetPath);
+    if (st.isFile() && st.size === Buffer.byteLength(jsonText, 'utf8')) {
+      needsWrite = false;
+    }
+  } catch {}
+  if (needsWrite) {
+    const tmpPath = `${targetPath}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, jsonText, 'utf8');
+      fs.renameSync(tmpPath, targetPath);
+    } catch {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+      fs.writeFileSync(targetPath, jsonText, 'utf8');
+    }
+  }
+  mdspGraphFileCache.set(targetPath, true);
+  return targetPath;
+}
+
+function ensureMdspGraphFiles(customDir) {
+  const out = {};
+  for (const key of Object.keys(MDSP_GRAPH_SPECS)) {
+    out[key] = ensureMdspGraphFile(key, customDir);
+  }
+  return out;
+}
+
+// SAMIMdspEffectFilter::Init (sami_mdsp_effect_audio_filter.dll RVA 0x10e7e & 0x11776) requires
+// mdspParam to be a NON-EMPTY JSON array of { portIndex: 0, parameterIndex, value } objects.
+function buildMdspParamArray(filter) {
+  switch (filter.kind) {
+    case 'gain':
+      return [
+        {
+          portIndex: 0,
+          parameterIndex: 0,
+          value: skewNormMdsp(filter.gainDb, -70.0, 35.0, 0.5),
+        },
+      ];
+    case 'noise_gate': {
+      const hysteresisDb = clampFinite(
+        filter.openThresholdDb - filter.closeThresholdDb,
+        0.0,
+        24.0,
+        6.0
+      );
+      return [
+        { portIndex: 0, parameterIndex: 0, value: linNormMdsp(filter.openThresholdDb, -70.0, 6.0) },
+        { portIndex: 0, parameterIndex: 1, value: linNormMdsp(hysteresisDb, 0.0, 24.0) },
+        { portIndex: 0, parameterIndex: 2, value: linNormMdsp(filter.attackMs, 0.02, 150.0) },
+        { portIndex: 0, parameterIndex: 3, value: linNormMdsp(filter.holdMs, 1.0, 1500.0) },
+        { portIndex: 0, parameterIndex: 4, value: linNormMdsp(filter.releaseMs, 0.1, 3000.0) },
+        { portIndex: 0, parameterIndex: 5, value: linNormMdsp(filter.attenuationDb, -75.0, 0.0) },
+      ];
+    }
+    case 'compressor':
+      return [
+        { portIndex: 0, parameterIndex: 0, value: 0 },
+        { portIndex: 0, parameterIndex: 1, value: skewNormMdsp(filter.ratio, 1.0, 40.0, 2.5) },
+        {
+          portIndex: 0,
+          parameterIndex: 2,
+          value: skewNormMdsp(filter.thresholdDb, -70.0, 0.0, 0.5),
+        },
+        { portIndex: 0, parameterIndex: 3, value: skewNormMdsp(filter.kneeDb, 0.0, 70.0, 2.0) },
+        {
+          portIndex: 0,
+          parameterIndex: 4,
+          value: skewNormMdsp(filter.attackMs, 0.005, 250.0, 2.0),
+        },
+        {
+          portIndex: 0,
+          parameterIndex: 5,
+          value: skewNormMdsp(filter.releaseMs, 1.0, 2500.0, 3.0),
+        },
+        { portIndex: 0, parameterIndex: 6, value: filter.autoMakeupGain ? 1 : 0 },
+        { portIndex: 0, parameterIndex: 7, value: linNormMdsp(filter.outputGainDb, -35.0, 35.0) },
+      ];
+    case 'limiter':
+      return [
+        { portIndex: 0, parameterIndex: 0, value: 0 },
+        { portIndex: 0, parameterIndex: 1, value: linNormMdsp(filter.inputGainDb, 0.0, 24.0) },
+        {
+          portIndex: 0,
+          parameterIndex: 2,
+          value: skewNormMdsp(filter.thresholdDb, -24.0, 0.0, 0.75),
+        },
+        {
+          portIndex: 0,
+          parameterIndex: 3,
+          value: skewNormMdsp(filter.releaseMs, 1.0, 3000.0, 3.0),
+        },
+      ];
+    case 'equalizer':
+      return [
+        { portIndex: 0, parameterIndex: 4, value: linNormMdsp(filter.lowGainDb, -20.0, 20.0) },
+        { portIndex: 0, parameterIndex: 9, value: linNormMdsp(filter.midGainDb, -20.0, 20.0) },
+        { portIndex: 0, parameterIndex: 14, value: linNormMdsp(filter.highGainDb, -20.0, 20.0) },
+      ];
+    default:
+      throw new Error(`Unsupported MDSP filter kind: ${filter.kind}`);
+  }
+}
+
+function buildMdspParamJson(filter) {
+  return JSON.stringify(buildMdspParamArray(filter));
+}
+
+function buildNativeAudioFilterPlan(ch = {}, options = {}) {
+  const c = ch && typeof ch === 'object' ? ch : {};
+  const effKind = String(options.kind || c.kind || 'mic')
+    .trim()
+    .toLowerCase();
+  const useLyrax = effKind === 'mic' && Boolean(options.isLyrax);
+  const lyrax = resolveEffectiveLyraxOptions(c);
+  const normalizedFilters = normalizeChannelAudioFilters(c, { channelKind: effKind });
+
+  const nativeFilters = [];
+  for (const filter of normalizedFilters) {
+    if (filter.kind === 'auto_gain' || filter.kind === 'echo_cancellation') {
+      continue;
+    }
+    if (filter.kind === 'noise_suppression') {
+      if (useLyrax && filter.method !== 'speex' && filter.id === lyrax.lyraxAnsFilterId) {
+        continue;
+      }
+      const audioFilter = {
+        enable: Boolean(filter.enabled),
+        speexNoiseSuppressFilter: {
+          suppressLevel: filter.suppressDb,
+        },
+      };
+      nativeFilters.push({
+        clientFilterId: filter.id,
+        kind: filter.kind,
+        filterType: AUDIO_FILTER_TYPE.SPEEX_NOISE_SUPPRESS,
+        processorKey: 'speex',
+        createAudioFilter: audioFilter,
+        updateAudioFilter: audioFilter,
+        payloadJson: JSON.stringify(audioFilter),
+      });
+      continue;
+    }
+    if (MDSP_GRAPH_SPECS[filter.kind]) {
+      const modelFile = ensureMdspGraphFile(filter.kind, options.mdspGraphDir);
+      const mdspParam = buildMdspParamJson(filter);
+      const enable = Boolean(filter.enabled);
+      const createAudioFilter = {
+        enable,
+        samiMdspEffectFilter: {
+          modelFile,
+          resFilePath: '',
+          mdspParam,
+        },
+      };
+      const updateAudioFilter = {
+        enable,
+        samiMdspEffectFilter: {
+          mdspParam,
+        },
+      };
+      nativeFilters.push({
+        clientFilterId: filter.id,
+        kind: filter.kind,
+        filterType: AUDIO_FILTER_TYPE.SAMI_MDSP_EFFECT,
+        processorKey: filter.kind,
+        createAudioFilter,
+        updateAudioFilter,
+        payloadJson: JSON.stringify(updateAudioFilter),
+      });
+    }
+  }
+
+  return {
+    lyraxOptions: {
+      ansOption: lyrax.ansOption,
+      agcOption: lyrax.agcOption,
+      aecOption: lyrax.aecOption,
+    },
+    normalizedFilters,
+    nativeFilters,
+  };
+}
+
 // Verified against ls_fav.CreateParam in mediasdk_proto.json & 26898.5f49eb22.js
 
 function buildRecordStreamConfig({
@@ -1213,6 +2084,92 @@ function detectDefaultAudioChanges(channelEntries, defaultMicDevice, defaultSpea
   return changes;
 }
 
+// Verified against TikTok LIVE Studio 1.41.2 MediaSDK_Server.exe x64 disassembly + mediasdk_proto.json:
+// - ls_config.GetPerformance (RVA 0x42C4B0 -> PerformanceInfo):
+//   cpuGlobalUtilization (RVA 0x2750C7 + 0x275E20, PDH \Processor Information(_Total)\% Processor Utility),
+//   cpuGlobalUsage (RVA 0x275186 + 0x275E20, PDH \Processor(_Total)\% Processor Time),
+//   cpuUsage (RVA 0x275B60..0x275C33, MediaSDK_Server.exe process CPU %),
+//   memoryUsage (RVA 0x181564..0x1815BA, GlobalMemoryStatusEx physical RAM used %),
+//   sdkMemoryUsage (RVA 0x181656..0x1816AF, MediaSDK_Server.exe private working set % of total RAM)
+//   are ALL already 0..100 float percentages (e.g. idle cpuUsage = 0.23 means 0.23%, NOT 23%).
+// - ls_config.GetDeviceInfo (RVA 0x42C230 -> VideoAdapterInfo[]):
+//   gpu_3dTotal (RVA 0x276860..0x276927, system-wide 3D engine utilization 0..100 uint64) and
+//   gpu_3dUsage (RVA 0x276A40..0x276B42, MediaSDK_Server.exe 3D engine utilization 0..100 uint64)
+//   are BOTH already 0..100 integer percentages (decoded as decimal strings by protobufjs longs:String);
+//   isEncodeActive (RVA 0x42C3B4) marks the primary high-performance DXGI adapter.
+function normalizeMediaSdkPerf(rawPerf, rawDeviceInfo) {
+  const base = rawPerf && typeof rawPerf === 'object' && !Array.isArray(rawPerf) ? rawPerf : {};
+
+  const roundPerfPercent = (val) => {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num <= 0) return 0;
+    const clamped = Math.min(100, Math.max(0, num));
+    return Math.round(clamped * 10) / 10;
+  };
+
+  const directPerfRate = (obj, key) => {
+    if (!obj || !Object.prototype.hasOwnProperty.call(obj, key)) return null;
+    const val = obj[key];
+    if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+    return Math.min(100, Math.max(0, val));
+  };
+
+  const firstPositivePerfPercent = (candidates) => {
+    for (const val of candidates) {
+      const num = Number(val);
+      if (Number.isFinite(num) && num > 0) {
+        return roundPerfPercent(num);
+      }
+    }
+    return 0;
+  };
+
+  const adapterGpuRate = (dev) => {
+    if (!dev || typeof dev !== 'object') return 0;
+    return Math.max(roundPerfPercent(dev.gpu_3dTotal), roundPerfPercent(dev.gpu_3dUsage));
+  };
+
+  const info =
+    base.info && typeof base.info === 'object' && !Array.isArray(base.info) ? base.info : null;
+  const computedCpuRate = info
+    ? firstPositivePerfPercent([info.cpuGlobalUtilization, info.cpuGlobalUsage, info.cpuUsage])
+    : 0;
+  const computedMemRate = info
+    ? firstPositivePerfPercent([info.memoryUsage, info.sdkMemoryUsage])
+    : 0;
+
+  let computedGpuRate = 0;
+  const devices =
+    rawDeviceInfo && Array.isArray(rawDeviceInfo.devices) ? rawDeviceInfo.devices : [];
+  if (devices.length > 0) {
+    const activeAdapter = devices.find((d) => d && d.isEncodeActive === true) || devices[0];
+    const activeRate = adapterGpuRate(activeAdapter);
+    if (activeRate > 0) {
+      computedGpuRate = activeRate;
+    } else {
+      for (const dev of devices) {
+        const rate = adapterGpuRate(dev);
+        if (rate > computedGpuRate) computedGpuRate = rate;
+      }
+    }
+  }
+
+  const directCpu = directPerfRate(base, 'cpuRate');
+  const directMem = directPerfRate(base, 'memRate');
+  const directGpu = directPerfRate(base, 'gpuRate');
+
+  const normalized = {
+    ...base,
+    cpuRate: directCpu !== null ? directCpu : computedCpuRate,
+    memRate: directMem !== null ? directMem : computedMemRate,
+    gpuRate: directGpu !== null ? directGpu : computedGpuRate,
+  };
+  if (Object.prototype.hasOwnProperty.call(base, 'info')) {
+    normalized.info = base.info;
+  }
+  return normalized;
+}
+
 // Provenance: TikTok LIVE Studio 1.41.2 static/js/17507.154fdf0e.js, 97933.e38cb75f.js,
 // 28732.2638f707.js, 40693.87793bf9.js, async/97291.67755e8f.js, async/8504.a255e9e0.js
 
@@ -1235,6 +2192,7 @@ module.exports = {
   filterEnumeratedAppAudios,
   resolveAudioDeviceForChannel,
   detectDefaultAudioChanges,
+  normalizeMediaSdkPerf,
   resolveAppAudioTarget,
   normalizeEnumeratedAudioEncoders,
   normalizeVideoCodecLabel,
@@ -1250,5 +2208,24 @@ module.exports = {
   normalizeAecOption,
   clampFinite,
   buildAudioSettingParam,
+  AUDIO_FILTER_TYPE,
+  AUDIO_FILTER_KINDS,
+  AUDIO_FILTER_DEFAULTS,
+  normalizeAudioFilterKind,
+  normalizeAudioFilterConfig,
+  normalizeChannelAudioFilters,
+  suppressDbToLyraxAnsOption,
+  resolveEffectiveLyraxOptions,
+  channelNeedsLyraxDsp,
+  channelHasConfiguredLyraxDsp,
+  linNormMdsp,
+  skewNormMdsp,
+  buildMdspGraphObject,
+  buildMdspGraphJson,
+  ensureMdspGraphFile,
+  ensureMdspGraphFiles,
+  buildMdspParamArray,
+  buildMdspParamJson,
+  buildNativeAudioFilterPlan,
   buildRecordStreamConfig,
 };

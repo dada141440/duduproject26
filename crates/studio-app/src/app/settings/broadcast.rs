@@ -20,23 +20,60 @@ impl StudioLiteApp {
             440.0,
             &mut open,
             |ui, inner_w| {
-                ui.label(
-                    RichText::new("Stream Title")
-                        .color(TEXT_SECONDARY)
-                        .size(11.5),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Stream Title")
+                            .color(TEXT_SECONDARY)
+                            .size(11.5),
+                    );
+                    let title_chars = self.profile.room_title.chars().count();
+                    let counter_col = if title_chars > crate::obs_model::ROOM_TITLE_MAX_CHARS {
+                        STATE_RED
+                    } else if title_chars == crate::obs_model::ROOM_TITLE_MAX_CHARS {
+                        STATE_AMBER
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{title_chars} / {}",
+                                crate::obs_model::ROOM_TITLE_MAX_CHARS
+                            ))
+                            .color(counter_col)
+                            .size(11.0),
+                        );
+                    });
+                });
                 ui.add_space(2.0);
                 if ui
                     .add_enabled(
                         !self.is_live,
                         egui::TextEdit::singleline(&mut self.profile.room_title)
-                            .hint_text("Stream title...")
+                            .hint_text("Live Stream")
+                            .char_limit(crate::obs_model::ROOM_TITLE_MAX_CHARS)
                             .desired_width(inner_w)
                             .margin(Margin::symmetric(10, 6)),
                     )
                     .changed()
                 {
+                    crate::obs_model::clamp_room_title_input(&mut self.profile.room_title);
                     self.save_profile();
+                }
+                if self.profile.room_title.chars().count() > crate::obs_model::ROOM_TITLE_MAX_CHARS
+                    && !self.is_live
+                {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("TikTok allows at most 32 characters for stream titles.")
+                                .color(STATE_AMBER)
+                                .size(11.0),
+                        );
+                        if ui.small_button("Trim to 32").clicked() {
+                            crate::obs_model::clamp_room_title_input(&mut self.profile.room_title);
+                            self.save_profile();
+                        }
+                    });
                 }
 
                 ui.add_space(10.0);

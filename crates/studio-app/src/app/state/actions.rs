@@ -92,6 +92,44 @@ fn resize_snapshots(
     }
 }
 
+struct AlertWebRenderInput<'a> {
+    out_path: &'a Path,
+    kind: AlertKind,
+    username: &'a str,
+    body_text: &'a str,
+    count: u64,
+    diamonds: u64,
+    light_card: bool,
+    custom_css: &'a str,
+    avatar_data_url: &'a str,
+    bg_image_data_url: &'a str,
+    bg_override_rgba: Option<[u8; 4]>,
+}
+
+fn build_render_alert_card_params(input: &AlertWebRenderInput<'_>) -> Value {
+    let (kind_str, badge_text) = match input.kind {
+        AlertKind::Follow => ("follow", "NEW FOLLOWER"),
+        AlertKind::Gift => ("gift", "GIFT"),
+        AlertKind::Share => ("share", "SHARED LIVE"),
+    };
+    json!({
+        "outPath": input.out_path.to_string_lossy(),
+        "width": ALERT_BOX_DEFAULT_W,
+        "height": ALERT_BOX_DEFAULT_H,
+        "kind": kind_str,
+        "username": input.username,
+        "bodyText": input.body_text,
+        "badgeText": badge_text,
+        "count": input.count.max(1),
+        "diamonds": input.diamonds,
+        "lightCard": input.light_card,
+        "customCss": input.custom_css,
+        "avatarDataUrl": input.avatar_data_url,
+        "bgImageDataUrl": input.bg_image_data_url,
+        "bgOverrideRgba": input.bg_override_rgba.map_or(Value::Null, |rgba| json!(rgba)),
+    })
+}
+
 fn bump_generated_asset_payload(payload: &mut Value, path: &str) -> u64 {
     let next_rev = payload
         .get("assetRev")
@@ -108,6 +146,36 @@ fn bump_generated_asset_payload(payload: &mut Value, path: &str) -> u64 {
         });
     }
     next_rev
+}
+
+pub(super) fn repair_color_assets(profile: &mut ObsProfile, dir: &Path) -> Result<(), String> {
+    let mut failure = None;
+    for layer in profile
+        .scenes
+        .iter_mut()
+        .chain(
+            profile
+                .other_layout
+                .iter_mut()
+                .flat_map(|layout| layout.scenes.iter_mut()),
+        )
+        .flat_map(|scene| scene.layers.iter_mut())
+        .filter(|l| l.kind == LayerKind::Color)
+    {
+        let w = layer.source_width.round().clamp(16., 1920.) as u32;
+        let h = layer.source_height.round().clamp(16., 1920.) as u32;
+        let path = Path::new(&layer.image_path);
+        if path.parent() == Some(dir) && image::image_dimensions(path).ok() == Some((w, h)) {
+            continue;
+        }
+        match render_color_source_png(dir, &layer.id, layer.color_rgba, w, h) {
+            Ok((path, rw, rh)) => {
+                apply_generated_color_asset(layer, &path.to_string_lossy(), rw, rh);
+            }
+            Err(err) => failure = Some(err),
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 fn apply_generated_color_asset(layer: &mut ObsLayer, path: &str, rw: u32, rh: u32) -> u64 {
@@ -209,23 +277,18 @@ impl StudioLiteApp {
         true
     }
 
-    pub(in crate::app) fn spawn_bridge_boot(project_root: PathBuf, tx: mpsc::Sender<WorkerMsg>) {
+    pub(in crate::app) fn eager_cameras_for_boot(&self) -> bool {
+        studio_core::engine_updater::is_camera_installed(&self.project_root)
+            && self.profile_uses_camera()
+    }
+
+    pub(in crate::app) fn spawn_bridge_boot(
+        project_root: PathBuf,
+        eager_cameras: bool,
+        tx: mpsc::Sender<WorkerMsg>,
+    ) {
         thread::spawn(move || {
-            // Camera support is part of the engine. Older standalone installs that skipped it
-            // fetch the camera files once here, before MediaSDK loads its plug-ins.
-            if is_standalone_runtime_ready(&project_root)
-                && !studio_core::engine_updater::is_camera_installed(&project_root)
-            {
-                let cancel = AtomicBool::new(false);
-                let result = studio_core::engine_updater::install_camera_support(
-                    &project_root,
-                    &cancel,
-                    |prog| {
-                        let _ = tx.send(WorkerMsg::CameraProgress(prog));
-                    },
-                );
-                let _ = tx.send(WorkerMsg::CameraInstalled(result));
-            }
+            studio_core::engine_updater::cleanup_pending_camera_uninstall(&project_root);
             match BridgeClient::spawn_official_headless(&project_root) {
                 Ok(client) => {
                     let client = Arc::new(client);
@@ -241,8 +304,8 @@ impl StudioLiteApp {
                         ping,
                         auth,
                     });
-                    let include_cameras =
-                        studio_core::engine_updater::is_camera_installed(&project_root);
+                    let include_cameras = eager_cameras
+                        && studio_core::engine_updater::is_camera_installed(&project_root);
                     match client.call(
                         "mediasdk.listSources",
                         json!({"includeCameras":include_cameras}),
@@ -252,7 +315,10 @@ impl StudioLiteApp {
                             optimize_bridge_response_pids(&src);
                             let mut catalog = parse_hardware_catalog(&src);
                             augment_catalog_with_win32_windows(&mut catalog);
-                            let _ = tx.send(WorkerMsg::HardwareLoaded(Box::new(catalog)));
+                            let _ = tx.send(WorkerMsg::HardwareLoaded {
+                                catalog: Box::new(catalog),
+                                cameras_enumerated: include_cameras,
+                            });
                         }
                         Err(err) => {
                             let _ = tx.send(WorkerMsg::Error(format!("Device scan failed: {err}")));
@@ -260,6 +326,7 @@ impl StudioLiteApp {
                     }
                 }
                 Err(err) => {
+                    studio_core::diagnostic_log::error("bridge/start", &err);
                     if err == ENGINE_NOT_INSTALLED_ERR {
                         let _ = tx.send(WorkerMsg::EngineNotInstalled);
                     } else {
@@ -400,6 +467,7 @@ impl StudioLiteApp {
     /// Forces a clean tear-down (`ls_visual.Remove` -> USB `MuxConfiguration` restore) and
     /// recreation of a Mobile Cast receiver without mutating `obs_profile.json` on disk.
     pub(in crate::app) fn reconnect_mobile_cast_layer(&mut self, layer_id: &str) {
+        self.diagnostics.trace.reconnect();
         let next = self
             .mobile_cast_reconnect_nonces
             .get(layer_id)
@@ -436,12 +504,13 @@ impl StudioLiteApp {
         self.mobile_cast_states.clear();
         self.busy_label = Some("Restarting receiver...".into());
         let root = self.project_root.clone();
+        let eager_cameras = self.eager_cameras_for_boot();
         let tx = self.tx.clone();
         thread::spawn(move || {
             if let Some(old) = old_bridge {
                 old.shutdown();
             }
-            Self::spawn_bridge_boot(root, tx);
+            Self::spawn_bridge_boot(root, eager_cameras, tx);
         });
     }
 
@@ -491,6 +560,7 @@ impl StudioLiteApp {
 
     pub(in crate::app) fn mark_scene_dirty(&mut self) {
         self.scene_dirty = true;
+        self.preview_frames_after_sync = 0;
         self.save_profile();
     }
 
@@ -735,6 +805,14 @@ impl StudioLiteApp {
 
     /// Empty-stage quick add: a Display goes straight in, other kinds open Add Source.
     pub(in crate::app) fn quick_add_source(&mut self, kind: LayerKind) {
+        if kind == LayerKind::Camera
+            && (!self.hub.camera_active
+                || !studio_core::engine_updater::is_camera_installed(&self.project_root))
+        {
+            self.hub.camera_active = false;
+            self.hub.open = true;
+            return;
+        }
         if kind == LayerKind::Monitor
             && let Some(mon) = self.catalog.monitors.first().cloned()
         {
@@ -743,10 +821,9 @@ impl StudioLiteApp {
             return;
         }
         self.open_add_source_modal_for(kind);
-        if matches!(
-            kind,
-            LayerKind::Camera | LayerKind::Window | LayerKind::Game
-        ) {
+        if kind == LayerKind::Camera {
+            self.refresh_sources_with_cameras();
+        } else if matches!(kind, LayerKind::Window | LayerKind::Game) {
             self.refresh_sources_silent();
         }
     }
@@ -770,6 +847,7 @@ impl StudioLiteApp {
         {
             return;
         }
+        self.browser_frame_memo.clear();
         self.profile
             .switch_layout(width, height, || next_unique_id("scene"));
         self.program_scene_idx = self.profile.active_scene_idx;
@@ -809,6 +887,7 @@ impl StudioLiteApp {
         self.active_transition = None;
         self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
         self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
+        self.preview_frames_after_sync = 0;
         self.preview_texture = None;
         self.program_preview_texture = None;
         self.last_preview_tick = Instant::now() - Duration::from_secs(1);
@@ -863,6 +942,17 @@ impl StudioLiteApp {
             &snap,
             self.studio_mode,
         );
+        self.browser_frame_memo.retain(|id, _| {
+            let url = |scenes: &[ObsScene]| {
+                scenes
+                    .iter()
+                    .flat_map(|s| &s.layers)
+                    .find(|l| &l.id == id)
+                    .map(|l| l.source_key.clone())
+            };
+            let previous = url(&self.profile.scenes);
+            previous.is_some() && previous == url(&snap.scenes)
+        });
         self.profile.scenes = snap.scenes;
         self.history_rebase();
         let keep = self
@@ -924,6 +1014,7 @@ impl StudioLiteApp {
                 let w = layer.source_width.round().clamp(16.0, 1920.0) as u32;
                 let h = layer.source_height.round().clamp(16.0, 1920.0) as u32;
                 render_color_source_png(&gen_dir, &layer.id, layer.color_rgba, w, h)
+                    .inspect_err(|err| self.error_banner = Some(err.clone()))
                     .ok()
                     .map(|(path, rw, rh)| {
                         let p_str = path.to_string_lossy().into_owned();
@@ -1101,7 +1192,7 @@ impl StudioLiteApp {
             && self
                 .alert_bg_cached_image
                 .as_ref()
-                .is_none_or(|(p, _)| p != &bg_path)
+                .is_none_or(|(p, _, _)| p != &bg_path)
         {
             const MAX_ALERT_BG_SIDE: u32 = 1520;
             let decoded = std::fs::read(&bg_path)
@@ -1116,7 +1207,11 @@ impl StudioLiteApp {
                         img.into_rgba8()
                     }
                 });
-            self.alert_bg_cached_image = Some((bg_path.clone(), decoded));
+            let bg_data_url = decoded
+                .as_ref()
+                .and_then(crate::source_render::encode_rgba_png_data_url)
+                .unwrap_or_default();
+            self.alert_bg_cached_image = Some((bg_path.clone(), decoded, bg_data_url));
         } else if bg_path.is_empty() {
             self.alert_bg_cached_image = None;
         }
@@ -1132,6 +1227,184 @@ impl StudioLiteApp {
         if preview != program {
             self.render_scene_alerts(preview, &style_sig, &alert_css, bg_override_rgba);
         }
+        self.dispatch_due_alert_web_renders();
+    }
+
+    pub(in crate::app) fn next_alert_render_seq(&mut self, layer_id: &str) -> u64 {
+        let entry = self
+            .alert_render_seqs
+            .entry(layer_id.to_owned())
+            .or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    pub(in crate::app) fn is_alert_layer_displaying_card(&self, layer: &ObsLayer) -> bool {
+        if layer.kind != LayerKind::AlertBox {
+            return false;
+        }
+        if layer.alert_preview_always {
+            return true;
+        }
+        let now = Instant::now();
+        if self
+            .test_alert
+            .as_ref()
+            .is_some_and(|(id, _, end)| id == &layer.id && now < *end)
+        {
+            return true;
+        }
+        self.active_alert.as_ref().is_some_and(|(item, start)| {
+            start.elapsed().as_secs_f32() < layer.alert_duration_sec.clamp(2.0, 15.0)
+                && match item.kind {
+                    LiveFeedKind::Follow => layer.alert_show_follow,
+                    LiveFeedKind::Gift => layer.alert_show_gift,
+                    LiveFeedKind::Share => layer.alert_show_share,
+                    _ => false,
+                }
+        })
+    }
+
+    fn dispatch_due_alert_web_renders(&mut self) {
+        if self.alert_pending_web_jobs.is_empty() {
+            return;
+        }
+        let Some(client) = self.bridge.clone() else {
+            self.alert_pending_web_jobs.clear();
+            return;
+        };
+        let now = Instant::now();
+        let mut due_ids = Vec::new();
+        let mut earliest_wait: Option<Duration> = None;
+        for (lid, job) in &self.alert_pending_web_jobs {
+            if now >= job.due_at {
+                due_ids.push(lid.clone());
+            } else {
+                let rem = job.due_at.saturating_duration_since(now);
+                earliest_wait = Some(earliest_wait.map_or(rem, |cur| cur.min(rem)));
+            }
+        }
+        if let Some(wait) = earliest_wait {
+            self.egui_ctx.request_repaint_after(wait);
+        }
+        for lid in due_ids {
+            let Some(job) = self.alert_pending_web_jobs.remove(&lid) else {
+                continue;
+            };
+            if self.alert_render_seqs.get(&job.layer_id).copied() != Some(job.seq) {
+                continue;
+            }
+            let client = Arc::clone(&client);
+            let tx = self.tx.clone();
+            let ctx = self.egui_ctx.clone();
+            thread::spawn(move || {
+                let Ok(resp) = client.call(
+                    "mediasdk.renderAlertCard",
+                    job.params,
+                    Duration::from_secs(4),
+                ) else {
+                    return;
+                };
+                if resp.get("ok").and_then(Value::as_bool) == Some(false) || !job.out_path.is_file()
+                {
+                    return;
+                }
+                let width = resp
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .filter(|&w| w >= 16)
+                    .unwrap_or(ALERT_BOX_DEFAULT_W);
+                let height = resp
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .filter(|&h| h >= 16)
+                    .unwrap_or(ALERT_BOX_DEFAULT_H);
+                let _ = tx.send(WorkerMsg::AlertCardRendered {
+                    layer_id: job.layer_id,
+                    path: job.out_path.to_string_lossy().into_owned(),
+                    width,
+                    height,
+                    seq: job.seq,
+                });
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    pub(in crate::app) fn handle_alert_card_rendered(
+        &mut self,
+        layer_id: String,
+        path: String,
+        width: u32,
+        height: u32,
+        seq: u64,
+    ) {
+        if self.alert_render_seqs.get(&layer_id).copied() != Some(seq)
+            || !Path::new(&path).is_file()
+        {
+            return;
+        }
+        let preview = self.profile.active_scene_idx;
+        let program = self.program_scene_idx_safe();
+        let active_on_layer = [program, preview].into_iter().any(|idx| {
+            self.profile
+                .scenes
+                .get(idx)
+                .and_then(|sc| sc.layers.iter().find(|l| l.id == layer_id))
+                .is_some_and(|layer| self.is_alert_layer_displaying_card(layer))
+        });
+        if !active_on_layer {
+            return;
+        }
+
+        let mut updated_any = false;
+        let mut in_program = false;
+        for (idx, scene) in self.profile.scenes.iter_mut().enumerate() {
+            if let Some(layer) = scene
+                .layers
+                .iter_mut()
+                .find(|l| l.id == layer_id && l.kind == LayerKind::AlertBox)
+            {
+                layer.image_path.clone_from(&path);
+                layer.source_key.clone_from(&path);
+                bump_generated_asset_payload(&mut layer.payload, &path);
+                layer.source_width = width as f32;
+                layer.source_height = height as f32;
+                updated_any = true;
+                if idx == program {
+                    in_program = true;
+                }
+            }
+        }
+        for scene in &mut self.history_baseline.scenes {
+            if let Some(layer) = scene
+                .layers
+                .iter_mut()
+                .find(|l| l.id == layer_id && l.kind == LayerKind::AlertBox)
+            {
+                layer.image_path.clone_from(&path);
+                layer.source_key.clone_from(&path);
+                bump_generated_asset_payload(&mut layer.payload, &path);
+                layer.source_width = width as f32;
+                layer.source_height = height as f32;
+            }
+        }
+        if !updated_any {
+            return;
+        }
+
+        self.preview_worker.invalidate_image(&path);
+        self.alert_preview_texture = None;
+        self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+        self.preview_frames_after_sync = 0;
+        self.last_preview_tick = Instant::now() - Duration::from_secs(1);
+
+        if in_program {
+            self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
+            self.trigger_scene_sync();
+        }
     }
 
     fn render_scene_alerts(
@@ -1143,11 +1416,16 @@ impl StudioLiteApp {
     ) {
         let gen_dir = self.generated_assets_dir();
         let mut updates = Vec::new();
+        let mut pending_web_specs: Vec<(String, PathBuf, Value)> = Vec::new();
+        let mut cancelled_web_layers: Vec<String> = Vec::new();
+        let custom_css_active = !alert_css.trim().is_empty();
+        let can_render_web_css = custom_css_active && self.bridge.is_some();
+
         for layer in &self.profile.scenes[scene_idx].layers {
             if layer.kind != LayerKind::AlertBox {
                 continue;
             }
-            let layer_id = &layer.id;
+            let layer_id = layer.id.clone();
             let light_card = layer.alert_light_card;
             let show_follow = layer.alert_show_follow;
             let show_gift = layer.alert_show_gift;
@@ -1156,7 +1434,7 @@ impl StudioLiteApp {
             let sample = self
                 .test_alert
                 .as_ref()
-                .filter(|(id, _, _)| id == layer_id)
+                .filter(|(id, _, _)| id == &layer_id)
                 .map(|(_, item, _)| item);
             let matched = sample.or_else(|| {
                 self.active_alert
@@ -1204,7 +1482,7 @@ impl StudioLiteApp {
                 ),
                 None => format!("empty:{light_card}:{}", self.is_live),
             };
-            if self.alert_last_rendered_key.get(layer_id) == Some(&render_key)
+            if self.alert_last_rendered_key.get(&layer_id) == Some(&render_key)
                 && !layer.image_path.is_empty()
             {
                 continue;
@@ -1244,7 +1522,7 @@ impl StudioLiteApp {
                             .or_else(|| self.avatar_raw_images.get(&it.avatar_url))
                     };
                     let compiled_theme = compile_feed_theme_css(alert_css, light_card);
-                    render_alert_box_png(
+                    let res = render_alert_box_png(
                         &out_path,
                         &AlertCardSpec {
                             kind: alert_kind,
@@ -1259,11 +1537,44 @@ impl StudioLiteApp {
                             bg_image: self
                                 .alert_bg_cached_image
                                 .as_ref()
-                                .and_then(|(_, im)| im.as_ref()),
+                                .and_then(|(_, im, _)| im.as_ref()),
                         },
-                    )
+                    );
+                    if res.is_ok() {
+                        if can_render_web_css {
+                            let av_data_url = av_img
+                                .and_then(crate::source_render::encode_rgba_png_data_url)
+                                .unwrap_or_default();
+                            let bg_data_url = self
+                                .alert_bg_cached_image
+                                .as_ref()
+                                .map_or("", |(_, _, url)| url.as_str());
+                            let web_slot = u8::from(layer.image_path.ends_with("_web_0.png"));
+                            let web_path = gen_dir.join(format!("alert_{key}_web_{web_slot}.png"));
+                            let params = build_render_alert_card_params(&AlertWebRenderInput {
+                                out_path: &web_path,
+                                kind: alert_kind,
+                                username: &it.username,
+                                body_text: &body_text,
+                                count: it.count,
+                                diamonds: it.diamonds,
+                                light_card,
+                                custom_css: alert_css,
+                                avatar_data_url: &av_data_url,
+                                bg_image_data_url: bg_data_url,
+                                bg_override_rgba,
+                            });
+                            pending_web_specs.push((layer_id.clone(), web_path, params));
+                        } else {
+                            cancelled_web_layers.push(layer_id.clone());
+                        }
+                    }
+                    res
                 }
-                None => render_transparent_alert_png(&out_path),
+                None => {
+                    cancelled_web_layers.push(layer_id.clone());
+                    render_transparent_alert_png(&out_path)
+                }
             };
             if let Err(err) = result {
                 self.error_banner = Some(format!("Alert Box: {err}"));
@@ -1273,13 +1584,38 @@ impl StudioLiteApp {
                 .insert(layer_id.clone(), render_key);
             let p_str = out_path.to_string_lossy().into_owned();
             self.preview_worker.invalidate_image(&p_str);
-            updates.push((layer_id.clone(), p_str));
+            updates.push((layer_id, p_str));
+        }
+
+        for lid in cancelled_web_layers {
+            self.next_alert_render_seq(&lid);
+            self.alert_pending_web_jobs.remove(&lid);
+        }
+        let now = Instant::now();
+        let due_at = self
+            .alert_web_debounce_until
+            .filter(|&d| d > now)
+            .unwrap_or(now);
+        for (lid, web_path, params) in pending_web_specs {
+            let seq = self.next_alert_render_seq(&lid);
+            self.alert_pending_web_jobs.insert(
+                lid.clone(),
+                PendingAlertWebRender {
+                    seq,
+                    layer_id: lid,
+                    out_path: web_path,
+                    params,
+                    due_at,
+                },
+            );
         }
 
         if updates.is_empty() {
             return;
         }
+        self.alert_preview_texture = None;
         self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+        self.preview_frames_after_sync = 0;
         self.last_preview_tick = Instant::now() - Duration::from_secs(1);
         // Only the generated asset changes. Keep transient frames out of undo history.
         for scene in [
@@ -1293,7 +1629,7 @@ impl StudioLiteApp {
                 if let Some(layer) = scene.layers.iter_mut().find(|l| l.id == *id) {
                     layer.image_path.clone_from(path);
                     layer.source_key.clone_from(path);
-                    layer.payload = json!({"path":path});
+                    bump_generated_asset_payload(&mut layer.payload, path);
                 }
             }
         }
@@ -1416,6 +1752,7 @@ impl StudioLiteApp {
         if idx >= self.profile.scenes.len() || idx == self.profile.active_scene_idx {
             return;
         }
+        self.browser_frame_memo.clear();
         self.profile.active_scene_idx = idx;
         if self.hub.wishes_active && self.profile.download_gift_images {
             self.invalidate_visible_wishes();
@@ -1430,6 +1767,7 @@ impl StudioLiteApp {
             self.trigger_scene_sync();
         } else {
             self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
+            self.preview_frames_after_sync = 0;
             self.preview_texture = None;
             self.last_preview_tick = Instant::now() - Duration::from_secs(1);
             self.save_profile();
@@ -1467,6 +1805,7 @@ impl StudioLiteApp {
         let preview = self.profile.active_scene_idx;
         let program = self.program_scene_idx_safe();
         self.profile.scenes.remove(idx);
+        self.browser_frame_memo.clear();
         (self.profile.active_scene_idx, self.program_scene_idx) =
             removed_scene_indices(preview, program, idx, self.profile.scenes.len());
         self.scene_rename_idx = None;
@@ -1512,7 +1851,11 @@ impl StudioLiteApp {
             LayerAction::Properties => {
                 self.selected_layer_id = Some(id.to_string());
                 self.edit_source_layer_id = Some(id.to_string());
-                self.refresh_sources_silent();
+                if self.editing_layer_is_camera() {
+                    self.refresh_sources_with_cameras();
+                } else {
+                    self.refresh_sources_silent();
+                }
             }
             LayerAction::Filters => {
                 self.selected_layer_id = Some(id.to_string());
@@ -1698,8 +2041,12 @@ impl StudioLiteApp {
             }
             LayerAction::Remove => {
                 self.active_scene_mut().layers.remove(pos);
+                self.browser_frame_memo.remove(id);
                 self.wish_session.rounds.remove(id);
                 self.pending_auto_frame_layers.remove(id);
+                self.alert_last_rendered_key.remove(id);
+                self.alert_render_seqs.remove(id);
+                self.alert_pending_web_jobs.remove(id);
                 if self.edit_source_layer_id.as_deref() == Some(id) {
                     self.edit_source_layer_id = None;
                 }
@@ -1825,7 +2172,7 @@ impl StudioLiteApp {
             self.add_source_browser_muted = false;
             self.add_source_browser_w = bw;
             self.add_source_browser_h = bh;
-            self.add_source_browser_fps = self.profile.fps.clamp(5, 60) as u32;
+            self.add_source_browser_fps = DEFAULT_BROWSER_SOURCE_FPS;
         }
         self.show_add_source_modal = true;
     }
@@ -2090,6 +2437,30 @@ mod tests {
     }
 
     #[test]
+    fn legacy_and_missing_color_files_are_repaired_without_resizing_layer() {
+        let dir = std::env::temp_dir().join(format!("ttl_repair_{}", std::process::id()));
+        let (file, _, _) = render_color_source_png(&dir, "legacy", [0; 4], 128, 128).unwrap();
+        let mut profile = fresh_profile();
+        profile.scenes[0].layers = vec![ObsLayer {
+            id: "legacy".into(),
+            kind: LayerKind::Color,
+            image_path: file.to_string_lossy().into_owned(),
+            source_width: 640.,
+            source_height: 360.,
+            width: 1150.,
+            height: 647.,
+            ..Default::default()
+        }];
+        for _ in 0..2 {
+            repair_color_assets(&mut profile, &dir).unwrap();
+            assert_eq!(image::image_dimensions(&file).unwrap(), (640, 360));
+            let layer = &profile.scenes[0].layers[0];
+            assert_eq!((layer.width, layer.height), (1150., 647.));
+            std::fs::remove_file(&file).unwrap();
+        }
+        let _ = std::fs::remove_dir(dir);
+    }
+    #[test]
     fn generated_asset_rev_increments_monotonically_for_text_and_color() {
         let mut text = ObsLayer {
             id: "text_rev".into(),
@@ -2120,5 +2491,61 @@ mod tests {
             assert_eq!(rev, expected);
             assert_eq!(color.payload["assetRev"], json!(expected));
         }
+    }
+
+    #[test]
+    fn build_render_alert_card_params_matches_bridge_rpc_contract() {
+        let p = Path::new(r"C:\userdata\generated\alert_1_web_0.png");
+        let css = ":root { --card-bg: rgba(250, 248, 242, 0.96); --follow-color: #10B981; }";
+        let params = build_render_alert_card_params(&AlertWebRenderInput {
+            out_path: p,
+            kind: AlertKind::Follow,
+            username: "ZallGaming",
+            body_text: "New follower! Followed your channel",
+            count: 0,
+            diamonds: 0,
+            light_card: false,
+            custom_css: css,
+            avatar_data_url: "data:image/png;base64,AAAA",
+            bg_image_data_url: "",
+            bg_override_rgba: Some([250, 248, 242, 245]),
+        });
+        assert_eq!(
+            params["outPath"],
+            r"C:\userdata\generated\alert_1_web_0.png"
+        );
+        assert_eq!(params["width"], ALERT_BOX_DEFAULT_W);
+        assert_eq!(params["height"], ALERT_BOX_DEFAULT_H);
+        assert_eq!(params["kind"], "follow");
+        assert_eq!(params["badgeText"], "NEW FOLLOWER");
+        assert_eq!(params["username"], "ZallGaming");
+        assert_eq!(params["bodyText"], "New follower! Followed your channel");
+        assert_eq!(params["count"], 1);
+        assert_eq!(params["diamonds"], 0);
+        assert_eq!(params["lightCard"], false);
+        assert_eq!(params["customCss"], css);
+        assert_eq!(params["avatarDataUrl"], "data:image/png;base64,AAAA");
+        assert_eq!(params["bgImageDataUrl"], "");
+        assert_eq!(params["bgOverrideRgba"], json!([250, 248, 242, 245]));
+
+        let gift_params = build_render_alert_card_params(&AlertWebRenderInput {
+            out_path: p,
+            kind: AlertKind::Gift,
+            username: "Nadia",
+            body_text: "Sent Rose x5",
+            count: 5,
+            diamonds: 5,
+            light_card: true,
+            custom_css: css,
+            avatar_data_url: "",
+            bg_image_data_url: "",
+            bg_override_rgba: None,
+        });
+        assert_eq!(gift_params["kind"], "gift");
+        assert_eq!(gift_params["badgeText"], "GIFT");
+        assert_eq!(gift_params["count"], 5);
+        assert_eq!(gift_params["diamonds"], 5);
+        assert_eq!(gift_params["lightCard"], true);
+        assert_eq!(gift_params["bgOverrideRgba"], Value::Null);
     }
 }

@@ -1,121 +1,53 @@
 # TikTok LIVE Studio Lite
 
-![TikTok LIVE Studio Lite](./assets/banner.jpg)
+![TikTok LIVE Studio Lite](assets/banner.jpg)
 
-<p align="center">
-  <a href="https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest"><img src="https://img.shields.io/badge/Download-v1.6.4_Setup_(10.3_MB)-fe2c55?style=for-the-badge&logo=windows&logoColor=white" alt="Download v1.6.4" /></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Engine-TikTok_MediaSDK_1.41.2-00f2ea?style=for-the-badge&labelColor=131822&color=00b8b0" alt="MediaSDK 1.41.2" /></a>
-  <a href="docs/PERFORMANCE.md"><img src="https://img.shields.io/badge/RAM-~200_MB_(-81%25)-10b981?style=for-the-badge&labelColor=131822" alt="RAM -81%" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-3b82f6?style=for-the-badge&labelColor=131822" alt="GPL-3.0" /></a>
-</p>
+**[Download the Windows installer](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest)** · [Panduan Bahasa Indonesia](docs/PANDUAN-ID.md) · [User guide](docs/USER_GUIDE.md) · [Changelog](CHANGELOG.md)
 
-> [!CAUTION]
-> Unofficial project provided "as is". Use entirely at your own risk; `hayzeedsukacuking` and contributors are not liable for account restrictions, stream issues, or data loss.
+Studio Lite is an unofficial Windows 10 and 11 x64 app for streaming to TikTok and recording locally. Build a scene from a game, a camera and a browser overlay, mix your audio, then check the Program monitor before going live. TikTok determines whether your account can stream.
 
-**TikTok LIVE Studio Lite** is a fast, ultra-lightweight native **Rust** Windows client for streaming and recording directly through TikTok's official **MediaSDK** — no Stream Key required. It delivers an OBS-style multi-dock workspace with independent **Landscape (`16:9`)** and **Portrait (`9:16`)** scene layouts, zero Lynx/AISDK bloat, and rock-solid multi-hour memory stability.
+> **Which version should I use?** The latest published installer is [v1.6.4](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/tag/v1.6.4). The `main` branch includes [unreleased changes](CHANGELOG.md#unreleased). To build the published version, check out its tag.
 
-**Windows 10/11 x64** · [Download Latest Release (`v1.6.4`)](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest) · [Changelog](CHANGELOG.md) · [User Guide](docs/USER_GUIDE.md) · [Performance & Memory Telemetry](docs/PERFORMANCE.md)
+## Set up your first stream
 
----
+1. Download `TikTok-LIVE-Studio-Lite-Setup.exe` and `SHA256SUMS.txt` from the same release. Compare the installer hash with the entry in the checksum file.
+2. Close Studio Lite, run Setup and let Engine Setup finish. Lite uses the compatible TikTok LIVE Studio 1.41.2 runtime. The repository contains no TikTok runtime binaries.
+3. Sign in, choose **Landscape** or **Portrait** in **Scenes**, then click **+** under **Sources**. Choose **Game Capture** for a game or **Window Capture** for a single app.
+4. Check Desktop Audio and Mic/Aux in **Audio Mixer**. Make a short recording to check sound, cropping and overlay placement.
+5. Open **Manage Broadcast**, set your title and category, then select **Start Streaming**.
 
-## Why Studio Lite? (Measured Resource Footprint)
+## Inside the studio
 
-![TikTok LIVE Studio 1.41.2 vs Studio Lite v1.6.3](./assets/benchmark-comparison.png)
+| Task | Where to start |
+| --- | --- |
+| Arrange scenes | Keep separate scene collections for landscape and portrait. Both use the same mixer. [Back up scenes](docs/USER_GUIDE.md#scene-backup-and-restore) before moving to another PC. |
+| Edit during a stream | In Studio Mode, prepare changes in Preview. Use **Transition** to send them to Program. |
+| Add overlays | Combine Browser Source, Alert Box, images, text and solid colors. Crop a layer with **Alt + drag**. |
+| Read chat while gaming | Pop out **Live Feed** and adjust its zoom, background and event filters. |
+| Connect a phone | Use the existing [Mobile Casting](docs/USER_GUIDE.md#mobile-casting-optional) support for Android or iPhone. |
+| Send video to another app | Use [OBS Virtual Camera](docs/USER_GUIDE.md#virtual-camera) with a compatible Windows driver. Audio stays separate. |
+| Review a stream | Open the post-stream summary to review activity and chat. |
 
-### Highlights in `v1.6.4`
-- **Seamless Scene Transitions & Live Source Hot-Reload**: Clones shared Media Sources across `Fade`/`Slide`/`Wipe` transitions (`CloneVisual`) with zero video restart or black flicker, hot-reloads Text and Color PNG edits live on air, and follows OBS-standard proportional resize (**Shift+Drag** to stretch, **Alt+Drag** to crop any visual source).
-- **Post-Stream LIVE Summary, Appeal Flow & Always-on-Top Glass Feed**: Pop out **Live Feed** above games (**Pin** + background-only **Glass** transparency), open automatic post-stream **LIVE Summary** reports with full searchable chat transcripts, and launch TikTok's official **Appeal...** center directly from moderation notices.
-- **Mobile Casting Auto-Rotation & Clean Single Audio**: Automatically tracks live iPhone/Android `Portrait <-> Landscape` rotation on the canvas with `BT.709` color accuracy, and deduplicates monitoring output so Desktop Audio never echoes Mobile Cast sound.
-- **Studio-Quality HD Video & Audio on Every PC**: Auto-tunes hardware into `High`, `Balanced`, and `LowSpec` tiers (`NVENC p4 VBR` + `256 kbps` full-bandwidth `FFMPEG_AAC`, default `AINR`/`Speex` microphone noise suppression, and smooth `60 FPS` native preview).
-- **Zero-Leak Multi-Hour Endurance & Single-Instance Protection**: Canonical avatar texture deduplication, paused unfocused Browser Source readbacks, bounded `96 MiB` preview caches, automatic log rotation, and a single-instance Win32 lock that focuses your active session instead of restarting the engine.
-- **Portable Scene Export & Import**: Back up or share scenes across both orientations (`.zip` bundle or `.json`), import from **OBS Studio** or **Streamlabs Desktop**, and reposition transparent Browser overlays effortlessly between alerts.
+![Studio Lite workspace with the scene editor, mixer and Live Feed in v1.6.3](assets/screenshots/workspace-live-feed.png)
 
-## Installation
+## Development build
 
-1. Download **`TikTok-LIVE-Studio-Lite-Setup.exe`** (and verify against **`SHA256SUMS.txt`**) from the [latest release](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest).
-2. Close Studio Lite. Run the installer, choose the install folder and shortcuts, then click **Install Now**.
-3. Open **TikTok LIVE Studio Lite** from Start Menu or Desktop, sign in, and go LIVE.
+The public source adds account switching, a configurable highlight shortcut, Live Feed and Alert Box presets, and session log history. See [the development guide](docs/USER_GUIDE.md#development-build) for availability and controls.
 
-To update, install over your existing copy. You can keep your scenes and settings without uninstalling first. If Setup suggests a new folder, check the location and click **Install Now** again to accept it. Files in the original folder stay there.
+For preview stutter, start with [troubleshooting](docs/TROUBLESHOOTING.md). The [performance notes](docs/PERFORMANCE.md) include the test setup and distinguish startup memory from memory used during a stream.
 
-To uninstall, close Studio Lite and select **TikTok LIVE Studio Lite** in Windows **Installed apps**. For a clean removal, check **Also remove Studio Lite login, profiles and cache**, then click **Uninstall** and **Finish**. The uninstaller removes itself after closing and deletes the installation folder only if empty.
+## Build from source
 
-## Landscape and portrait scenes
-
-Choose **Landscape** or **Portrait** above the scene list. Narrow docks show **16:9** and **9:16** instead. The first switch copies the current scenes and fits them to the other orientation. Later edits, scene selection and resolution are saved separately for each mode. Audio mixer settings are shared.
-
-Switching clears undo and redo history. Finish streaming, recording or pending operations before switching. **Settings → Video → Lock orientation outside the Scenes tabs** keeps other controls from changing orientation accidentally.
-
-## Adaptive preview
-
-During streaming and recording, the Program monitor shows the scene composed by MediaSDK. In Studio Mode, use **Transition** to put Preview on air. At startup and about every eight seconds during LIVE telemetry, Studio Lite checks that visible overlays are attached to Program and tries to restore missing layers. A browser page can still load blank. [Check the stream on a second device](docs/USER_GUIDE.md#checking-what-goes-on-air) to confirm what viewers receive.
-
-
-For Display Capture, enable **Show Cursor** in Properties. The local preview now picks up small pointer movements on a static desktop. During LIVE or recording, check Program to see what MediaSDK captures.
-
-**View > Low Power Preview** is enabled by default. During LIVE or recording, both orientations target about 30 FPS in focus and 15 FPS in the background. Under load, these targets drop to 20 and 10 FPS. During fullscreen gameplay the background preview targets 10 FPS, or 4 FPS under load. The JPEG fallback allows up to eight requests per second during output.
-
-For a full-size preview, turn off Low Power Preview and resync the scene before going live. Minimize the app or enable Eco Mode during LIVE to pause preview. These targets apply to the editor. Encoder resolution, frame rate and bitrate stay unchanged. See [preview settings](docs/USER_GUIDE.md#workspace-and-sources).
-
-## Scene backups
-
-Use **Scenes > Export Scenes...** to save both configured layouts in one JSON file. **Scenes > Import Scenes...** loads the layout matching the active orientation. Switch orientation and import again to restore the other layout. The backup excludes account and mixer settings. Keep media, fonts and LUTs at their original paths or relink them after import. Keep backups private because browser URLs can contain private overlay links.
-
-## Sources and Virtual Camera
-
-Choose **Sources > +** to create a source or copy a compatible source from another scene in the current layout. Uncheck **Make source visible** to prepare it off air. In Properties, choose **Defaults** to reset controls, **Cancel** to undo edits or **Done** to save them. Changes can be visible immediately on Program, so use Studio Mode to prepare edits.
-
-To position a transparent alert overlay between events, select its Browser in **Sources**. Drag inside the empty frame to move it or drag a handle to resize it. When an alert appears, the handles follow the visible content.
-
-Dragging a resize handle keeps the source proportions by default; hold **Shift** while dragging to stretch freely, or hold **Alt** before dragging an edge or corner to crop any visual source. Choose **Properties > Reset Crop** to restore the full image. The original file stays intact.
-
-**Tools > Start OBS Virtual Camera (Program)** sends video only to the modern OBS Virtual Camera Windows driver. This experimental output requires a confirmed MediaSDK texture. The driver is separate and the camera starts only on request. [Setup and limits](docs/USER_GUIDE.md#virtual-camera).
-
-## Studio workflow
-
-- **Sources** supports game, window and display capture, cameras, local media, Mobile Cast (auto-rotating portrait/landscape) and browser overlays. Import scenes from OBS Studio or Streamlabs Desktop, or export both layouts via **Scenes > Export Scenes...**.
-- **Studio Mode** separates Preview and Program. Transition a scene to Program to change what viewers see.
-- **Live Feed** shows chat, gifts, follows, shares, likes and real viewer avatars. Pop it out with **Pin** (always-on-top over games, stays visible when minimized) and **Glass** (`0%–100%` background-only transparency with **Clear** backdrop while chat text and profile photos stay 100% opaque). Customize card styles under **Live Feed > Settings > Custom CSS**. Alert Box styling is independent.
-- **Tools > Extension Hub** provides optional Mobile Casting and the Viewer Wishes gift catalog.
-- **Help > LIVE Diagnostics** shows recent capture, encoder and outgoing video statistics. Auto-sync can retry a reconnect up to three times. Selecting Stop cancels pending retries.
-
-See [source controls and troubleshooting](docs/USER_GUIDE.md#source-controls) and [preview memory tests and measurement guidance](docs/PERFORMANCE.md).
-
-## Supported TikTok LIVE Studio Runtime
-
-Studio Lite uses **TikTok LIVE Studio `1.41.2`** (Windows x64). If the official app updates to an unsupported version such as `1.42.0`, Lite keeps its compatible engine. If the engine is missing, incompatible or lacks the browser capture schema, let Engine Setup finish downloading a compatible engine from TikTok. You do not need to downgrade the official app or delete your profile.
-
-## Screenshots
-
-*Real Windows 11 native UI captures (`v1.6.3`).*
-
-### Main Studio Workspace & Live Feed
-
-![TikTok LIVE Studio Lite Workspace & Live Feed](./assets/screenshots/workspace-live-feed.png)
-
-### Key Menus
-
-Select a menu name to view its full-size screenshot.
-
-| [Manage Broadcast](./assets/screenshots/manage-broadcast.png) | [Settings & Hotkeys](./assets/screenshots/settings-hotkeys.png) | [Live Feed Settings](./assets/screenshots/live-feed-settings.png) |
-| :---: | :---: | :---: |
-| ![Manage Broadcast](./assets/screenshots/manage-broadcast.png) | ![Settings & Hotkeys](./assets/screenshots/settings-hotkeys.png) | ![Live Feed Settings](./assets/screenshots/live-feed-settings.png) |
-| Stream title, Gaming Category & Game Tag picker, Boost Cards | Stream, Output, Audio, Video, Adaptive, Hotkeys & About | Event filters, Dark/Light appearance and custom CSS |
-
-## Build from Source
-
-On Windows x64, install Rust `1.88+` (`cargo`, Edition 2024), Node.js `20+` and npm. Use the Windows SDK with MSVC or make `windres` available for the GNU toolchain. Run these commands from the parent of the cloned repository.
+Use Windows x64, Rust 1.88 with the MSVC build tools and Windows SDK, and Node.js 20 or newer with npm. From the repository root run
 
 ```powershell
-Set-Location tiktok-studio-lite
 .\scripts\build_setup.ps1
 ```
 
-The script writes the installer to `target\release\TikTok-LIVE-Studio-Lite-Setup.exe`.
-
-For contributor workflow and test commands, see **[CONTRIBUTING.md](./CONTRIBUTING.md)** and **[SECURITY.md](./SECURITY.md)**.
+The installer is written to `target\release\TikTok-LIVE-Studio-Lite-Setup.exe`. See [Contributing](CONTRIBUTING.md) for tests and [Security](SECURITY.md) for private vulnerability reports.
 
 ## License
+
 
 **[GPL-3.0-only](./LICENSE)** with preservation of legal notices and author attribution under GPL-3.0 Section 7(b) in **[NOTICE](./NOTICE)**. Copies and derivative works must keep `LICENSE` and `NOTICE` intact (and preserve the credit to `hayzeedsukacuking` and repository URL in any About/Legal screen they display), and comply with GPL-3.0 Sections 4–6. *(A link back to this repository in your project's README is appreciated as a courtesy, though not a license condition.)*
 

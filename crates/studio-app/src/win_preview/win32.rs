@@ -1,4 +1,5 @@
 use super::*;
+use std::time::{Duration, Instant};
 
 pub fn enable_per_monitor_dpi_awareness() {
     #[cfg(target_os = "windows")]
@@ -155,7 +156,7 @@ pub fn disable_current_process_eco_qos() -> bool {
     }
 }
 
-/// Disables Windows 11 EcoQoS and elevates scheduling priority to AboveNormal on owned child
+/// Disables Windows 11 EcoQoS without raising the scheduling priority of owned child
 /// media processes (headless bridge & MediaSDK_Server.exe). Returns count of updated PIDs.
 pub fn optimize_media_child_processes(pids: &[u32]) -> usize {
     #[cfg(target_os = "windows")]
@@ -296,6 +297,70 @@ impl OwnedWin32WindowIcons {
 /// Fallback RGB color key used only if DWM per-pixel blur-behind composition is unavailable.
 const POPOUT_COLORKEY_RGB: [u8; 3] = [8, 9, 12];
 
+const PRINT_WINDOW_BLACK_TTL: Duration = Duration::from_secs(5);
+const PRINT_WINDOW_BLACK_EVICT: Duration = Duration::from_secs(10);
+const PRINT_WINDOW_BLACK_MAX_ENTRIES: usize = 32;
+
+/// Bounded negative cache for DX11/DX12 flip-model windows where `PrintWindow(PW_RENDERFULLCONTENT)`
+/// succeeds with an all-black buffer, avoiding 60 FPS DWM readback stalls during fallback or drag.
+pub(crate) struct BlackPrintWindowCache {
+    entries: Vec<(u64, Instant)>,
+}
+
+impl BlackPrintWindowCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_recently_black(&mut self, hwnd: u64, now: Instant) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        self.entries.retain(|&(_, ts)| {
+            now.checked_duration_since(ts)
+                .is_none_or(|age| age < PRINT_WINDOW_BLACK_EVICT)
+        });
+        self.entries.iter().any(|&(h, ts)| {
+            h == hwnd
+                && now
+                    .checked_duration_since(ts)
+                    .is_none_or(|age| age < PRINT_WINDOW_BLACK_TTL)
+        })
+    }
+
+    pub(crate) fn record_black(&mut self, hwnd: u64, now: Instant) {
+        if hwnd == 0 {
+            return;
+        }
+        self.entries.retain(|&(h, ts)| {
+            h != hwnd
+                && now
+                    .checked_duration_since(ts)
+                    .is_none_or(|age| age < PRINT_WINDOW_BLACK_EVICT)
+        });
+        if self.entries.len() >= PRINT_WINDOW_BLACK_MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((hwnd, now));
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn clear_hwnd(&mut self, hwnd: u64) {
+        self.entries.retain(|&(h, _)| h != hwnd);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[cfg(target_os = "windows")]
+static BLACK_PRINT_WINDOW_CACHE: std::sync::Mutex<BlackPrintWindowCache> =
+    std::sync::Mutex::new(BlackPrintWindowCache::new());
+
 /// Enables or disables Win32 DWM per-pixel premultiplied alpha compositing on the OpenGL client
 /// surface of a window owned by this process matching `title`, without applying whole-window
 /// `LWA_ALPHA` dimming so foreground text and viewer avatars remain 100% opaque.
@@ -312,6 +377,33 @@ pub fn apply_window_transparency_titled(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (title, enabled, opacity_pct, clear_bg);
+        false
+    }
+}
+
+/// Applies or removes Win32 `WS_EX_TRANSPARENT` (click-through) on a titled window owned by
+/// this process so a popped-out Live Chat overlay can sit over games without intercepting clicks.
+pub fn apply_window_click_through_titled(title: &str, enabled: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::apply_window_click_through_titled(title, enabled)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, enabled);
+        false
+    }
+}
+
+/// Returns true while the global `Ctrl+Shift+L` chord is physically held down, even when another
+/// fullscreen application or game owns keyboard focus.
+pub fn is_global_ctrl_shift_l_down() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::is_global_ctrl_shift_l_down()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
         false
     }
 }
@@ -377,7 +469,6 @@ pub(super) mod win32_gdi {
     const HALFTONE: i32 = 4;
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
@@ -501,7 +592,6 @@ pub(super) mod win32_gdi {
             lp_exe_name: *mut u16,
             lpdw_size: *mut u32,
         ) -> Bool;
-        fn SetPriorityClass(h_process: isize, dw_priority_class: u32) -> Bool;
         fn SetThreadPriority(h_thread: isize, n_priority: i32) -> Bool;
         fn SetProcessInformation(
             h_process: isize,
@@ -693,6 +783,7 @@ pub(super) mod win32_gdi {
         fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut WinRect) -> Bool;
         fn GetForegroundWindow() -> Hwnd;
         fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> isize;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
     }
 
     #[link(name = "gdi32")]
@@ -946,6 +1037,89 @@ pub(super) mod win32_gdi {
             };
             EnumWindows(enum_proc, (&mut ctx as *mut LayerCtx) as isize);
             ctx.applied > 0
+        }
+    }
+
+    pub fn apply_window_click_through_titled(title: &str, enabled: bool) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        const GWL_EXSTYLE_IDX: i32 = -20;
+        const WS_EX_TRANSPARENT_BIT: i32 = 0x0000_0020;
+        const WS_EX_LAYERED_BIT: i32 = 0x0008_0000;
+        const SWP_NOSIZE: u32 = 0x0001;
+        const SWP_NOMOVE: u32 = 0x0002;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+
+        struct ClickCtx {
+            pid: u32,
+            expected_title: Vec<u16>,
+            enabled: bool,
+            applied: usize,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
+            // SAFETY: `EnumWindows` calls `enum_proc` synchronously with stack-owned `ClickCtx`.
+            unsafe {
+                let ctx = &mut *(lparam as *mut ClickCtx);
+                let mut win_pid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut win_pid);
+                if win_pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
+                    let mut buf = [0u16; 256];
+                    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+                    if len > 0 && buf[..len as usize] == ctx.expected_title[..] {
+                        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE_IDX);
+                        let next_ex = if ctx.enabled {
+                            ex | WS_EX_LAYERED_BIT | WS_EX_TRANSPARENT_BIT
+                        } else {
+                            ex & !WS_EX_TRANSPARENT_BIT
+                        };
+                        if next_ex != ex {
+                            SetWindowLongW(hwnd, GWL_EXSTYLE_IDX, next_ex);
+                            SetWindowPos(
+                                hwnd,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE
+                                    | SWP_NOSIZE
+                                    | SWP_NOZORDER
+                                    | SWP_NOACTIVATE
+                                    | SWP_FRAMECHANGED,
+                            );
+                        }
+                        ctx.applied += 1;
+                    }
+                }
+                1
+            }
+        }
+
+        let expected_title: Vec<u16> = std::ffi::OsStr::new(title).encode_wide().collect();
+        // SAFETY: `ctx` lives on the stack for the duration of synchronous `EnumWindows`.
+        unsafe {
+            let mut ctx = ClickCtx {
+                pid: GetCurrentProcessId(),
+                expected_title,
+                enabled,
+                applied: 0,
+            };
+            EnumWindows(enum_proc, (&mut ctx as *mut ClickCtx) as isize);
+            ctx.applied > 0
+        }
+    }
+
+    pub fn is_global_ctrl_shift_l_down() -> bool {
+        const VK_SHIFT: i32 = 0x10;
+        const VK_CONTROL: i32 = 0x11;
+        const VK_L: i32 = 0x4C;
+        // SAFETY: `GetAsyncKeyState` is a pure read-only Win32 query with no pointers.
+        unsafe {
+            (GetAsyncKeyState(VK_CONTROL) as u16 & 0x8000) != 0
+                && (GetAsyncKeyState(VK_SHIFT) as u16 & 0x8000) != 0
+                && (GetAsyncKeyState(VK_L) as u16 & 0x8000) != 0
         }
     }
 
@@ -1349,13 +1523,7 @@ pub(super) mod win32_gdi {
             };
             let h = handle.as_raw() as isize;
             // SAFETY: `h` is a live process handle opened with `PROCESS_SET_INFORMATION` above.
-            let (qos_ok, prio_ok) = unsafe {
-                (
-                    disable_eco_qos_for_handle(h),
-                    SetPriorityClass(h, ABOVE_NORMAL_PRIORITY_CLASS) != 0,
-                )
-            };
-            if qos_ok || prio_ok {
+            if unsafe { disable_eco_qos_for_handle(h) } {
                 updated += 1;
             }
         }
@@ -2089,6 +2257,12 @@ pub(super) mod win32_gdi {
                 }
             }
 
+            if let Ok(mut cache) = super::BLACK_PRINT_WINDOW_CACHE.lock()
+                && cache.is_recently_black(hwnd_val, std::time::Instant::now())
+            {
+                return false;
+            }
+
             let Some((full_dc, full_bits, full_byte_len)) =
                 full_scratch.ensure(screen_dc.0, win_w as u32, win_h as u32)
             else {
@@ -2107,6 +2281,15 @@ pub(super) mod win32_gdi {
                     win_w as usize,
                     win_h as usize,
                 );
+            if pw_ok != 0 && !has_rendered_pixels && hwnd_val != 0 && win_w > 0 && win_h > 0 {
+                if let Ok(mut cache) = super::BLACK_PRINT_WINDOW_CACHE.lock() {
+                    cache.record_black(hwnd_val, std::time::Instant::now());
+                }
+            } else if has_rendered_pixels
+                && let Ok(mut cache) = super::BLACK_PRINT_WINDOW_CACHE.lock()
+            {
+                cache.clear_hwnd(hwnd_val);
+            }
             if has_rendered_pixels && positioned && show_cursor {
                 paint_pointer(
                     full_dc,
@@ -2155,6 +2338,7 @@ pub(super) mod win32_gdi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn fullscreen_game_candidate_filter_accepts_games_and_rejects_shell_snipping_and_tool_overlays()
@@ -2231,5 +2415,32 @@ mod tests {
                 "expected executable {exe} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn black_print_window_negative_cache_expires_at_5s_evicts_at_10s_and_bounds_to_32() {
+        let mut cache = BlackPrintWindowCache::new();
+        let t0 = Instant::now();
+
+        assert!(!cache.is_recently_black(0, t0));
+        cache.record_black(0, t0);
+        assert_eq!(cache.len(), 0);
+
+        cache.record_black(0x1234, t0);
+        assert!(cache.is_recently_black(0x1234, t0 + Duration::from_secs(4)));
+        assert!(!cache.is_recently_black(0x1234, t0 + Duration::from_secs(5)));
+        assert_eq!(cache.len(), 1, "entry stays until 10s eviction window");
+        assert!(!cache.is_recently_black(0x1234, t0 + Duration::from_secs(11)));
+        assert_eq!(cache.len(), 0, "entry older than 10s is evicted");
+
+        for i in 1..=40_u64 {
+            cache.record_black(i, t0 + Duration::from_millis(i));
+        }
+        assert_eq!(cache.len(), PRINT_WINDOW_BLACK_MAX_ENTRIES);
+        assert!(!cache.is_recently_black(1, t0 + Duration::from_secs(1)));
+        assert!(cache.is_recently_black(40, t0 + Duration::from_secs(1)));
+
+        cache.clear_hwnd(40);
+        assert!(!cache.is_recently_black(40, t0 + Duration::from_secs(1)));
     }
 }

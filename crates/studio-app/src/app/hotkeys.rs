@@ -67,6 +67,55 @@ pub(super) fn map_shortcut(key: egui::Key, mods: egui::Modifiers) -> Option<Shor
 }
 
 impl StudioLiteApp {
+    // While focused, use the normal editor shortcuts so typing and rebinding work.
+    // Electron registers only the explicit LIVE chord when a game has focus.
+    pub(super) fn sync_highlight_key(&mut self, background: bool) {
+        if !self.is_live || self.active_room_id.is_empty() {
+            self.highlight_key = None;
+            return;
+        }
+        let wanted =
+            if background && self.capturing_hotkey.is_none() && self.live_stop_flag.is_some() {
+                self.profile
+                    .hotkeys
+                    .get(HotkeyAction::Highlight)
+                    .filter(|b| {
+                        b.ctrl
+                            || b.alt
+                            || b.key
+                                .strip_prefix('F')
+                                .is_some_and(|n| n.parse::<u8>().is_ok())
+                    })
+            } else {
+                None
+            };
+        if self.highlight_key.as_ref() == wanted {
+            return;
+        }
+        let Some(client) = self.bridge.clone() else {
+            return;
+        };
+        self.highlight_key = wanted.cloned();
+        self.highlight_seq += 1;
+        let seq = self.highlight_seq;
+        let room = self.active_room_id.clone();
+        let key = wanted.map(HotkeyBinding::display_label);
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let reply = client.call(
+                "webcast.highlightKey",
+                json!({"roomId":room,"key":key,"seq":seq}),
+                Duration::from_secs(4),
+            );
+            if key.is_some() && !reply.is_ok_and(|v| v["registered"] == true) {
+                let _ = tx.send(WorkerMsg::HighlightResult {
+                    room,
+                    result: "conflict".into(),
+                });
+            }
+        });
+    }
+
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if let Some(target_action) = self.capturing_hotkey {
             let captured: Option<Option<HotkeyBinding>> = ctx.input(|i| {
@@ -109,7 +158,7 @@ impl StudioLiteApp {
         }
         // A keyboard-focused button keeps arrow keys for focus movement.
         let widget_focused = ctx.memory(|m| m.focused().is_some());
-        let key_events: Vec<(egui::Key, egui::Modifiers)> = ctx.input(|i| {
+        let key_events: Vec<(egui::Key, egui::Modifiers, bool)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|ev| match ev {
@@ -117,8 +166,9 @@ impl StudioLiteApp {
                         key,
                         pressed: true,
                         modifiers,
+                        repeat,
                         ..
-                    } => Some((*key, *modifiers)),
+                    } => Some((*key, *modifiers, *repeat)),
                     _ => None,
                 })
                 .collect()
@@ -129,7 +179,7 @@ impl StudioLiteApp {
         let modal_open = self.any_modal_open();
         let pointer_busy = ctx.input(|i| i.pointer.any_down());
 
-        for (key, mods) in key_events {
+        for (key, mods, repeat) in key_events {
             if key == egui::Key::Escape {
                 if self.scene_rename_idx.is_some() {
                     continue;
@@ -151,6 +201,9 @@ impl StudioLiteApp {
             if let Some(token) = egui_key_to_token(key)
                 && let Some(action) = self.profile.hotkeys.match_action(token, ctrl, alt, shift)
             {
+                if action == HotkeyAction::Highlight && repeat {
+                    continue;
+                }
                 self.execute_hotkey_action(action);
                 continue;
             }
@@ -194,17 +247,43 @@ impl StudioLiteApp {
                 } else {
                     let engine_ready = self.bridge.as_ref().is_some_and(|b| b.is_connected());
                     let prog_layers = self.available_layers(self.program_scene_idx_safe());
-                    if go_live_blocker(
+                    match go_live_blocker(
                         engine_ready,
                         self.busy_label.is_some(),
                         self.logged_in,
                         &prog_layers,
-                    )
-                    .is_none()
-                    {
-                        self.start_live_broadcast();
+                    ) {
+                        Some(reason) => self.error_banner = Some(reason.into()),
+                        None => self.start_live_broadcast(),
                     }
                 }
+            }
+            HotkeyAction::Highlight => {
+                if !self.is_live || self.live_stop_flag.is_none() || self.active_room_id.is_empty()
+                {
+                    self.host_notices
+                        .show_message("Start a TikTok LIVE to mark a highlight.");
+                    return;
+                }
+                let Some(client) = self.bridge.clone() else {
+                    return;
+                };
+                let room = self.active_room_id.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let reply = client.call(
+                        "webcast.highlight",
+                        json!({"roomId":room}),
+                        Duration::from_secs(12),
+                    );
+                    let result = reply
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v["result"].as_str())
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let _ = tx.send(WorkerMsg::HighlightResult { room, result });
+                });
             }
             HotkeyAction::ToggleRecord => {
                 if self.is_recording {

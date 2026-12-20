@@ -1,4 +1,5 @@
 use super::*;
+mod preview;
 use std::fmt::{self, Write};
 
 const HISTORY: usize = 20;
@@ -100,12 +101,38 @@ impl Sample {
         }
     }
 
+    fn log_line(&self) -> String {
+        let (w, h, fps, kbps) = self.output;
+        format!(
+            "t={}s {} {}x{}@{} target={}kbps fps={} video={} packets={} drops={} delay_ms={} cpu={} gpu={} event={}",
+            self.elapsed,
+            self.encoder,
+            w,
+            h,
+            fps,
+            kbps,
+            self.fps,
+            self.video,
+            self.packets,
+            self.drops,
+            self.delay,
+            self.cpu,
+            self.gpu,
+            self.status
+        )
+    }
+
+    pub(super) fn log_live(&self) {
+        studio_core::diagnostic_log::live_sample(&self.log_line());
+    }
+
     pub(in crate::app) fn encoder_name(&self) -> &'static str {
         self.encoder
     }
 }
 
 pub(super) struct LiveDiagnostics {
+    pub(super) trace: preview::PreviewTrace,
     pub(super) open: bool,
     samples: VecDeque<Sample>,
     report: String,
@@ -116,6 +143,7 @@ impl LiveDiagnostics {
     pub(super) fn new(open: bool) -> Self {
         Self {
             open,
+            trace: Default::default(),
             samples: VecDeque::new(),
             report: String::new(),
             copied_at: None,
@@ -183,7 +211,7 @@ impl LiveDiagnostics {
         }
     }
 
-    pub(super) fn show(&mut self, ctx: &egui::Context, live: bool) {
+    pub(super) fn show(&mut self, ctx: &egui::Context, live: bool, metrics: &PreviewMetrics) {
         if !self.open {
             return;
         }
@@ -203,6 +231,8 @@ impl LiveDiagnostics {
                     (true, false) => "Waiting for the first LIVE sample...",
                     (false, false) => "No LIVE samples yet",
                 };
+                self.trace.controls(ui, metrics);
+                ui.separator();
                 ui.label(RichText::new(title).strong().color(TEXT_PRIMARY));
                 ui.label("If viewers see flicker or a black screen, copy the report as soon as it happens.");
                 egui::Frame::NONE
@@ -260,7 +290,10 @@ mod tests {
                      "totalDrops": "private-text", "videoEncFps": 0},
             "screenChecks": {"ready": 0, "missing": 1, "unknown": 0, "id": "private-window"}
         });
-        diagnostics.push(Sample::new(3, OUTPUT, &stats, &StreamSyncAction::None));
+        let sample = Sample::new(3, OUTPUT, &stats, &StreamSyncAction::None);
+        assert!(!sample.log_line().contains("private"));
+        assert!(sample.log_line().contains("fps=0 video=0"));
+        diagnostics.push(sample);
         diagnostics.push(Sample::new(
             9,
             OUTPUT,

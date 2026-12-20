@@ -1,11 +1,34 @@
 use super::*;
 use crate::obs_model::classify_hardware_tier;
 
+// All sources are composited at the SDK canvas rate. Avoid integer-ms drift
+// (16 ms is 62.5 Hz), and keep power-saving and paused policies authoritative.
+fn canvas_preview_period(fps: i32, saving: bool) -> Option<Duration> {
+    if saving || fps <= 0 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(1.0 / f64::from(fps.min(60))))
+}
+
+#[test]
+fn canvas_preview_tracks_canvas_without_overriding_power_modes() {
+    for fps in [24, 25, 30, 50, 60] {
+        let period = canvas_preview_period(fps, false).unwrap();
+        assert!((period * fps as u32).abs_diff(Duration::from_secs(1)) < Duration::from_micros(1));
+    }
+    assert_eq!(canvas_preview_period(60, true), None);
+    assert_eq!(
+        canvas_preview_period(120, false),
+        canvas_preview_period(60, false)
+    );
+    assert_eq!(canvas_preview_period(0, false), None);
+}
+
 // Arm the worker one frame early rather than waiting for the first UI repaint
 // after the deadline. Don't hold an Eco Mode job (and its scene) for hundreds of ms.
 fn preview_tick(last: Instant, now: Instant, interval: Duration) -> Option<Instant> {
     let due = last + interval;
-    if now < last || (now < due && interval > Duration::from_millis(33)) {
+    if now < last || (now < due && interval > Duration::from_secs_f64(1.0 / 24.0)) {
         return None;
     }
     Some(if now.saturating_duration_since(due) < interval / 2 {
@@ -32,6 +55,85 @@ fn early_repaints_and_late_frames_do_not_shift_every_following_preview() {
     assert_eq!(armed, at(33));
     assert_eq!(preview_tick(armed, at(25), ms(33)), None);
     assert_eq!(preview_tick(armed, at(36), ms(33)), Some(at(66)));
+}
+
+fn layer_is_dynamic_for_preview(layer: &ObsLayer, alert_active: bool) -> bool {
+    if !layer.visible {
+        return false;
+    }
+    match layer.kind {
+        LayerKind::Monitor
+        | LayerKind::Game
+        | LayerKind::Window
+        | LayerKind::Camera
+        | LayerKind::MobileCast
+        | LayerKind::Media
+        | LayerKind::Browser => true,
+        LayerKind::ImageSlideshow => layer.slideshow_paths.len() > 1,
+        LayerKind::AlertBox => alert_active,
+        LayerKind::Image
+        | LayerKind::Text
+        | LayerKind::Color
+        | LayerKind::ViewerWishes
+        | LayerKind::Group
+        | LayerKind::NestedScene => false,
+    }
+}
+
+#[test]
+fn dynamic_preview_layer_classifier_sleeps_static_layers_and_wakes_live_sources() {
+    for kind in [
+        LayerKind::Monitor,
+        LayerKind::Game,
+        LayerKind::Window,
+        LayerKind::Camera,
+        LayerKind::MobileCast,
+        LayerKind::Media,
+        LayerKind::Browser,
+    ] {
+        let mut layer = ObsLayer {
+            kind,
+            visible: true,
+            ..ObsLayer::default()
+        };
+        assert!(layer_is_dynamic_for_preview(&layer, false));
+        layer.visible = false;
+        assert!(!layer_is_dynamic_for_preview(&layer, false));
+    }
+
+    for kind in [
+        LayerKind::Image,
+        LayerKind::Text,
+        LayerKind::Color,
+        LayerKind::ViewerWishes,
+        LayerKind::Group,
+        LayerKind::NestedScene,
+    ] {
+        let layer = ObsLayer {
+            kind,
+            visible: true,
+            ..ObsLayer::default()
+        };
+        assert!(!layer_is_dynamic_for_preview(&layer, false));
+    }
+
+    let mut slideshow = ObsLayer {
+        kind: LayerKind::ImageSlideshow,
+        visible: true,
+        slideshow_paths: vec!["a.png".into()],
+        ..ObsLayer::default()
+    };
+    assert!(!layer_is_dynamic_for_preview(&slideshow, false));
+    slideshow.slideshow_paths.push("b.png".into());
+    assert!(layer_is_dynamic_for_preview(&slideshow, false));
+
+    let alert = ObsLayer {
+        kind: LayerKind::AlertBox,
+        visible: true,
+        ..ObsLayer::default()
+    };
+    assert!(!layer_is_dynamic_for_preview(&alert, false));
+    assert!(layer_is_dynamic_for_preview(&alert, true));
 }
 
 fn media_picker_path(bytes: &[u8]) -> Result<Option<&str>, String> {
@@ -72,7 +174,9 @@ impl StudioLiteApp {
             && self.profile.scenes.len() == 1
             && self.profile.scenes[0].layers.is_empty();
 
-        if !self.profile.universal_tier_migrated && !self.catalog.encoders.is_empty() {
+        if (!self.profile.universal_tier_migrated || !self.profile.low_power_preview_v2_migrated)
+            && !self.catalog.encoders.is_empty()
+        {
             let has_hw_encoder = self.catalog.encoders.iter().any(|e| {
                 let up = e.name.to_ascii_uppercase();
                 !up.starts_with("BYTEVC") && !up.ends_with("_SW")
@@ -86,6 +190,9 @@ impl StudioLiteApp {
                 .profile
                 .apply_universal_hardware_tier(tier, all_scenes_empty)
             {
+                changed = true;
+            }
+            if self.profile.migrate_low_power_preview_v2(tier) {
                 changed = true;
             }
         }
@@ -134,6 +241,7 @@ impl StudioLiteApp {
         }
         self.scene_sync_pending = false;
         self.scene_dirty = false;
+        self.preview_frames_after_sync = 0;
         self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
         if !self.studio_mode || self.program_scene_idx_safe() == self.profile.active_scene_idx {
             self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
@@ -144,7 +252,8 @@ impl StudioLiteApp {
         let height = self.profile.height;
         let fps = self.profile.fps;
         let preview_enabled = self.profile.preview_enabled;
-        let compact_preview = self.profile.low_power_preview;
+        let compatibility = self.profile.compatibility_preview;
+        let compact_preview = self.profile.compact_display();
         let prog_idx = self.program_scene_idx_safe();
         let prog_scene_id = self
             .profile
@@ -208,6 +317,11 @@ impl StudioLiteApp {
             );
             let result = res
                 .map(|mut raw| {
+                    if let Some(info)=raw.get("sceneSwitch"){
+                        let metric=|key:&str| info[key].as_u64().unwrap_or(0);
+                        studio_core::diagnostic_log::live_sample(&format!("scene_switch canvas={width}x{height} display={}x{} sdk_view={}x{} sdk_output={}x{} corrected={} compatibility={compatibility}",
+                        metric("displayWidth"),metric("displayHeight"),metric("viewWidth"),metric("viewHeight"),metric("outputWidth"),metric("outputHeight"),info["corrected"].as_bool().unwrap_or_default()));
+                    }
                     optimize_bridge_response_pids(&raw);
                     let waiting = raw
                         .get_mut("waitingWindows")
@@ -257,6 +371,7 @@ impl StudioLiteApp {
             "ansOption": ch.ans_option,
             "agcOption": ch.agc_option,
             "aecOption": ch.aec_option,
+            "filters": ch.filters_bridge_json(),
             "balance": ch.balance,
             "monitorType": ch.monitor_type,
         });
@@ -384,30 +499,31 @@ impl StudioLiteApp {
 
         let is_dragging = self.active_drag.is_some();
         if let Some(preview_ms) = cadence.preview_interval_ms {
-            let interval = Duration::from_millis(if is_dragging { 16 } else { preview_ms });
-            let now = Instant::now();
-            let Some(tick) = preview_tick(self.last_preview_tick, now, interval) else {
-                let wake = if now < self.last_preview_tick {
-                    self.last_preview_tick
-                } else {
-                    self.last_preview_tick + interval
-                };
-                ctx.request_repaint_after(wake - now);
-                return;
+            let source_period = canvas_preview_period(
+                self.profile.fps,
+                self.profile.eco_mode || self.profile.low_power_preview || is_dragging,
+            );
+            let interval = source_period.unwrap_or_else(|| {
+                Duration::from_millis(if is_dragging { 16 } else { preview_ms })
+            });
+            let compatibility = self.profile.compatibility_preview;
+            let interval = if compatibility {
+                interval.max(Duration::from_millis(125))
+            } else {
+                interval
             };
-            self.last_preview_tick = tick;
-            // Wake at capture start so the UI can prepare the next scene while GDI
-            // is busy, rather than adding a UI round trip after every completed frame.
-            if tick > now {
-                ctx.request_repaint_after(tick - now);
-            }
+            let now = Instant::now();
             let cw = self.profile.width;
             let ch = self.profile.height;
             let target_phys_size = effective_preview_target_size(
                 self.last_stage_phys_size,
                 cw,
                 ch,
-                cadence.max_preview_dim,
+                if compatibility {
+                    cadence.max_preview_dim.min(640)
+                } else {
+                    cadence.max_preview_dim
+                },
             );
             let active = self.profile.active_scene_idx;
             let program_idx = self.program_scene_idx_safe();
@@ -416,6 +532,68 @@ impl StudioLiteApp {
             let output_active = self.is_live || self.is_recording;
             let independent_preview =
                 self.studio_mode && (active != program_idx || self.scene_dirty);
+            let surface = self
+                .preview_surface
+                .filter(|_| !compatibility && self.mediasdk_ready && self.bridge.is_some());
+            let steady_eligible = !is_dragging
+                && self.active_transition.is_none()
+                && !independent_preview
+                && surface.is_some()
+                && cadence.allow_mediasdk_snapshot
+                && (output_active
+                    || (self.scene_synced_once
+                        && !self.scene_dirty
+                        && !self.sync_inflight.load(Ordering::SeqCst)));
+            let program_tag = if !self.studio_mode {
+                0
+            } else if program_idx != active {
+                1
+            } else if self.scene_dirty {
+                2
+            } else {
+                3
+            };
+            let steady_key = SteadyJobKey {
+                surface,
+                preview_gen: self.preview_scene_gen,
+                program_gen: self.program_scene_gen,
+                target_phys_size,
+                interval_ms: interval.as_millis() as u64,
+                output_active,
+                program_tag,
+            };
+            let tick = if steady_eligible && self.preview_worker.surface_steady_active() {
+                let refresh_interval =
+                    interval.clamp(Duration::from_millis(250), Duration::from_millis(500));
+                if !self
+                    .preview_worker
+                    .should_submit_steady(steady_key, now, refresh_interval)
+                {
+                    return;
+                }
+                self.last_preview_tick = now;
+                now
+            } else {
+                let Some(tick) = preview_tick(self.last_preview_tick, now, interval) else {
+                    let wake = if now < self.last_preview_tick {
+                        self.last_preview_tick
+                    } else {
+                        self.last_preview_tick + interval
+                    };
+                    ctx.request_repaint_after(wake - now);
+                    return;
+                };
+                self.last_preview_tick = tick;
+                // Wake at capture start so the UI can prepare the next scene while GDI
+                // is busy, rather than adding a UI round trip after every completed frame.
+                if tick > now {
+                    ctx.request_repaint_after(tick - now);
+                }
+                tick
+            };
+            if steady_eligible {
+                self.preview_worker.mark_steady_submitted(steady_key, now);
+            }
             let program_layers = |idx: usize| {
                 if output_active
                     && !self.profile.scenes[idx].layers.iter().any(|l| {
@@ -472,19 +650,16 @@ impl StudioLiteApp {
             };
             let job = PreviewJob {
                 capture_at: tick,
-                // In background mode the scheduled UI tick can consume the previous
-                // result. Avoid a second full-window render for every worker reply.
-                repaint_on_publish: is_dragging
-                    || self.active_transition.is_some()
-                    || !cadence.fast_preview_scale
-                    || preview_ms >= 250
-                    || self.profile.eco_mode,
+                cadence_interval: interval,
+                // Always wake the UI for a new frame. Waiting for the next UI timer adds up
+                // to one full interval of latency and uneven pacing (visible as stutter).
+                repaint_on_publish: true,
                 preview_gen: self.preview_scene_gen,
                 program_gen: self.program_scene_gen,
                 canvas_w: cw,
                 canvas_h: ch,
                 target_phys_size,
-                surface: self.preview_surface,
+                surface,
                 userdata_dir: self.userdata_dir(),
                 layers,
                 program,
@@ -502,6 +677,44 @@ impl StudioLiteApp {
         }
     }
 
+    pub(in crate::app) fn has_dynamic_preview_layers(&self) -> bool {
+        let is_dynamic = |layer: &ObsLayer| -> bool {
+            let alert_active = layer.kind == LayerKind::AlertBox
+                && (self.is_alert_layer_displaying_card(layer)
+                    || !self.alert_pending_web_jobs.is_empty());
+            layer_is_dynamic_for_preview(layer, alert_active)
+        };
+        let active_idx = self.profile.active_scene_idx;
+        if self.available_layers(active_idx).iter().any(&is_dynamic) {
+            return true;
+        }
+        if self.studio_mode {
+            let prog_idx = self.program_scene_idx_safe();
+            if prog_idx != active_idx && self.available_layers(prog_idx).iter().any(&is_dynamic) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(in crate::app) fn editing_layer_is_camera(&self) -> bool {
+        let Some(edit_id) = self.edit_source_layer_id.as_deref() else {
+            return false;
+        };
+        self.profile.scenes.iter().any(|s| {
+            s.layers
+                .iter()
+                .any(|l| l.id == edit_id && l.kind == LayerKind::Camera)
+        })
+    }
+
+    pub(in crate::app) fn should_enumerate_cameras(&self) -> bool {
+        self.hub.camera_active
+            && (self.profile_uses_camera()
+                || (self.show_add_source_modal && self.add_source_kind == LayerKind::Camera)
+                || self.editing_layer_is_camera())
+    }
+
     pub(in crate::app) fn refresh_sources(&mut self) {
         let Some(client) = self.bridge.clone() else {
             self.error_banner = Some("Studio is still starting.".into());
@@ -509,7 +722,7 @@ impl StudioLiteApp {
         };
         self.busy_label = Some("Scanning devices...".into());
         let tx = self.tx.clone();
-        let include_cameras = self.hub.camera_active;
+        let include_cameras = self.should_enumerate_cameras();
         thread::spawn(move || {
             match client.call(
                 "mediasdk.listSources",
@@ -520,7 +733,10 @@ impl StudioLiteApp {
                     optimize_bridge_response_pids(&src);
                     let mut catalog = parse_hardware_catalog(&src);
                     augment_catalog_with_win32_windows(&mut catalog);
-                    let _ = tx.send(WorkerMsg::HardwareLoaded(Box::new(catalog)));
+                    let _ = tx.send(WorkerMsg::HardwareLoaded {
+                        catalog: Box::new(catalog),
+                        cameras_enumerated: include_cameras,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(WorkerMsg::Error(format!("Device scan failed: {e}")));
@@ -529,14 +745,21 @@ impl StudioLiteApp {
         });
     }
 
+    pub(in crate::app) fn refresh_sources_with_cameras(&mut self) {
+        self.refresh_sources_silent_inner(self.hub.camera_active);
+    }
+
     pub(in crate::app) fn refresh_sources_silent(&mut self) {
+        self.refresh_sources_silent_inner(self.should_enumerate_cameras());
+    }
+
+    fn refresh_sources_silent_inner(&mut self, include_cameras: bool) {
         // Immediately pick up newly opened/minimized Win32 windows on frame 1
         augment_catalog_with_win32_windows(&mut self.catalog);
         let Some(client) = self.bridge.clone() else {
             return;
         };
         let tx = self.tx.clone();
-        let include_cameras = self.hub.camera_active;
         thread::spawn(move || {
             if let Ok(src) = client.call(
                 "mediasdk.listSources",
@@ -546,7 +769,10 @@ impl StudioLiteApp {
                 optimize_bridge_response_pids(&src);
                 let mut catalog = parse_hardware_catalog(&src);
                 augment_catalog_with_win32_windows(&mut catalog);
-                let _ = tx.send(WorkerMsg::HardwareLoaded(Box::new(catalog)));
+                let _ = tx.send(WorkerMsg::HardwareLoaded {
+                    catalog: Box::new(catalog),
+                    cameras_enumerated: include_cameras,
+                });
             }
         });
     }

@@ -513,3 +513,41 @@ test('validateTikTokAppealUrl and auth.openAppealPage enforce https *.tiktok.com
   });
   assert.deepEqual(createdWindows[1].loadedUrls, ['https://livecenter.tiktok.com/']);
 });
+
+test('browser login serializes polls, filters cookie names and settles on teardown errors', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const { EventEmitter } = require('node:events');
+  for (const mode of ['destroy', 'sync', 'closed']) {
+    const names = [];
+    let win, syncs = 0, unlock;
+    const wait = new Promise(resolve => { unlock = resolve; });
+    const handlers = require('../app/rpc/auth.js')({
+      state: {},
+      BrowserWindow: class extends EventEmitter {
+        constructor() { super(); win = this; }
+        loadURL() {}
+        isDestroyed() { return false; }
+        destroy() { throw Error('window already closing'); }
+      },
+      session: {defaultSession:{cookies:{get: async ({name}) => {
+        names.push(name);
+        await wait;
+        return name === 'sid_tt' ? [{name}] : [];
+      }}}},
+      syncSessionCookiesAcrossDomains: async () => {
+        syncs++;
+        if (mode === 'sync') throw Error('unavailable');
+      },
+    });
+    const login = handlers['auth.openBrowserLogin']();
+    t.mock.timers.tick(4000);
+    assert.deepEqual(names, ['sessionid','sessionid_ss','sid_tt']);
+    if (mode === 'closed') win.emit('closed');
+    unlock();
+    await new Promise(setImmediate);
+    assert.deepEqual(await login, {loggedIn:mode === 'destroy'});
+    assert.equal(syncs, mode === 'closed' ? 0 : 1);
+    t.mock.timers.tick(2000);
+    assert.equal(names.length, 3);
+  }
+});

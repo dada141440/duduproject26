@@ -67,6 +67,57 @@ pub(crate) fn configure_studio_theme(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style.clone());
     ctx.set_style_of(egui::Theme::Light, style);
     ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+    install_system_unicode_fallback_fonts(ctx);
+}
+
+fn install_system_unicode_fallback_fonts(ctx: &egui::Context) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::sync::Arc;
+        let windir = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let fonts_dir = windir.join("Fonts");
+        let candidates: &[(&str, &[&str])] = &[
+            ("sys_segoe_ui", &["segoeui.ttf"]),
+            ("sys_segoe_sym", &["seguisym.ttf"]),
+            ("sys_jp", &["YuGothR.ttc", "meiryo.ttc", "msgothic.ttc"]),
+            ("sys_kr", &["malgun.ttf"]),
+            ("sys_java", &["javatext.ttf"]),
+        ];
+        let mut defs = egui::FontDefinitions::default();
+        let mut added = false;
+        for (name, files) in candidates {
+            for file in *files {
+                let path = fonts_dir.join(file);
+                if let Ok(bytes) = std::fs::read(&path)
+                    && !bytes.is_empty()
+                {
+                    defs.font_data.insert(
+                        (*name).to_string(),
+                        Arc::new(egui::FontData::from_owned(bytes)),
+                    );
+                    defs.families
+                        .entry(egui::FontFamily::Proportional)
+                        .or_default()
+                        .push((*name).to_string());
+                    defs.families
+                        .entry(egui::FontFamily::Monospace)
+                        .or_default()
+                        .push((*name).to_string());
+                    added = true;
+                    break;
+                }
+            }
+        }
+        if added {
+            ctx.set_fonts(defs);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = ctx;
+    }
 }
 
 /// Renders a cohesive dark studio floating dialog with custom integrated header strip

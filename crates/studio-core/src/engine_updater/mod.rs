@@ -18,18 +18,58 @@ mod mobile_cast;
 // DirectShow cameras are attached with CreateCanvasItemWithFilter even when no beauty effects are selected.
 const CAMERA_FILTER: &str =
     "resources/app/electron/sdk/lib/MediaSDK_V2/plugins/effect_universal_visual_filter.dll";
+const CAMERA_EFFECT_DIR: &str = "resources/app/electron/sdk/lib/MediaSDK_V2/libeffect";
 const CAMERA_EFFECT: &str = "resources/app/electron/sdk/lib/MediaSDK_V2/libeffect/effect.dll";
+const CAMERA_UNINSTALL_PENDING: &str = ".camera_uninstall_pending";
 
 pub(crate) fn camera_support_ready(rt: &Path) -> bool {
-    rt.join(CAMERA_FILTER).is_file() && rt.join(CAMERA_EFFECT).is_file()
+    !rt.join(CAMERA_UNINSTALL_PENDING).exists()
+        && rt.join(CAMERA_FILTER).is_file()
+        && rt.join(CAMERA_EFFECT).is_file()
 }
 
 pub fn is_camera_installed(project_root: &Path) -> bool {
     camera_support_ready(&project_root.join(".runtime"))
 }
 
-/// Camera support ships with every engine install: the lean core files plus the webcam
-/// visual filter and `libeffect` libraries that `ls_camera.Create` needs.
+pub fn is_camera_uninstall_pending(project_root: &Path) -> bool {
+    project_root
+        .join(".runtime")
+        .join(CAMERA_UNINSTALL_PENDING)
+        .exists()
+}
+
+pub fn cleanup_pending_camera_uninstall(project_root: &Path) {
+    let rt = project_root.join(".runtime");
+    let marker = rt.join(CAMERA_UNINSTALL_PENDING);
+    if !marker.exists() || is_reparse_point(&rt) {
+        return;
+    }
+    let filter_path = rt.join(CAMERA_FILTER);
+    let effect_dir = rt.join(CAMERA_EFFECT_DIR);
+    let _ = std::fs::remove_file(&filter_path);
+    let _ = std::fs::remove_dir_all(&effect_dir);
+    if !filter_path.exists() && !effect_dir.exists() {
+        let _ = std::fs::remove_file(&marker);
+    }
+}
+
+pub fn uninstall_camera_support(project_root: &Path) -> Result<(), String> {
+    let rt = project_root.join(".runtime");
+    if !rt.exists() {
+        return Ok(());
+    }
+    if is_reparse_point(&rt) {
+        return Err("Refusing to modify a linked .runtime directory".into());
+    }
+    std::fs::write(rt.join(CAMERA_UNINSTALL_PENDING), b"1")
+        .map_err(|e| format!("Marking camera uninstall: {e}"))?;
+    cleanup_pending_camera_uninstall(project_root);
+    Ok(())
+}
+
+/// Used during engine updates when Camera Support was already installed so upgraded
+/// runtimes retain matching versioned `CAMERA_FILTER` and `libeffect` DLLs.
 fn classify_engine_or_camera_file(path: &str) -> Option<bool> {
     classify_engine_file(path).or_else(|| camera_file(path).then_some(false))
 }
@@ -41,12 +81,83 @@ fn camera_file(path: &str) -> bool {
             || p.starts_with("resources/app/electron/sdk/lib/mediasdk_v2/libeffect/"))
 }
 
+fn move_staged_camera_file(src: &Path, dst: &Path, label: &str) -> Result<(), String> {
+    if is_reparse_point(src) || is_reparse_point(dst) {
+        return Err(format!(
+            "Refusing to install {label} across a linked path: {}",
+            dst.display()
+        ));
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if dst.is_dir() {
+        std::fs::remove_dir_all(dst).map_err(|e| format!("Installing {label}: {e}"))?;
+    } else if dst.exists() {
+        let _ = std::fs::remove_file(dst);
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if dst.is_file()
+                && let (Ok(src_bytes), Ok(dst_bytes)) = (std::fs::read(src), std::fs::read(dst))
+                && src_bytes == dst_bytes
+            {
+                let _ = std::fs::remove_file(src);
+                return Ok(());
+            }
+            Err(format!("Installing {label}: {e}"))
+        }
+    }
+}
+
+fn move_staged_camera_dir(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    if is_reparse_point(src_dir) || is_reparse_point(dst_dir) {
+        return Err(format!(
+            "Refusing to install camera directory across a linked path: {}",
+            dst_dir.display()
+        ));
+    }
+    if dst_dir.is_file() {
+        std::fs::remove_file(dst_dir)
+            .map_err(|e| format!("Installing camera library directory: {e}"))?;
+    }
+    std::fs::create_dir_all(dst_dir).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src_dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_dir() {
+            move_staged_camera_dir(&src_path, &dst_path)?;
+        } else {
+            move_staged_camera_file(&src_path, &dst_path, "camera library")?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_staged_camera_support(stage: &Path, rt: &Path) -> Result<(), String> {
+    // Publish the plug-in last so an interrupted install is never treated as ready.
+    move_staged_camera_dir(&stage.join(CAMERA_EFFECT_DIR), &rt.join(CAMERA_EFFECT_DIR))?;
+    move_staged_camera_file(
+        &stage.join(CAMERA_FILTER),
+        &rt.join(CAMERA_FILTER),
+        "camera filter",
+    )?;
+    if !camera_support_ready(rt) {
+        return Err("Camera filter was not found in the engine package".into());
+    }
+    Ok(())
+}
+
 pub fn install_camera_support(
     project_root: &Path,
     cancel: &AtomicBool,
     mut on_progress: impl FnMut(EngineDownloadProgress),
 ) -> Result<(), String> {
     let rt = project_root.join(".runtime");
+    let _ = std::fs::remove_file(rt.join(CAMERA_UNINSTALL_PENDING));
     if camera_support_ready(&rt) {
         return Ok(());
     }
@@ -90,21 +201,7 @@ pub fn install_camera_support(
     if cancel.load(Ordering::SeqCst) {
         return Err("Camera download cancelled".into());
     }
-    // Publish the plug-in last so an interrupted install is never treated as ready.
-    let effects = Path::new(CAMERA_EFFECT).parent().unwrap();
-    let dest = rt.join(effects);
-    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(stage.join(effects)).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        std::fs::rename(entry.path(), dest.join(entry.file_name()))
-            .map_err(|e| format!("Installing camera library: {e}"))?;
-    }
-    std::fs::rename(stage.join(CAMERA_FILTER), rt.join(CAMERA_FILTER))
-        .map_err(|e| format!("Installing camera filter: {e}"))?;
-    if !camera_support_ready(&rt) {
-        return Err("Camera filter was not found in the engine package".into());
-    }
-    Ok(())
+    publish_staged_camera_support(&stage, &rt)
 }
 mod download;
 mod nsis;
@@ -910,8 +1007,13 @@ pub fn prepare_engine_from_cdn<'a>(
     });
 
     check_cancelled(cancel)?;
-    let (manifest, hashes) =
-        download::load_manifest(&release.url, cancel, classify_engine_or_camera_file)?;
+    let keep_camera = is_camera_installed(project_root);
+    let classifier = if keep_camera {
+        classify_engine_or_camera_file
+    } else {
+        classify_engine_file
+    };
+    let (manifest, hashes) = download::load_manifest(&release.url, cancel, classifier)?;
     let files_total = manifest.files.len();
     if !manifest.files.iter().any(|f| f.temp_only) {
         return Err(
@@ -1233,10 +1335,15 @@ mod tests {
             classify_engine_file("resources/app/electron/aisdk/a.dll"),
             None
         );
-        for path in [CAMERA_FILTER, CAMERA_EFFECT] {
+        for path in [
+            CAMERA_FILTER,
+            CAMERA_EFFECT,
+            "resources/app/electron/sdk/lib/MediaSDK_V2/libeffect/models/beauty.bin",
+        ] {
+            // Base engine installs exclude 135 MB Camera Support (`libeffect` + `CAMERA_FILTER`).
             assert_eq!(classify_engine_file(path), None);
             assert!(camera_file(path));
-            // Every engine install bundles camera support without an Extension Hub step.
+            // Engine updates preserve Camera Support only when the user already installed it.
             assert_eq!(classify_engine_or_camera_file(path), Some(false));
         }
         assert_eq!(classify_engine_or_camera_file("lynx.dll"), None);
@@ -1995,5 +2102,117 @@ mod tests {
             assert_eq!(st_unallowed.allowed_profile_mask, 0);
             assert!(!st_unallowed.has_block_rule);
         }
+    }
+
+    #[test]
+    fn camera_support_uninstall_handles_clean_removal_locked_pending_cleanup_and_reinstall() {
+        let base = std::env::temp_dir().join(format!(
+            "ttl_camera_uninstall_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let rt = base.join(".runtime");
+        let filter_path = rt.join(CAMERA_FILTER);
+        let effect_path = rt.join(CAMERA_EFFECT);
+        let nested_model = rt.join(CAMERA_EFFECT_DIR).join("models").join("face.bin");
+
+        let populate_camera = |root_dir: &Path| {
+            let f = root_dir.join(CAMERA_FILTER);
+            let e = root_dir.join(CAMERA_EFFECT);
+            let m = root_dir
+                .join(CAMERA_EFFECT_DIR)
+                .join("models")
+                .join("face.bin");
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(m.parent().unwrap()).unwrap();
+            std::fs::write(&f, b"filter-dll-v1412").unwrap();
+            std::fs::write(&e, b"effect-dll-v1412").unwrap();
+            std::fs::write(&m, b"face-model-v1412").unwrap();
+        };
+
+        // 1. Uninstalled when missing, installed once both filter and effect.dll exist
+        assert!(!is_camera_installed(&base));
+        assert!(!is_camera_uninstall_pending(&base));
+        uninstall_camera_support(&base).expect("uninstall on missing .runtime is a no-op");
+        assert!(!is_camera_uninstall_pending(&base));
+
+        populate_camera(&rt);
+        assert!(is_camera_installed(&base));
+        assert!(!is_camera_uninstall_pending(&base));
+
+        // 2. Unlocked uninstall deletes filter + libeffect tree immediately and clears marker
+        uninstall_camera_support(&base).expect("clean camera uninstall");
+        assert!(!is_camera_installed(&base));
+        assert!(!is_camera_uninstall_pending(&base));
+        assert!(!filter_path.exists());
+        assert!(!rt.join(CAMERA_EFFECT_DIR).exists());
+
+        // 3. Locked `effect.dll` (simulating MediaSDK_Server.exe holding a Windows file mapping)
+        populate_camera(&rt);
+        assert!(is_camera_installed(&base));
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x0000_0001;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&effect_path)
+                .expect("lock effect.dll with FILE_SHARE_READ");
+
+            uninstall_camera_support(&base).expect("locked uninstall records pending marker");
+            assert!(
+                !is_camera_installed(&base),
+                "is_camera_installed must immediately become false even while effect.dll is locked"
+            );
+            assert!(
+                is_camera_uninstall_pending(&base),
+                "pending marker must stay while effect.dll is locked"
+            );
+            assert!(!filter_path.exists(), "unlocked filter DLL is removed");
+            assert!(
+                effect_path.is_file(),
+                "locked effect.dll remains until restart"
+            );
+
+            // Boot cleanup while still locked keeps pending marker intact
+            cleanup_pending_camera_uninstall(&base);
+            assert!(is_camera_uninstall_pending(&base));
+            assert!(!is_camera_installed(&base));
+
+            // Reinstall over partial lock (with nested subdirs and existing files) succeeds cleanly
+            let stage = base.join("stage_reinstall");
+            populate_camera(&stage);
+            let _ = std::fs::remove_file(rt.join(CAMERA_UNINSTALL_PENDING));
+            publish_staged_camera_support(&stage, &rt)
+                .expect("reinstalling over partial lock and nested subdirs must not fail");
+            assert!(is_camera_installed(&base));
+            assert!(nested_model.is_file());
+
+            // Re-run uninstall while locked, then drop lock (next boot before MediaSDK starts)
+            uninstall_camera_support(&base).unwrap();
+            assert!(is_camera_uninstall_pending(&base));
+            drop(lock);
+
+            cleanup_pending_camera_uninstall(&base);
+            assert!(!is_camera_installed(&base));
+            assert!(!is_camera_uninstall_pending(&base));
+            assert!(!filter_path.exists());
+            assert!(!rt.join(CAMERA_EFFECT_DIR).exists());
+        }
+
+        // 4. Non-locked publish_staged_camera_support overwrites existing files & subdirs cleanly
+        populate_camera(&rt);
+        let stage2 = base.join("stage_overwrite");
+        populate_camera(&stage2);
+        std::fs::write(stage2.join(CAMERA_FILTER), b"filter-dll-updated").unwrap();
+        publish_staged_camera_support(&stage2, &rt).expect("overwrite existing camera files");
+        assert!(is_camera_installed(&base));
+        assert_eq!(std::fs::read(&filter_path).unwrap(), b"filter-dll-updated");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

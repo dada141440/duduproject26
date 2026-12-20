@@ -171,6 +171,44 @@ mod tests {
     }
 
     #[test]
+    fn resolution_change_preserves_program_composition_and_native_crop() {
+        for (from, to) in [((1920, 1080), (1280, 720)), ((1080, 1920), (720, 1280))] {
+            let mut profile = ObsProfile {
+                width: from.0,
+                height: from.1,
+                ..Default::default()
+            };
+            for kind in [
+                LayerKind::Browser,
+                LayerKind::Color,
+                LayerKind::MobileCast,
+                LayerKind::Game,
+                LayerKind::Camera,
+            ] {
+                let mut layer = test_layer("source", -30.0, 90.0, 450.0, 300.0);
+                layer.kind = kind;
+                layer.locked = true;
+                layer.crop_left = 12.0;
+                let original = layer.clone();
+                profile.scenes[0].layers = vec![layer];
+                profile.resize_canvas(to.0, to.1);
+                let data = profile.scenes[0].layers[0].to_bridge_json();
+                for (key, value) in [
+                    ("x", -20.0),
+                    ("y", 60.0),
+                    ("width", 300.0),
+                    ("height", 200.0),
+                    ("cropLeft", 12.0),
+                ] {
+                    assert_eq!(data[key].as_f64(), Some(value));
+                }
+                profile.resize_canvas(from.0, from.1);
+                assert_eq!(profile.scenes[0].layers[0], original);
+            }
+        }
+    }
+
+    #[test]
     fn canvas_resize_round_trips_full_sources_without_new_crop() {
         for kind in [LayerKind::Browser, LayerKind::Media, LayerKind::Image] {
             let mut profile = ObsProfile::default();
@@ -1191,8 +1229,8 @@ mod tests {
             (true, true, false, false, 16, 1920),
             (true, false, true, false, 16, 1920),
             (true, true, false, true, 33, 1280),
-            (false, true, false, true, 100, 640),
-            (false, false, true, true, 100, 640),
+            (false, true, false, true, 50, 640),
+            (false, false, true, true, 50, 640),
         ] {
             let cadence = compute_runtime_cadence(RuntimePowerInput {
                 focused,
@@ -1214,9 +1252,9 @@ mod tests {
         assert_eq!(compute_runtime_cadence(saving), normal);
         for (focused, under_load, ms, cap) in [
             (true, false, 33, 960),
-            (true, true, 50, 640),
-            (false, false, 67, 640),
-            (false, true, 100, 480),
+            (true, true, 33, 640),
+            (false, false, 33, 640),
+            (false, true, 50, 480),
         ] {
             for is_live in [true, false] {
                 let input = RuntimePowerInput {
@@ -1269,16 +1307,41 @@ mod tests {
             Some((720, 1280))
         );
 
-        // Clicking a popped-out Live Feed window keeps the main canvas at full 60 FPS sharpness.
-        let popped_out_live = compute_runtime_cadence(RuntimePowerInput {
-            focused: false,
+        // (a) Clicking the popped-out Live Feed window (`focused: true`) keeps the canvas sharp.
+        let popped_out_focused = compute_runtime_cadence(RuntimePowerInput {
+            focused: true,
             is_live: true,
             live_feed_popped_out: true,
             ..base
         });
-        assert_eq!(popped_out_live.preview_interval_ms, Some(16));
-        assert_eq!(popped_out_live.max_preview_dim, 1920);
-        assert!(!popped_out_live.fast_preview_scale);
+        assert_eq!(popped_out_focused.preview_interval_ms, Some(16));
+        assert_eq!(popped_out_focused.max_preview_dim, 1920);
+        assert!(!popped_out_focused.fast_preview_scale);
+
+        // (b) Playing a game unfocused while Pop-Out chat floats Always-on-Top throttles the
+        // background canvas preview while keeping incoming Pop-Out chat repaints <= 150ms.
+        let popped_out_unfocused_low_power = compute_runtime_cadence(RuntimePowerInput {
+            focused: false,
+            is_live: true,
+            live_feed_popped_out: true,
+            low_power_preview: true,
+            ..base
+        });
+        assert_eq!(popped_out_unfocused_low_power.preview_interval_ms, Some(33));
+        assert_eq!(popped_out_unfocused_low_power.max_preview_dim, 640);
+        assert!(popped_out_unfocused_low_power.fast_preview_scale);
+        assert!(popped_out_unfocused_low_power.repaint_interval_ms.unwrap() <= 150);
+
+        let popped_out_unfocused_eco = compute_runtime_cadence(RuntimePowerInput {
+            focused: false,
+            is_live: true,
+            live_feed_popped_out: true,
+            eco_mode: true,
+            has_audio_channels: false,
+            ..base
+        });
+        assert_eq!(popped_out_unfocused_eco.preview_interval_ms, None);
+        assert_eq!(popped_out_unfocused_eco.repaint_interval_ms, Some(150));
         {
             let cadence = normal;
             assert!(!cadence.fast_preview_scale);
@@ -1320,15 +1383,15 @@ mod tests {
         assert!(eco_live.preview_paused_by_eco);
 
         // A fullscreen game in the foreground with Eco mode OFF throttles offline preview to
-        // 500ms without dropping buffers; with Eco mode ON it pauses and drops buffers.
+        // 50ms without dropping buffers; with Eco mode ON it pauses and drops buffers.
         let game_offline = compute_runtime_cadence(RuntimePowerInput {
             fullscreen_game_foreground: true,
             focused: false,
             ..base
         });
-        assert_eq!(game_offline.preview_interval_ms, Some(500));
+        assert_eq!(game_offline.preview_interval_ms, Some(50));
         assert_eq!(game_offline.peaks_interval_ms, Some(500));
-        assert_eq!(game_offline.repaint_interval_ms, Some(500));
+        assert_eq!(game_offline.repaint_interval_ms, Some(50));
         assert!(game_offline.allow_mediasdk_snapshot);
         assert!(!game_offline.drop_preview_buffers);
         assert!(!game_offline.preview_paused_by_eco);
@@ -1352,11 +1415,27 @@ mod tests {
             is_live: true,
             ..base
         });
-        assert_eq!(game_live.preview_interval_ms, Some(100));
+        assert_eq!(game_live.preview_interval_ms, Some(33));
         assert_eq!(game_live.peaks_interval_ms, Some(500));
-        assert_eq!(game_live.repaint_interval_ms, Some(100));
+        assert_eq!(game_live.repaint_interval_ms, Some(33));
         assert!(!game_live.drop_preview_buffers);
         assert!(game_live.allow_mediasdk_snapshot);
+
+        for (under_load, interval) in [(false, 50), (true, 100)] {
+            let saving = compute_runtime_cadence(RuntimePowerInput {
+                fullscreen_game_foreground: true,
+                focused: false,
+                is_live: true,
+                low_power_preview: true,
+                live_feed_popped_out: true,
+                under_load,
+                ..base
+            });
+            assert_eq!(saving.preview_interval_ms, Some(interval));
+            assert_eq!(saving.repaint_interval_ms, Some(interval.min(150)));
+            assert!(saving.allow_mediasdk_snapshot);
+            assert!(!saving.drop_preview_buffers);
+        }
 
         for (preview_enabled, eco_mode, has_visible_layers) in [
             (false, false, true),
@@ -2093,6 +2172,8 @@ mod tests {
             HardwareTier::LowSpec
         );
 
+        assert!(ObsProfile::default().low_power_preview);
+
         let mut high = ObsProfile::default();
         assert!(high.apply_universal_hardware_tier(HardwareTier::High, true));
         assert_eq!(
@@ -2107,6 +2188,30 @@ mod tests {
         );
         assert!(!high.low_power_preview);
 
+        let mut balanced = ObsProfile {
+            low_power_preview: false,
+            ..ObsProfile::default()
+        };
+        assert!(balanced.apply_universal_hardware_tier(HardwareTier::Balanced, true));
+        assert_eq!(
+            (
+                balanced.width,
+                balanced.height,
+                balanced.fps,
+                balanced.bitrate_kbps,
+                balanced.audio_bitrate_kbps
+            ),
+            (1280, 720, 60, 4500, 192)
+        );
+        assert!(balanced.low_power_preview);
+
+        let mut balanced_existing = ObsProfile {
+            low_power_preview: false,
+            ..ObsProfile::default()
+        };
+        assert!(balanced_existing.apply_universal_hardware_tier(HardwareTier::Balanced, false));
+        assert!(balanced_existing.low_power_preview);
+
         let mut low = ObsProfile::default();
         assert!(low.apply_universal_hardware_tier(HardwareTier::LowSpec, true));
         assert_eq!(
@@ -2120,6 +2225,34 @@ mod tests {
             (1280, 720, 30, 3200, 160)
         );
         assert!(low.low_power_preview);
+
+        // Existing v1.6.3 Balanced/LowSpec profiles saved with universal_tier_migrated=true
+        // and low_power_preview=false upgrade once to low_power_preview=true, while High stays false.
+        let mut legacy_balanced = ObsProfile {
+            universal_tier_migrated: true,
+            low_power_preview_v2_migrated: false,
+            low_power_preview: false,
+            ..ObsProfile::default()
+        };
+        assert!(!legacy_balanced.apply_universal_hardware_tier(HardwareTier::Balanced, false));
+        assert!(legacy_balanced.migrate_low_power_preview_v2(HardwareTier::Balanced));
+        assert!(legacy_balanced.low_power_preview);
+        assert!(legacy_balanced.low_power_preview_v2_migrated);
+        // Subsequent manual opt-out persists across reloads.
+        legacy_balanced.low_power_preview = false;
+        let mut reloaded: ObsProfile =
+            serde_json::from_value(serde_json::to_value(&legacy_balanced).unwrap()).unwrap();
+        assert!(!reloaded.migrate_low_power_preview_v2(HardwareTier::Balanced));
+        assert!(!reloaded.low_power_preview);
+
+        let mut legacy_high = ObsProfile {
+            universal_tier_migrated: true,
+            low_power_preview_v2_migrated: false,
+            low_power_preview: false,
+            ..ObsProfile::default()
+        };
+        assert!(legacy_high.migrate_low_power_preview_v2(HardwareTier::High));
+        assert!(!legacy_high.low_power_preview);
     }
 
     #[test]

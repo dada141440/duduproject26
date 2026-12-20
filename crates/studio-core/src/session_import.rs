@@ -68,6 +68,21 @@ pub fn copy_original_session_storage(
     Ok(copied)
 }
 
+pub fn active_slot(root: &Path) -> usize {
+    std::fs::read_to_string(root.join("accounts/active"))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n < 12)
+        .unwrap_or(0)
+}
+
+pub fn account_dir(root: &Path) -> PathBuf {
+    match active_slot(root) {
+        0 => root.to_path_buf(),
+        n => root.join("accounts").join(format!("slot-{n}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

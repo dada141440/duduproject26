@@ -343,14 +343,14 @@ function getPrimaryScreenSize() {
   return { width: 1920, height: 1080 };
 }
 
-function sendElectronNetRequest(urlStr, method, headers, bodyStr, timeoutMs = 45000) {
+function sendElectronNetRequest(urlStr, method, headers, bodyStr, timeoutMs = 45000, rejectRedirect = false) {
   return new Promise((resolve, reject) => {
     const req = electron.net.request({
       url: urlStr,
       method,
       session: session.defaultSession,
       credentials: 'include',
-      redirect: 'follow',
+      redirect: rejectRedirect ? 'error' : 'follow',
     });
 
     for (const [k, v] of Object.entries(headers)) {
@@ -415,8 +415,8 @@ function sendElectronNetRequest(urlStr, method, headers, bodyStr, timeoutMs = 45
       }
     });
 
-    if (bodyStr !== undefined && bodyStr !== null && String(bodyStr).length > 0) {
-      req.end(Buffer.from(String(bodyStr), 'utf8'));
+    if (bodyStr !== undefined && bodyStr !== null && bodyStr.length > 0) {
+      req.end(Buffer.isBuffer(bodyStr) ? bodyStr : Buffer.from(String(bodyStr), 'utf8'));
     } else {
       req.end();
     }
@@ -489,6 +489,7 @@ async function ttFetchWithMeta(rawUrl, options = {}) {
 
   const method = String(options.method || 'GET').toUpperCase();
   const bodyStr =
+    Buffer.isBuffer(options.body) ? options.body :
     options.body !== undefined && options.body !== null ? String(options.body) : undefined;
 
   const headers = {
@@ -501,7 +502,7 @@ async function ttFetchWithMeta(rawUrl, options = {}) {
   if (['POST', 'PUT', 'PATCH'].includes(method) && bodyStr !== undefined) {
     const md5Hex = crypto
       .createHash('md5')
-      .update(Buffer.from(bodyStr, 'utf8'))
+      .update(Buffer.isBuffer(bodyStr) ? bodyStr : Buffer.from(bodyStr, 'utf8'))
       .digest('hex');
     if (!headers['x-ss-stub']) {
       headers['x-ss-stub'] = md5Hex;
@@ -520,7 +521,8 @@ async function ttFetchWithMeta(rawUrl, options = {}) {
       method,
       headers,
       bodyStr,
-      options.timeoutMs || 45000
+      options.timeoutMs || 45000,
+      options.rejectRedirect
     );
     text = netRes.text;
     bodyBuffer = netRes.bodyBuffer || Buffer.from(text, 'utf8');
@@ -532,6 +534,7 @@ async function ttFetchWithMeta(rawUrl, options = {}) {
       method,
       headers,
       body: bodyStr,
+      redirect: options.rejectRedirect ? 'error' : 'follow',
       credentials: 'include',
     });
     if (resp.headers && typeof resp.headers.getSetCookie === 'function') {

@@ -1,16 +1,16 @@
 use super::*;
 
 pub(in crate::app) struct BrowserSourceInput<'a> {
-    id: String,
-    name: &'a str,
-    raw_url: &'a str,
-    width: u32,
-    height: u32,
-    fps: u32,
-    muted: bool,
-    custom_css: &'a str,
-    canvas_w: f32,
-    canvas_h: f32,
+    pub(in crate::app) id: String,
+    pub(in crate::app) name: &'a str,
+    pub(in crate::app) raw_url: &'a str,
+    pub(in crate::app) width: u32,
+    pub(in crate::app) height: u32,
+    pub(in crate::app) fps: u32,
+    pub(in crate::app) muted: bool,
+    pub(in crate::app) custom_css: &'a str,
+    pub(in crate::app) canvas_w: f32,
+    pub(in crate::app) canvas_h: f32,
 }
 
 pub(in crate::app) fn build_browser_source_layer(
@@ -308,12 +308,27 @@ impl StudioLiteApp {
                             ui.add_space(10.0);
                             ui.label(RichText::new("Text").color(TEXT_SECONDARY).size(11.5));
                             ui.add_space(2.0);
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.add_source_text)
-                                    .desired_rows(3)
-                                    .desired_width(inner_w)
-                                    .margin(Margin::symmetric(10, 6)),
-                            );
+                            egui::Frame::new()
+                                .fill(BG_STAGE)
+                                .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
+                                .corner_radius(CornerRadius::same(5))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("add_text_source_scroll")
+                                        .max_height(100.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::multiline(
+                                                    &mut self.add_source_text,
+                                                )
+                                                .desired_rows(3)
+                                                .desired_width(f32::INFINITY)
+                                                .frame(false),
+                                            );
+                                        });
+                                });
                             true
                         }
                         LayerKind::ImageSlideshow => true,
@@ -639,7 +654,11 @@ impl StudioLiteApp {
         );
 
         if trigger_refresh {
-            self.refresh_sources();
+            if self.add_source_kind == LayerKind::Camera {
+                self.refresh_sources_with_cameras();
+            } else {
+                self.refresh_sources();
+            }
         }
         if browse_image {
             self.spawn_native_image_picker(None);
@@ -1490,6 +1509,23 @@ mod tests {
         .expect("min clamped browser layer");
         assert_eq!(min_clamped.source_width, 16.0);
         assert_eq!(min_clamped.source_height, 16.0);
+
+        // New Browser Sources default to 30 FPS (while still permitting 60 FPS in Properties).
+        assert_eq!(crate::app::state::DEFAULT_BROWSER_SOURCE_FPS, 30);
+        let default_fps = build_browser_source_layer(BrowserSourceInput {
+            id: "browser_default_fps".into(),
+            name: "Alerts",
+            raw_url: "https://example.org/alerts",
+            width: 1920,
+            height: 1080,
+            fps: crate::app::state::DEFAULT_BROWSER_SOURCE_FPS,
+            muted: false,
+            custom_css: "",
+            canvas_w: 1920.0,
+            canvas_h: 1080.0,
+        })
+        .expect("default fps browser layer");
+        assert_eq!(default_fps.camera_fps, 30);
     }
 
     #[test]

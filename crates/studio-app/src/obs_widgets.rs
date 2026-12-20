@@ -70,7 +70,7 @@ pub fn source_add_menu_visible(
     available: impl Fn(LayerKind) -> bool,
 ) -> bool {
     match choice {
-        AddSourceChoice::Layer(LayerKind::MobileCast) => true,
+        AddSourceChoice::Layer(LayerKind::MobileCast | LayerKind::Camera) => true,
         AddSourceChoice::Layer(kind) => available(kind),
         AddSourceChoice::Audio(_) => true,
     }
@@ -179,8 +179,11 @@ pub fn sources_add_popup_menu(
                         header = true;
                         any = true;
                     }
-                    let needs_install =
-                        matches!(choice, Layer(MobileCast)) && !available(MobileCast);
+                    let needs_install = matches!(choice, Layer(MobileCast) | Layer(Camera))
+                        && match choice {
+                            Layer(k) => !available(k),
+                            _ => false,
+                        };
                     let (r, resp) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
                     let highlighted = resp.hovered() || resp.has_focus();
@@ -701,6 +704,7 @@ mod tests {
         assert_eq!(source_add_menu_label(cam), "Camera / Capture Card");
         assert_eq!(source_add_menu_label(cast), "Mobile Cast (USB / AirPlay)");
 
+        assert!(source_add_menu_visible(cam, |_| false));
         assert!(source_add_menu_visible(cast, |_| false));
         assert!(!source_add_menu_visible(wishes, |_| false));
         assert!(source_add_menu_visible(wishes, |_| true));
@@ -742,10 +746,11 @@ mod tests {
     }
 
     #[test]
-    fn popup_renders_install_pill_when_mobile_cast_unavailable_and_audio_menu_labels_fit() {
+    fn popup_renders_install_pill_when_camera_or_mobile_cast_unavailable_and_audio_menu_labels_fit()
+    {
         let ctx = egui::Context::default();
         let mut saw_mobile_cast = false;
-        let mut saw_install_pill = false;
+        let mut install_pill_count = 0usize;
         let mut saw_camera_card = false;
         let mut saw_filters_noise = false;
         let mut saw_props_device = false;
@@ -753,7 +758,10 @@ mod tests {
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let _ = sources_add_popup_menu(ui, |k| {
-                    !matches!(k, LayerKind::MobileCast | LayerKind::ViewerWishes)
+                    !matches!(
+                        k,
+                        LayerKind::Camera | LayerKind::MobileCast | LayerKind::ViewerWishes
+                    )
                 });
                 let ch = ObsAudioChannel::default();
                 let _ = audio_dots_menu_items(ui, &ch, false, 0, false);
@@ -763,7 +771,7 @@ mod tests {
         fn walk_shapes(
             shape: &egui::Shape,
             saw_mobile_cast: &mut bool,
-            saw_install_pill: &mut bool,
+            install_pill_count: &mut usize,
             saw_camera_card: &mut bool,
             saw_filters_noise: &mut bool,
             saw_props_device: &mut bool,
@@ -774,7 +782,7 @@ mod tests {
                         walk_shapes(
                             s,
                             saw_mobile_cast,
-                            saw_install_pill,
+                            install_pill_count,
                             saw_camera_card,
                             saw_filters_noise,
                             saw_props_device,
@@ -786,7 +794,7 @@ mod tests {
                     if txt == "Mobile Cast (USB / AirPlay)" {
                         *saw_mobile_cast = true;
                     } else if txt == "Install" {
-                        *saw_install_pill = true;
+                        *install_pill_count += 1;
                     } else if txt == "Camera / Capture Card" {
                         *saw_camera_card = true;
                     } else if txt == "Filters (Noise Suppression)" {
@@ -805,7 +813,7 @@ mod tests {
             walk_shapes(
                 &clipped.shape,
                 &mut saw_mobile_cast,
-                &mut saw_install_pill,
+                &mut install_pill_count,
                 &mut saw_camera_card,
                 &mut saw_filters_noise,
                 &mut saw_props_device,
@@ -814,7 +822,10 @@ mod tests {
 
         assert!(saw_camera_card);
         assert!(saw_mobile_cast);
-        assert!(saw_install_pill);
+        assert_eq!(
+            install_pill_count, 2,
+            "both Camera / Capture Card and Mobile Cast must show Install badge when unavailable"
+        );
         assert!(saw_filters_noise);
         assert!(saw_props_device);
     }

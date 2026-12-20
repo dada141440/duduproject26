@@ -86,7 +86,14 @@ module.exports = function createAudioRpcHandlers(ctx) {
     }
     // The fast mixer RPC omits device selection. Keep the user's latest settings
     // even if this device just disappeared and the SDK rejects the update.
-    Object.assign(entry.lastChannel ??= {}, params);
+    const target = (entry.lastChannel ??= {});
+    if (params && typeof params === 'object') {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined) {
+          target[k] = v;
+        }
+      }
+    }
     await capture.applyControls(callMediaSdk, entry);
     if (typeof reconcileVisualAudioMonitors === 'function') {
       await reconcileVisualAudioMonitors();

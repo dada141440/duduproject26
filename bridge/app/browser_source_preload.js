@@ -1,12 +1,14 @@
 'use strict';
 
-// Preload for offscreen Browser Source windows (contextIsolation: true, nodeIntegration: false).
+// Preload for offscreen Browser Source windows (contextIsolation: true, nodeIntegration: false, sandbox: true).
 // 1. Forces document.visibilityState='visible', document.hidden=false, and document.hasFocus()=true
 //    in the page's MAIN WORLD before overlay scripts (e.g. SociaBuzz) inspect page visibility.
 // 2. Injects transparent html/body background CSS at document-start so initial navigation never
 //    flashes an opaque white rectangle before dom-ready completes.
+// 3. Reports rate-limited DOM/animation/media activity over IPC so idle transparent alert overlays
+//    can pause native capture and wake within milliseconds when a donation arrives.
 
-const { webFrame } = require('electron');
+const { ipcRenderer, webFrame } = require('electron');
 
 const INIT_OVERRIDE_JS = `(() => {
   try {
@@ -73,3 +75,52 @@ try {
     res.catch(() => {});
   }
 } catch {}
+
+(() => {
+  const ACTIVITY_CHANNEL = 'ttl-browser-activity';
+  const ACTIVITY_THROTTLE_MS = 250;
+  let lastActivitySentAt = 0;
+  let observerAttached = false;
+
+  const notifyActivity = () => {
+    const now = Date.now();
+    if (now - lastActivitySentAt < ACTIVITY_THROTTLE_MS) return;
+    lastActivitySentAt = now;
+    try {
+      ipcRenderer.send(ACTIVITY_CHANNEL);
+    } catch {}
+  };
+
+  const attachObserver = () => {
+    if (observerAttached) return;
+    const root = typeof document !== 'undefined' ? document.documentElement : null;
+    if (!root || typeof MutationObserver !== 'function') return;
+    observerAttached = true;
+    try {
+      const observer = new MutationObserver(notifyActivity);
+      observer.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true,
+      });
+    } catch {
+      observerAttached = false;
+    }
+  };
+
+  try {
+    if (typeof document !== 'undefined') {
+      attachObserver();
+      document.addEventListener('DOMContentLoaded', attachObserver, { once: true });
+      for (const evtName of ['animationstart', 'transitionstart', 'play', 'playing', 'loadeddata', 'canplay']) {
+        document.addEventListener(evtName, notifyActivity, { capture: true, passive: true });
+      }
+    }
+    if (typeof window !== 'undefined') {
+      for (const evtName of ['animationstart', 'transitionstart', 'play', 'playing', 'loadeddata', 'canplay']) {
+        window.addEventListener(evtName, notifyActivity, { capture: true, passive: true });
+      }
+    }
+  } catch {}
+})();

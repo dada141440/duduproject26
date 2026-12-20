@@ -187,7 +187,14 @@ function extractMediasdkProto(bundlePath = null, outPath = null) {
 
   const rawJson = JSON.stringify(merged, null, 2);
   fs.mkdirSync(path.dirname(targetOut), { recursive: true });
-  fs.writeFileSync(targetOut, rawJson, 'utf8');
+  // Test workers can extract the same schema concurrently. Publish only complete files.
+  const temp = targetOut + '.' + require('node:crypto').randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(temp, rawJson, { encoding: 'utf8', flag: 'wx' });
+    fs.renameSync(temp, targetOut);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
   return {
     outPath: targetOut,
     bytes: Buffer.byteLength(rawJson, 'utf8'),

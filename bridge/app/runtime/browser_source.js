@@ -6,6 +6,170 @@ const visuals = require('./visual_sources.js');
 const sceneVisual = require('../protocol/scene_visual.js');
 
 const CAMERA_CAPTURE_PARTITION = 'camera-capture';
+const AUTO_FIT_PREVIEW_REFRESH_MS = 2000;
+const PREVIEW_RENAME_RETRY_DELAY_MS = 120;
+const PREVIEW_WRITE_ERR_LOG_INTERVAL_MS = 10000;
+const CONSOLE_LOG_WINDOW_MS = 10000;
+const CONSOLE_LOG_MAX_PER_WINDOW = 20;
+const BROWSER_CAPTURE_SCALE_THRESHOLD = 0.85;
+const BROWSER_CAPTURE_SUPERSAMPLE = 1.25;
+const BROWSER_CAPTURE_MIN_ZOOM = 0.2;
+const BROWSER_CAPTURE_MIN_DIM = 128;
+const BROWSER_CAPTURE_RESCALE_GROW_RATIO = 1.2;
+const BROWSER_CAPTURE_RESCALE_SHRINK_RATIO = 0.7;
+const BROWSER_IDLE_CHECK_INTERVAL_MS = 4000;
+const BROWSER_IDLE_TIMEOUT_MS = 8000;
+const BROWSER_ACTIVITY_IPC_CHANNEL = 'ttl-browser-activity';
+
+function toEvenClampedDimension(value, minDim, maxDim) {
+  const clamped = Math.max(minDim, Math.min(maxDim, Math.round(value)));
+  if (clamped % 2 === 0) return clamped;
+  return clamped + 1 <= maxDim ? clamped + 1 : Math.max(minDim, clamped - 1);
+}
+
+function computeEffectiveBrowserCaptureSize({
+  sourceWidth,
+  sourceHeight,
+  displayWidth,
+  displayHeight,
+  cropLeft = 0,
+  cropTop = 0,
+  cropRight = 0,
+  cropBottom = 0,
+  autoFitBounds = false,
+} = {}) {
+  const srcW = Math.max(16, Math.round(Number(sourceWidth) || 800));
+  const srcH = Math.max(16, Math.round(Number(sourceHeight) || 600));
+  const hasCrop =
+    (Number(cropLeft) || 0) > 0 ||
+    (Number(cropTop) || 0) > 0 ||
+    (Number(cropRight) || 0) > 0 ||
+    (Number(cropBottom) || 0) > 0;
+  const dispW = Number(displayWidth) || 0;
+  const dispH = Number(displayHeight) || 0;
+
+  if (Boolean(autoFitBounds) || hasCrop || !(dispW > 0 && dispH > 0)) {
+    return { width: srcW, height: srcH, zoom: 1, scaled: false };
+  }
+
+  const rawScale = Math.max(dispW / srcW, dispH / srcH);
+  if (!Number.isFinite(rawScale) || rawScale >= BROWSER_CAPTURE_SCALE_THRESHOLD) {
+    return { width: srcW, height: srcH, zoom: 1, scaled: false };
+  }
+
+  const zoom = Math.max(BROWSER_CAPTURE_MIN_ZOOM, Math.min(1, rawScale * BROWSER_CAPTURE_SUPERSAMPLE));
+  if (zoom >= 0.999) {
+    return { width: srcW, height: srcH, zoom: 1, scaled: false };
+  }
+
+  const minW = Math.min(srcW, BROWSER_CAPTURE_MIN_DIM);
+  const minH = Math.min(srcH, BROWSER_CAPTURE_MIN_DIM);
+  const captureW = toEvenClampedDimension(srcW * zoom, minW, srcW);
+  const captureH = toEvenClampedDimension(srcH * zoom, minH, srcH);
+  if (captureW >= srcW && captureH >= srcH) {
+    return { width: srcW, height: srcH, zoom: 1, scaled: false };
+  }
+
+  return {
+    width: captureW,
+    height: captureH,
+    zoom: Number(zoom.toFixed(4)),
+    scaled: true,
+  };
+}
+
+function shouldRescaleBrowserCapture(currentCapture, nextCapture) {
+  if (!currentCapture || !nextCapture) return false;
+  if (
+    currentCapture.width === nextCapture.width &&
+    currentCapture.height === nextCapture.height &&
+    Math.abs((Number(currentCapture.zoom) || 1) - (Number(nextCapture.zoom) || 1)) < 0.001
+  ) {
+    return false;
+  }
+  if (currentCapture.scaled && !nextCapture.scaled) return true;
+  if (
+    nextCapture.width > currentCapture.width * BROWSER_CAPTURE_RESCALE_GROW_RATIO ||
+    nextCapture.height > currentCapture.height * BROWSER_CAPTURE_RESCALE_GROW_RATIO
+  ) {
+    return true;
+  }
+  if (
+    nextCapture.width < currentCapture.width * BROWSER_CAPTURE_RESCALE_SHRINK_RATIO ||
+    nextCapture.height < currentCapture.height * BROWSER_CAPTURE_RESCALE_SHRINK_RATIO
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isTransparentBrowserBounds(bounds) {
+  return (
+    Array.isArray(bounds) &&
+    bounds.length === 4 &&
+    bounds[0] === 0 &&
+    bounds[1] === 0 &&
+    bounds[2] === 0 &&
+    bounds[3] === 0
+  );
+}
+
+function shouldPauseIdleBrowserCapture({
+  native = false,
+  isCamera = false,
+  readyToPaint = false,
+  capturePaused = false,
+  lastActivityAt = 0,
+  nowMs = 0,
+  isAudible = false,
+  bounds = null,
+  idleTimeoutMs = BROWSER_IDLE_TIMEOUT_MS,
+} = {}) {
+  if (!native || isCamera || !readyToPaint || capturePaused || isAudible) {
+    return false;
+  }
+  if (!Number.isFinite(lastActivityAt) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  if (nowMs - lastActivityAt < idleTimeoutMs) {
+    return false;
+  }
+  return isTransparentBrowserBounds(bounds);
+}
+
+function resolveBrowserSampleIntervalMs(editorSampleMs, autoFit) {
+  if (editorSampleMs === 0) return 0;
+  const raw =
+    editorSampleMs === undefined || editorSampleMs === null
+      ? 250
+      : Number(editorSampleMs);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  return autoFit ? Math.max(250, raw) : raw;
+}
+
+function shouldWriteAutoFitPreview({
+  bounds,
+  boundsChanged,
+  previewDirty,
+  lastPreviewWriteAt,
+  nowMs,
+  refreshIntervalMs = AUTO_FIT_PREVIEW_REFRESH_MS,
+}) {
+  if (boundsChanged || previewDirty || !lastPreviewWriteAt) return true;
+  const hasVisible =
+    Array.isArray(bounds) &&
+    bounds.length === 4 &&
+    bounds[2] > bounds[0] &&
+    bounds[3] > bounds[1];
+  if (!hasVisible) return false;
+  return nowMs - lastPreviewWriteAt >= refreshIntervalMs;
+}
+
+function isRetryableRenameError(err) {
+  const code = String((err && err.code) || '').toUpperCase();
+  if (code === 'EPERM' || code === 'EBUSY') return true;
+  return /\b(EPERM|EBUSY)\b/i.test(String(err || ''));
+}
 
 // Editor coordinates only: the browser viewport and the video sent to the SDK stay intact.
 function visibleBrowserRect(image) {
@@ -32,7 +196,7 @@ function visibleBrowserRect(image) {
   return right === 0 ? [0, 0, 0, 0] : [left / width, top / height, right / width, bottom / height];
 }
 
-module.exports = function createBrowserSourceRuntime(ctx) {
+function createBrowserSourceRuntime(ctx) {
   const {
     BROWSER_DEBUG_LOG_KEEP_BYTES,
     BROWSER_DEBUG_LOG_MAX_BYTES,
@@ -59,6 +223,7 @@ module.exports = function createBrowserSourceRuntime(ctx) {
     sanitizeBrowserUserAgent,
     sendEvent,
     serialize,
+    session,
     state,
     truncateDebugLogBuffer,
     userDataDir,
@@ -77,6 +242,39 @@ const TRANSPARENT_1X1_PNG = Buffer.from(
 // One capture service per MediaSDK server, not per layer. An SDK restart
 // invalidates the binding even when the editor and browser windows survive.
 let capturePid;
+let activityIpcListener = null;
+
+function ensureActivityIpcListener() {
+  if (activityIpcListener) return;
+  const ipcMain = electron && electron.ipcMain;
+  if (!ipcMain || typeof ipcMain.on !== 'function') return;
+  activityIpcListener = (event) => {
+    const sender = event && event.sender;
+    if (!sender) return;
+    for (const rec of state.browserWindows.values()) {
+      if (rec && rec.native && !rec.isCamera && rec.win && !rec.win.isDestroyed()) {
+        if (rec.win.webContents === sender) {
+          rec.noteActivity?.('ipc');
+          break;
+        }
+      }
+    }
+  };
+  ipcMain.on(BROWSER_ACTIVITY_IPC_CHANNEL, activityIpcListener);
+}
+
+function maybeDetachActivityIpcListener() {
+  if (!activityIpcListener) return;
+  for (const rec of state.browserWindows.values()) {
+    if (rec && rec.native && !rec.isCamera) return;
+  }
+  const ipcMain = electron && electron.ipcMain;
+  if (ipcMain && typeof ipcMain.removeListener === 'function') {
+    ipcMain.removeListener(BROWSER_ACTIVITY_IPC_CHANNEL, activityIpcListener);
+  }
+  activityIpcListener = null;
+}
+
 async function bindCaptureService(pid) {
   const service = electron.webContents;
   if (capturePid === pid && service.isCaptureServiceAlive()) return;
@@ -113,10 +311,24 @@ function destroyBrowserSource(clientId, options = {}) {
       clearTimeout(rec.previewTimer);
       rec.previewTimer = null;
     }
+    if (rec.previewRetryTimer) {
+      clearTimeout(rec.previewRetryTimer);
+      rec.previewRetryTimer = null;
+    }
     if (rec.readyTimer) {
       clearTimeout(rec.readyTimer);
       rec.readyTimer = null;
     }
+    if (rec.wakeRetryTimer) {
+      clearTimeout(rec.wakeRetryTimer);
+      rec.wakeRetryTimer = null;
+    }
+    if (rec.idleTimer) {
+      clearInterval(rec.idleTimer);
+      rec.idleTimer = null;
+    }
+    rec.previewWriteInflight = false;
+    rec.pendingPreviewBuf = null;
     rec.pendingImage = null;
     rec.boundsImage = null;
     rec.lastPng = null;
@@ -129,7 +341,7 @@ function destroyBrowserSource(clientId, options = {}) {
         // Best-effort camera stream release before destroying the host window.
       }
     }
-    if (rec.native && !rec.win.isDestroyed()) {
+    if (rec.native && !rec.capturePaused && !rec.win.isDestroyed()) {
       try {
         rec.win.webContents.stopCapture();
       } catch (err) {
@@ -143,6 +355,8 @@ function destroyBrowserSource(clientId, options = {}) {
     } catch {
       // Best-effort cleanup: window may already be tearing down.
     }
+    rec.closeDebug?.();
+    maybeDetachActivityIpcListener();
   }
   if (deleteFiles) {
     sendEvent('browser.status', { layerId: clientId, state: 'closed' });
@@ -163,6 +377,32 @@ function destroyAllBrowserSources() {
   }
 }
 
+let browserSourcePartitionInitialized = false;
+function ensureBrowserSourceSession() {
+  if (browserSourcePartitionInitialized) return;
+  browserSourcePartitionInitialized = true;
+  if (!session || typeof session.fromPartition !== 'function') return;
+  try {
+    const partSession = session.fromPartition(BROWSER_SOURCE_PARTITION);
+    if (!partSession) return;
+    // Deny all sensitive browser permissions (camera, mic, geolocation, clipboard, notifications, etc.)
+    // for Browser Source overlays; audio/video playback does not use permission prompts.
+    if (typeof partSession.setPermissionRequestHandler === 'function') {
+      partSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+        callback(false);
+      });
+    }
+    if (typeof partSession.setPermissionCheckHandler === 'function') {
+      partSession.setPermissionCheckHandler(() => false);
+    }
+    // Trim HTTP cache once per session for the isolated browser-source partition; keep cookies intact.
+    if (typeof partSession.clearCache === 'function') {
+      partSession.clearCache().catch(() => {});
+    }
+  } catch {
+    // Best-effort lazy partition hardening.
+  }
+}
 
 async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
     const rawUrl = (payload && payload.url) || layer.sourceKey || '';
@@ -170,6 +410,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
     if (!validUrl) {
       throw new Error('Invalid browser source URL. Paste the full http:// or https:// overlay link.');
     }
+    ensureBrowserSourceSession();
     const clientId = String(layer.id || 'browser');
     destroyBrowserSource(clientId);
 
@@ -188,37 +429,75 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
     const slot1 = path.join(frameDir, `browser_${safeId}_1.png`);
     const latestPath = path.join(frameDir, `browser_${safeId}_latest.png`);
     const debugLogPath = path.join(frameDir, `browser_${safeId}_debug.log`);
-    const logDebug = (msg) => {
+    let debugLogBytes = 0;
+    let pending = "", pendingBytes = 0, timer = null;
+    let closed = false;
+    const flushDebug = () => {
+        clearTimeout(timer);
+        timer = null;
+        if (!pendingBytes) return;
+        const line = pending;
+        pending = "";
+        pendingBytes = 0;
         try {
-          fs.appendFileSync(debugLogPath, `[${new Date().toISOString()}] ${msg}\n`);
-          const st = fs.statSync(debugLogPath);
-          if (st.size > BROWSER_DEBUG_LOG_MAX_BYTES) {
-            const raw = fs.readFileSync(debugLogPath);
-            const trimmed = truncateDebugLogBuffer(
-              raw,
-              BROWSER_DEBUG_LOG_MAX_BYTES,
-              BROWSER_DEBUG_LOG_KEEP_BYTES
-            );
-            if (trimmed) {
-              fs.writeFileSync(debugLogPath, trimmed);
+          fs.appendFileSync(debugLogPath, line);
+          debugLogBytes += Buffer.byteLength(line);
+          if (debugLogBytes > BROWSER_DEBUG_LOG_MAX_BYTES) {
+            const st = fs.statSync(debugLogPath);
+            debugLogBytes = st.size;
+            if (st.size > BROWSER_DEBUG_LOG_MAX_BYTES) {
+              const raw = fs.readFileSync(debugLogPath);
+              const trimmed = truncateDebugLogBuffer(
+                raw,
+                BROWSER_DEBUG_LOG_MAX_BYTES,
+                BROWSER_DEBUG_LOG_KEEP_BYTES
+              );
+              if (trimmed) {
+                fs.writeFileSync(debugLogPath, trimmed);
+                debugLogBytes = trimmed.length;
+              }
             }
           }
         } catch {
           // Best-effort diagnostic logging; ignore I/O errors to avoid cascading failures.
         }
       };
+    const logDebug = msg => {
+      if (closed) return;
+      const line = '[' + new Date().toISOString() + '] ' + msg + '\n';
+      const bytes = Buffer.byteLength(line);
+      if (pendingBytes + bytes > 65536) flushDebug();
+      pending += line;
+      pendingBytes += bytes;
+      if (pendingBytes >= 65536) flushDebug();
+      else if (!timer) {
+        timer = setTimeout(flushDebug, 1000);
+        timer.unref?.();
+      }
+    };
       try {
-        fs.writeFileSync(
-          debugLogPath,
-          `[${new Date().toISOString()}] init url=${redactUrl(validUrl)} size=${bw}x${bh}@${bfps} partition=${BROWSER_SOURCE_PARTITION}\n`
-        );
+        const initLine = `[${new Date().toISOString()}] init url=${redactUrl(validUrl)} size=${bw}x${bh}@${bfps} partition=${BROWSER_SOURCE_PARTITION}\n`;
+        fs.writeFileSync(debugLogPath, initLine);
+        debugLogBytes = Buffer.byteLength(initLine);
       } catch {
         // Best-effort debug log initialization.
       }
 
-      const openWindow = (offscreen) => new BrowserWindow({
-        width: bw,
-        height: bh,
+      const capturePlan = computeEffectiveBrowserCaptureSize({
+        sourceWidth: bw,
+        sourceHeight: bh,
+        displayWidth: layer.width,
+        displayHeight: layer.height,
+        cropLeft: layer.cropLeft,
+        cropTop: layer.cropTop,
+        cropRight: layer.cropRight,
+        cropBottom: layer.cropBottom,
+        autoFitBounds: Boolean(payload?.autoFitBounds),
+      });
+
+      const openWindow = (offscreen, winW = bw, winH = bh) => new BrowserWindow({
+        width: winW,
+        height: winH,
         useContentSize: true,
         show: false,
         enableLargerThanScreen: true,
@@ -231,7 +510,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
           offscreen,
           contextIsolation: true,
           nodeIntegration: false,
-          // Preload only imports `webFrame`, which is supported in Electron sandboxed preloads.
+          // Preload only imports `webFrame` and `ipcRenderer`, both supported in Electron sandboxed preloads.
           sandbox: true,
           backgroundThrottling: false,
           preload: path.join(appDir, 'browser_source_preload.js'),
@@ -244,16 +523,26 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       let win;
       let res;
       let uniAttr;
+      let captureOpts = null;
+      const initialCapW = capturePlan.width;
+      const initialCapH = capturePlan.height;
+      const initialZoom = capturePlan.zoom;
       if (typeof electron?.webContents.captureServiceName === 'function' &&
           fs.existsSync(captureDll) && fs.existsSync(plugin)) {
-        win = openWindow(false);
+        win = openWindow(false, initialCapW, initialCapH);
         try {
           const token = electron.webContents.captureServiceName();
           if (!token || typeof win.webContents.startCapture !== 'function') {
             throw new Error('Capture service unavailable');
           }
-          win.setContentSize(bw, bh);
-          uniAttr = buildVisualUniAttrFromLayer(layer, canvasW, canvasH, fps, 8);
+          win.setContentSize(initialCapW, initialCapH);
+          if (typeof win.webContents.setZoomFactor === 'function') {
+            win.webContents.setZoomFactor(initialZoom);
+          }
+          const captureLayer = capturePlan.scaled
+            ? { ...layer, sourceWidth: initialCapW, sourceHeight: initialCapH }
+            : layer;
+          uniAttr = buildVisualUniAttrFromLayer(captureLayer, canvasW, canvasH, fps, 8);
           res = await callMediaSdk('ls_browser.Create', {
             visualUniAttr: uniAttr,
             createParam: { token, captureDll, deviceId: win.webContents.id },
@@ -263,12 +552,19 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
           win.webContents.on('capture_state_changed', (_event, code, status) => {
             logDebug(`capture status=${status} code=${code}`);
           });
-          win.webContents.startCapture({
-            width: bw, height: bh, pixel_format: 'ARGB', resolution_change_policy: 'ANY_WITHIN_LIMIT',
-            audio: false, sample_rate: 8000, frames_per_buffer: 1024,
-            buffer_type: 'SharedMemory', frame_rate: bfps,
-          });
-          logDebug('capture=native');
+          captureOpts = {
+            width: initialCapW,
+            height: initialCapH,
+            pixel_format: 'ARGB',
+            resolution_change_policy: 'ANY_WITHIN_LIMIT',
+            audio: false,
+            sample_rate: 8000,
+            frames_per_buffer: 1024,
+            buffer_type: 'SharedMemory',
+            frame_rate: bfps,
+          };
+          win.webContents.startCapture(captureOpts);
+          logDebug(`capture=native size=${initialCapW}x${initialCapH} zoom=${initialZoom} logical=${bw}x${bh}`);
         } catch (err) {
           win.destroy();
           if (res?.visualId && res.visualId !== '0') {
@@ -276,6 +572,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
           }
           logDebug(`native capture unavailable: ${String(err)}`);
           win = null;
+          captureOpts = null;
         }
       }
       const native = Boolean(win);
@@ -301,7 +598,24 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       } catch (e) {
         logDebug(`setBackgroundThrottling err=${String(e)}`);
       }
+      let consoleWindowStart = 0;
+      let consoleWindowCount = 0;
+      let consoleSuppressed = 0;
       win.webContents.on('console-message', (...args) => {
+        const now = Date.now();
+        if (consoleWindowStart === 0 || now - consoleWindowStart >= CONSOLE_LOG_WINDOW_MS) {
+          if (consoleSuppressed > 0) {
+            logDebug(`console rate-limited (${consoleSuppressed} suppressed)`);
+            consoleSuppressed = 0;
+          }
+          consoleWindowStart = now;
+          consoleWindowCount = 0;
+        }
+        if (consoleWindowCount >= CONSOLE_LOG_MAX_PER_WINDOW) {
+          consoleSuppressed += 1;
+          return;
+        }
+        consoleWindowCount += 1;
         const c = normalizeConsoleMessageArgs(...args);
         const safeSource = c.sourceId ? redactUrl(c.sourceId) : '';
         const loc = safeSource ? ` (${safeSource}:${c.line})` : c.line ? ` (line ${c.line})` : '';
@@ -346,8 +660,21 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         visualId,
         sourceId: res.sourceId,
         slot: 1,
+        captureWidth: native ? initialCapW : bw,
+        captureHeight: native ? initialCapH : bh,
+        captureZoom: native ? initialZoom : 1,
+        captureScaled: native ? capturePlan.scaled : false,
+        captureOpts,
+        lastActivityAt: Date.now(),
+        capturePaused: false,
+        transparentSince: 0,
+        idleTimer: null,
+        wakeRetryTimer: null,
+        idleCheckInflight: false,
         lastPaintAt: 0,
         lastPreviewWriteAt: 0,
+        previewWriteInflight: false,
+        pendingPreviewBuf: null,
         paintInflight: false,
         paintCount: 0,
         readyToPaint: false,
@@ -358,33 +685,357 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         lastPng: null,
         flushTimer: null,
         previewTimer: null,
+        previewRetryTimer: null,
         captureTimer: null,
         readyTimer: null,
         url: validUrl,
-        logDebug,
+        logDebug, flushDebug, closeDebug() { closed = true; flushDebug(); },
       };
       state.browserWindows.set(clientId, rec);
+      if (native) ensureActivityIpcListener();
+
+      const applyCaptureZoom = () => {
+        if (!rec.native || win.isDestroyed()) return;
+        if (typeof win.webContents.setZoomFactor === 'function') {
+          try {
+            win.webContents.setZoomFactor(rec.captureZoom);
+          } catch (err) {
+            logDebug(`setZoomFactor err=${String(err)}`);
+          }
+        }
+      };
+
+      let lastBoundsSampleAt = 0;
+      let captureGeneration = 0;
+      let pendingSample = null;
+      // The editor and idle check may tick together. Keep only an in-flight
+      // promise, never a persistent full-resolution NativeImage.
+      const sampleNative = () => {
+        if (pendingSample) return pendingSample;
+        const generation = captureGeneration;
+        const request = (async () => {
+          const image = await win.webContents.capturePage();
+          if (generation !== captureGeneration || checkShuttingDown() ||
+              win.isDestroyed() || state.browserWindows.get(clientId) !== rec ||
+              !image || image.isEmpty()) return null;
+          const bounds = visibleBrowserRect(image);
+          return { image, bounds };
+        })().finally(() => {
+          if (pendingSample === request) pendingSample = null;
+        });
+        pendingSample = request;
+        return request;
+      };
+
+      const stopIdleChecker = () => {
+        if (rec.idleTimer) {
+          clearInterval(rec.idleTimer);
+          rec.idleTimer = null;
+        }
+      };
+
+      const checkIdleCapture = async () => {
+        if (
+          !rec.native ||
+          rec.isCamera ||
+          rec.capturePaused ||
+          !rec.readyToPaint ||
+          rec.idleCheckInflight ||
+          checkShuttingDown() ||
+          win.isDestroyed() ||
+          state.browserWindows.get(clientId) !== rec
+        ) {
+          return;
+        }
+        const now = Date.now();
+        if (now - rec.lastActivityAt < BROWSER_IDLE_TIMEOUT_MS) return;
+        const isAudible =
+          typeof win.webContents.isCurrentlyAudible === 'function'
+            ? Boolean(win.webContents.isCurrentlyAudible())
+            : false;
+        if (isAudible) {
+          rec.lastActivityAt = now;
+          rec.transparentSince = 0;
+          return;
+        }
+        rec.idleCheckInflight = true;
+        try {
+          let bounds = null;
+          if (
+            previousBounds &&
+            lastBoundsSampleAt > 0 &&
+            now - lastBoundsSampleAt <= BROWSER_IDLE_CHECK_INTERVAL_MS
+          ) {
+            bounds = previousBounds;
+          } else if (typeof win.webContents.capturePage === 'function') {
+            const sample = await sampleNative();
+            if (!sample) return;
+            bounds = sample.bounds;
+          }
+          const afterNow = Date.now();
+          const stillAudible =
+            typeof win.webContents.isCurrentlyAudible === 'function'
+              ? Boolean(win.webContents.isCurrentlyAudible())
+              : false;
+          if (
+            shouldPauseIdleBrowserCapture({
+              native: rec.native,
+              isCamera: Boolean(rec.isCamera),
+              readyToPaint: rec.readyToPaint,
+              capturePaused: rec.capturePaused,
+              lastActivityAt: rec.lastActivityAt,
+              nowMs: afterNow,
+              isAudible: stillAudible,
+              bounds,
+            })
+          ) {
+            if (!rec.transparentSince) rec.transparentSince = afterNow;
+            try {
+              win.webContents.stopCapture();
+              rec.capturePaused = true;
+              stopIdleChecker();
+              logDebug('idle-sleep: paused native capture (100% transparent idle)');
+            } catch (err) {
+              logDebug(`idle-sleep stopCapture err=${String(err)}`);
+            } finally { flushDebug(); }
+          } else {
+            rec.transparentSince = 0;
+          }
+        } catch (err) {
+          logDebug(`idle-sleep check err=${String(err)}`);
+        } finally {
+          rec.idleCheckInflight = false;
+        }
+      };
+
+      const startIdleChecker = () => {
+        if (!rec.native || rec.isCamera || rec.capturePaused || rec.idleTimer) return;
+        rec.idleTimer = setInterval(checkIdleCapture, BROWSER_IDLE_CHECK_INTERVAL_MS);
+        if (typeof rec.idleTimer?.unref === 'function') {
+          rec.idleTimer.unref();
+        }
+      };
+
+      rec.noteActivity = (reason = 'activity') => {
+        const now = Date.now();
+        rec.lastActivityAt = now;
+        rec.transparentSince = 0;
+        if (
+          !rec.native ||
+          !rec.capturePaused ||
+          checkShuttingDown() ||
+          win.isDestroyed() ||
+          state.browserWindows.get(clientId) !== rec
+        ) {
+          return;
+        }
+        if (!rec.captureOpts || typeof win.webContents.startCapture !== 'function') return;
+        if (rec.wakeRetryTimer) return;
+        try {
+          win.webContents.startCapture(rec.captureOpts);
+        } catch (err) {
+          logDebug(`idle-wake startCapture err=${String(err)}`);
+          // Retry once for alerts that produce only a single activity event.
+          if (reason !== 'retry') {
+            rec.wakeRetryTimer = setTimeout(() => {
+              rec.wakeRetryTimer = null;
+              rec.noteActivity('retry');
+            }, 250);
+            rec.wakeRetryTimer.unref?.();
+          }
+          return;
+        }
+        rec.capturePaused = false;
+        logDebug(`idle-wake: resumed native capture reason=${reason}`);
+        startIdleChecker();
+      };
+
+      rec.syncDisplayScale = (nextLayer) => {
+        if (!rec.native || rec.isCamera || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) {
+          return {
+            width: rec.captureWidth,
+            height: rec.captureHeight,
+            zoom: rec.captureZoom,
+            scaled: rec.captureScaled,
+          };
+        }
+        const nextPlan = computeEffectiveBrowserCaptureSize({
+          sourceWidth: bw,
+          sourceHeight: bh,
+          displayWidth: nextLayer?.width,
+          displayHeight: nextLayer?.height,
+          cropLeft: nextLayer?.cropLeft,
+          cropTop: nextLayer?.cropTop,
+          cropRight: nextLayer?.cropRight,
+          cropBottom: nextLayer?.cropBottom,
+          autoFitBounds: Boolean(nextLayer?.payload?.autoFitBounds),
+        });
+        const currentPlan = {
+          width: rec.captureWidth,
+          height: rec.captureHeight,
+          zoom: rec.captureZoom,
+          scaled: rec.captureScaled,
+        };
+        if (shouldRescaleBrowserCapture(currentPlan, nextPlan)) {
+          captureGeneration++;
+          pendingSample = null;
+          lastBoundsSampleAt = 0;
+          rec.captureWidth = nextPlan.width;
+          rec.captureHeight = nextPlan.height;
+          rec.captureZoom = nextPlan.zoom;
+          rec.captureScaled = nextPlan.scaled;
+          rec.captureOpts = {
+            ...rec.captureOpts,
+            width: nextPlan.width,
+            height: nextPlan.height,
+          };
+          const wasRunning = !rec.capturePaused;
+          if (wasRunning && typeof win.webContents.stopCapture === 'function') {
+            try {
+              win.webContents.stopCapture();
+            } catch (err) {
+              logDebug(`rescale stopCapture err=${String(err)}`);
+            } finally { flushDebug(); }
+          }
+          try {
+            win.setContentSize(nextPlan.width, nextPlan.height);
+          } catch (err) {
+            logDebug(`rescale setContentSize err=${String(err)}`);
+          }
+          applyCaptureZoom();
+          if (wasRunning && typeof win.webContents.startCapture === 'function') {
+            try {
+              win.webContents.startCapture(rec.captureOpts);
+            } catch (err) {
+              logDebug(`rescale startCapture err=${String(err)}`);
+            }
+          }
+          logDebug(`capture-rescale size=${nextPlan.width}x${nextPlan.height} zoom=${nextPlan.zoom}`);
+        }
+        return {
+          width: rec.captureWidth,
+          height: rec.captureHeight,
+          zoom: rec.captureZoom,
+          scaled: rec.captureScaled,
+        };
+      };
+
+      if (native) {
+        startIdleChecker();
+        win.webContents.on('did-start-navigation', () => rec.noteActivity('navigation'));
+        win.webContents.on('did-navigate', () => applyCaptureZoom());
+        win.webContents.on('media-started-playing', () => rec.noteActivity('media'));
+        win.webContents.on('audio-state-changed', (_e, audible) => {
+          if (audible !== false) rec.noteActivity('audio');
+        });
+      }
+
+      let lastPreviewErrLogAt = 0;
+      let suppressedPreviewErrCount = 0;
+      const logPreviewWriteError = (err) => {
+        const now = Date.now();
+        if (
+          lastPreviewErrLogAt === 0 ||
+          now - lastPreviewErrLogAt >= PREVIEW_WRITE_ERR_LOG_INTERVAL_MS
+        ) {
+          const suffix =
+            suppressedPreviewErrCount > 0 ? ` (${suppressedPreviewErrCount} suppressed)` : '';
+          suppressedPreviewErrCount = 0;
+          lastPreviewErrLogAt = now;
+          logDebug(`preview write err=${String(err)}${suffix}`);
+        } else {
+          suppressedPreviewErrCount += 1;
+        }
+      };
+
+      const finishPreviewWrite = () => {
+        rec.previewWriteInflight = false;
+        const queued = rec.pendingPreviewBuf;
+        rec.pendingPreviewBuf = null;
+        if (queued && !checkShuttingDown() && state.browserWindows.get(clientId) === rec) {
+          schedulePreviewWrite(queued);
+        }
+      };
+
+      const renamePreviewLatest = async (tmpLatest) => {
+        if (fs.promises && typeof fs.promises.rename === 'function') {
+          await fs.promises.rename(tmpLatest, latestPath);
+        } else {
+          fs.renameSync(tmpLatest, latestPath);
+        }
+      };
 
       const writePreviewLatest = (pngBuf) => {
         if (
           !pngBuf ||
           pngBuf.length === 0 ||
           checkShuttingDown() ||
-          state.browserWindows.get(clientId) !== rec
+          state.browserWindows.get(clientId) !== rec ||
+          rec.previewWriteInflight
         ) {
-          return;
+          return false;
         }
+        rec.previewWriteInflight = true;
         const tmpLatest = `${latestPath}.tmp`;
-        try {
-          fs.writeFileSync(tmpLatest, pngBuf);
-          fs.renameSync(tmpLatest, latestPath);
-          rec.lastPreviewWriteAt = Date.now();
-        } catch (err) {
-          logDebug(`preview write err=${String(err)}`);
-        }
+        const doWrite = async () => {
+          if (fs.promises && typeof fs.promises.writeFile === 'function') {
+            await fs.promises.writeFile(tmpLatest, pngBuf);
+          } else {
+            fs.writeFileSync(tmpLatest, pngBuf);
+          }
+          if (checkShuttingDown() || state.browserWindows.get(clientId) !== rec) {
+            finishPreviewWrite();
+            return;
+          }
+          try {
+            await renamePreviewLatest(tmpLatest);
+            rec.lastPreviewWriteAt = Date.now();
+            finishPreviewWrite();
+          } catch (err) {
+            if (
+              isRetryableRenameError(err) &&
+              !checkShuttingDown() &&
+              state.browserWindows.get(clientId) === rec
+            ) {
+              rec.previewRetryTimer = setTimeout(() => {
+                rec.previewRetryTimer = null;
+                if (checkShuttingDown() || state.browserWindows.get(clientId) !== rec) {
+                  rec.previewWriteInflight = false;
+                  return;
+                }
+                Promise.resolve()
+                  .then(() => renamePreviewLatest(tmpLatest))
+                  .then(() => {
+                    rec.lastPreviewWriteAt = Date.now();
+                  })
+                  .catch((retryErr) => {
+                    logPreviewWriteError(retryErr);
+                  })
+                  .finally(() => {
+                    finishPreviewWrite();
+                  });
+              }, PREVIEW_RENAME_RETRY_DELAY_MS);
+              if (typeof rec.previewRetryTimer?.unref === 'function') {
+                rec.previewRetryTimer.unref();
+              }
+              return;
+            }
+            logPreviewWriteError(err);
+            finishPreviewWrite();
+          }
+        };
+        doWrite().catch((err) => {
+          logPreviewWriteError(err);
+          finishPreviewWrite();
+        });
+        return true;
       };
 
       const schedulePreviewWrite = (pngBuf) => {
+        if (rec.previewWriteInflight) {
+          rec.pendingPreviewBuf = pngBuf;
+          return;
+        }
         const now = Date.now();
         const elapsed = now - rec.lastPreviewWriteAt;
         if (elapsed >= BROWSER_PREVIEW_MIN_INTERVAL_MS) {
@@ -408,31 +1059,79 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       // Measure only the latest frame, independently of video FPS. Only explicit
       // auto-crop needs a full-resolution PNG; selection never writes a file.
       let autoFit = Boolean(payload?.autoFitBounds);
+      let previewDirty = false;
       rec.setAutoFit = (enabled) => {
         if (autoFit === enabled) return;
         autoFit = enabled;
+        if (enabled) previewDirty = true;
         rec.updateSampling();
       };
       let previousBounds;
       let sampling = false;
       const sampleBounds = async () => {
-        if (!rec.readyToPaint || sampling || checkShuttingDown() || win.isDestroyed()) return;
+        if (
+          !rec.readyToPaint ||
+          sampling ||
+          checkShuttingDown() ||
+          win.isDestroyed() ||
+          state.editorSampleMs === 0
+        ) {
+          return;
+        }
         const pending = rec.boundsImage;
         if (!native && !pending) return;
         rec.boundsImage = null;
         sampling = true;
         try {
-          const image = native ? await win.webContents.capturePage() : pending;
-          if (!rec.captureTimer || state.browserWindows.get(clientId) !== rec || checkShuttingDown() || image.isEmpty()) return;
-          const bounds = visibleBrowserRect(image);
-          if (bounds && (!previousBounds || bounds.some((v, i) => v !== previousBounds[i]))) {
+          const sample = native ? await sampleNative() : null;
+          const image = native ? sample?.image : pending;
+          if (
+            !image ||
+            !rec.captureTimer ||
+            state.editorSampleMs === 0 ||
+            state.browserWindows.get(clientId) !== rec ||
+            checkShuttingDown() ||
+            image.isEmpty()
+          ) {
+            return;
+          }
+          const bounds = native ? sample.bounds : visibleBrowserRect(image);
+          lastBoundsSampleAt = bounds ? Date.now() : 0;
+          if (bounds && !isTransparentBrowserBounds(bounds)) {
+            if (rec.capturePaused) {
+              rec.noteActivity?.('bounds');
+            } else {
+              rec.transparentSince = 0;
+            }
+          }
+          const boundsChanged = Boolean(
+            bounds && (!previousBounds || bounds.some((v, i) => v !== previousBounds[i]))
+          );
+          if (boundsChanged) {
             previousBounds = bounds;
+            previewDirty = true;
             sendEvent('browser.bounds', { layerId: clientId, bounds });
           }
-          if (native && autoFit) {
+          if (
+            native &&
+            autoFit &&
+            !rec.previewWriteInflight &&
+            shouldWriteAutoFitPreview({
+              bounds,
+              boundsChanged,
+              previewDirty,
+              lastPreviewWriteAt: rec.lastPreviewWriteAt,
+              nowMs: Date.now(),
+            })
+          ) {
             const sz = image.getSize();
-            const frame = sz.width === bw && sz.height === bh ? image : image.resize({ width: bw, height: bh });
-            writePreviewLatest(frame.toPNG());
+            const frame =
+              sz.width === bw && sz.height === bh
+                ? image
+                : image.resize({ width: bw, height: bh });
+            const pngBuf = frame.toPNG();
+            previewDirty = false;
+            writePreviewLatest(pngBuf);
           }
         } catch (err) {
           if (rec.captureTimer) logDebug(`browser bounds sample err=${String(err)}`);
@@ -444,10 +1143,14 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
         if (rec.captureTimer) clearInterval(rec.captureTimer);
         rec.captureTimer = null;
         rec.boundsImage = null;
-        const interval = state.editorSampleMs ?? 250;
+        // Unfocused editors only need auto-crop previews, not sibling hit tests.
+        if (state.editorAutoFitOnly && !autoFit) return;
+        const interval = resolveBrowserSampleIntervalMs(state.editorSampleMs, autoFit);
         if (interval > 0) {
-          // Auto-fit drives crop changes. Keep the original cadence while active.
-          rec.captureTimer = setInterval(sampleBounds, autoFit ? 250 : interval);
+          rec.captureTimer = setInterval(sampleBounds, interval);
+          if (typeof rec.captureTimer?.unref === 'function') {
+            rec.captureTimer.unref();
+          }
         }
       };
       rec.updateSampling();
@@ -549,6 +1252,7 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
 
       win.webContents.on('dom-ready', () => {
         logDebug('dom-ready');
+        applyCaptureZoom();
         if (!win.isDestroyed()) {
           win.webContents
             .executeJavaScript(buildBrowserVisibilityOverrideScript())
@@ -621,6 +1325,8 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       win.webContents.on('did-finish-load', () => {
         logDebug(`did-finish-load url=${redactUrl(win.webContents.getURL())}`);
         rec.finishedLoadAt = Date.now();
+        applyCaptureZoom();
+        rec.noteActivity?.('did-finish-load');
         enablePaintingOnceReady();
         if (checkShuttingDown() || win.isDestroyed() || state.browserWindows.get(clientId) !== rec) {
           return;
@@ -677,6 +1383,9 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
       matchedLive: true,
       sourceWidth: bw,
       sourceHeight: bh,
+      captureWidth: native ? initialCapW : bw,
+      captureHeight: native ? initialCapH : bh,
+      captureZoom: native ? initialZoom : 1,
       uniAttr,
     };
 }
@@ -1038,4 +1747,28 @@ async function createBrowserVisualLayer(layer, payload, canvasW, canvasH, fps) {
     createBrowserVisualLayer,
     createChromiumCameraVisualLayer,
   };
-};
+}
+
+createBrowserSourceRuntime.AUTO_FIT_PREVIEW_REFRESH_MS = AUTO_FIT_PREVIEW_REFRESH_MS;
+createBrowserSourceRuntime.PREVIEW_RENAME_RETRY_DELAY_MS = PREVIEW_RENAME_RETRY_DELAY_MS;
+createBrowserSourceRuntime.PREVIEW_WRITE_ERR_LOG_INTERVAL_MS = PREVIEW_WRITE_ERR_LOG_INTERVAL_MS;
+createBrowserSourceRuntime.CONSOLE_LOG_WINDOW_MS = CONSOLE_LOG_WINDOW_MS;
+createBrowserSourceRuntime.CONSOLE_LOG_MAX_PER_WINDOW = CONSOLE_LOG_MAX_PER_WINDOW;
+createBrowserSourceRuntime.BROWSER_CAPTURE_SCALE_THRESHOLD = BROWSER_CAPTURE_SCALE_THRESHOLD;
+createBrowserSourceRuntime.BROWSER_CAPTURE_SUPERSAMPLE = BROWSER_CAPTURE_SUPERSAMPLE;
+createBrowserSourceRuntime.BROWSER_CAPTURE_MIN_ZOOM = BROWSER_CAPTURE_MIN_ZOOM;
+createBrowserSourceRuntime.BROWSER_CAPTURE_MIN_DIM = BROWSER_CAPTURE_MIN_DIM;
+createBrowserSourceRuntime.BROWSER_CAPTURE_RESCALE_GROW_RATIO = BROWSER_CAPTURE_RESCALE_GROW_RATIO;
+createBrowserSourceRuntime.BROWSER_CAPTURE_RESCALE_SHRINK_RATIO = BROWSER_CAPTURE_RESCALE_SHRINK_RATIO;
+createBrowserSourceRuntime.BROWSER_IDLE_CHECK_INTERVAL_MS = BROWSER_IDLE_CHECK_INTERVAL_MS;
+createBrowserSourceRuntime.BROWSER_IDLE_TIMEOUT_MS = BROWSER_IDLE_TIMEOUT_MS;
+createBrowserSourceRuntime.BROWSER_ACTIVITY_IPC_CHANNEL = BROWSER_ACTIVITY_IPC_CHANNEL;
+createBrowserSourceRuntime.resolveBrowserSampleIntervalMs = resolveBrowserSampleIntervalMs;
+createBrowserSourceRuntime.shouldWriteAutoFitPreview = shouldWriteAutoFitPreview;
+createBrowserSourceRuntime.isRetryableRenameError = isRetryableRenameError;
+createBrowserSourceRuntime.computeEffectiveBrowserCaptureSize = computeEffectiveBrowserCaptureSize;
+createBrowserSourceRuntime.shouldRescaleBrowserCapture = shouldRescaleBrowserCapture;
+createBrowserSourceRuntime.isTransparentBrowserBounds = isTransparentBrowserBounds;
+createBrowserSourceRuntime.shouldPauseIdleBrowserCapture = shouldPauseIdleBrowserCapture;
+
+module.exports = createBrowserSourceRuntime;

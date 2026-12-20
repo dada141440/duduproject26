@@ -1,8 +1,12 @@
 'use strict';
 
 const capture = require('../runtime/capture_guard.js');
+const boostFeed = require('../protocol/boost_feed.js');
+const streamAudio = require('../protocol/stream_audio.js');
 
-module.exports = function createStreamRpcHandlers(ctx) {
+const DEVICE_INFO_CACHE_TTL_MS = 5000;
+
+function createStreamRpcHandlers(ctx) {
   const {
     TIKTOK_STUDIO_AID,
     app,
@@ -10,7 +14,6 @@ module.exports = function createStreamRpcHandlers(ctx) {
     buildRecordStreamConfig,
     callMediaSdk,
     checkAllDynamicVisualsForSizeChanges,
-    elevateMediaProcessPriorities,
     ensureCanvasReady,
     ensureHeadlessSharedTextureSurface,
     enumerateMediaEncoders,
@@ -38,6 +41,14 @@ module.exports = function createStreamRpcHandlers(ctx) {
   let creatingRoom = null;
   let activeRoom = null;
   let finishingRoom = null;
+  ctx.currentLiveRoom = () => finishingRoom ? null : activeRoom;
+  const readPerfClockMs = typeof ctx.now === 'function' ? ctx.now : Date.now;
+  const highlight = require('../runtime/highlight.js').highlights(ctx, readPerfClockMs);
+  let fragmentAllowed = false;
+  let cachedSdkDeviceInfo = null;
+  let cachedSdkDeviceInfoAt = 0;
+  let cachedSdkDeviceInfoPid = null;
+  let inflightSdkDeviceInfo = null;
 
   function trackRoomCreation(create) {
     return async params => {
@@ -47,13 +58,14 @@ module.exports = function createStreamRpcHandlers(ctx) {
       if (activeRoom) {
         throw new Error('The previous LIVE room has not been closed.');
       }
+      fragmentAllowed = false;
       creatingRoom = create(params);
       try {
         const response = await creatingRoom;
         if (response?.status_code === 0) {
           const id = String(response.data?.id_str || '').trim();
           if (!id) throw new Error('TikTok did not return a LIVE room ID.');
-          activeRoom = { id, host: state.webcastBaseUrl };
+          activeRoom = { id, allowHighlight: fragmentAllowed, host: state.webcastBaseUrl };
         }
         return response;
       } finally {
@@ -68,6 +80,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
       throw new Error('LIVE room ID changed.');
     }
     if (finishingRoom) return finishingRoom;
+    highlight.clear();
     liveIm.stop();
     if (!activeRoom) return { skipped: true };
     const form = new URLSearchParams({ room_id: activeRoom.id, status: '4' });
@@ -164,7 +177,12 @@ module.exports = function createStreamRpcHandlers(ctx) {
         const resp = await ttFetchJson(`${host}/webcast/room/hashtag/list/`);
         if (resp && resp.status_code === 0 && resp.data) {
           state.webcastBaseUrl = host;
-          return parseGameTagsResponse(resp);
+          state.lastHashtagCatalog = boostFeed.parseHashtagListResponse(resp);
+          const parseTags =
+            typeof parseGameTagsResponse === 'function'
+              ? parseGameTagsResponse
+              : boostFeed.parseGameTagsResponse;
+          return parseTags(resp);
         }
         if (resp && resp.status_code !== 0) {
           lastErr = new Error(
@@ -183,12 +201,12 @@ module.exports = function createStreamRpcHandlers(ctx) {
   },
 
   // Exact port of getCreateRoomParams (H in 30186.09d686bd.js) + sr() (/webcast/room/create/ in 8504.a255e9e0.js)
-  'webcast.createRoom': trackRoomCreation(async (params) => {
+  'webcast.createRoom': trackRoomCreation(async (params = {}) => {
     await syncSessionCookiesAcrossDomains().catch(() => {});
 
     const hostCandidates = Array.from(
       new Set(['https://webcast.tiktokv.com', state.webcastBaseUrl, state.regionalWebcastBaseUrl])
-    );
+    ).filter(Boolean);
 
     let createInfo = null;
     let activeHost = state.webcastBaseUrl || 'https://webcast.tiktokv.com';
@@ -201,55 +219,94 @@ module.exports = function createStreamRpcHandlers(ctx) {
           state.webcastBaseUrl = host;
           break;
         }
-      } catch {}
+      } catch (err) { ctx.debugBridgeCatch?.('stream.createInfo', err); }
     }
 
-    const title = String(
-      params.title || (createInfo && createInfo.title) || 'Live Streaming'
-    ).trim();
-    const coverUri = String(
-      params.coverUri ||
-        (createInfo && createInfo.cover && createInfo.cover.uri) ||
-        ''
-    );
+    let hashtagCatalog =
+      state.lastHashtagCatalog && typeof state.lastHashtagCatalog === 'object'
+        ? state.lastHashtagCatalog
+        : null;
+    let liveInfo = null;
+    let lastFailed10011Attempt = null;
+    const createHosts = Array.from(new Set([activeHost, ...hostCandidates]));
 
-    const { hashtagId, gameTagId } = buildCreateRoomTopicParams(params, createInfo);
-
-    const form = new URLSearchParams();
-    form.set('title', title || 'Live Streaming');
-    form.set('live_studio', '1');
-    form.set('gen_replay', 'true');
-    form.set('chat_auth', '1');
-    form.set('gift_auth', '1');
-    form.set('age_restricted', '0');
-    form.set('cover_uri', coverUri);
-    form.set('close_room_when_close_stream', 'false');
-    form.set('hashtag_id', hashtagId);
-    form.set('game_tag_id', gameTagId);
-    form.set('screenshot_cover_status', '1');
-    form.set('multi_stream_scene', '0');
-    form.set('chat_l2', '2');
-    form.set('star_comment_switch', 'true');
-    form.set('multi_stream_source', '1');
-    form.set('open_commercial_content_toggle', 'false');
-    form.set('commercial_content_promote_myself', 'false');
-    form.set('commercial_content_promote_third_party', 'false');
-    form.set('rtc_net_enabled', 'false');
-    form.set('visible_scope_type', '0');
-
-    const bodyStr = form.toString();
     let lastResp = null;
-    for (const host of Array.from(new Set([activeHost, ...hostCandidates]))) {
+    for (let hostIdx = 0; hostIdx < createHosts.length; hostIdx += 1) {
+      const host = createHosts[hostIdx];
+      const hasFallbackHost = hostIdx < createHosts.length - 1;
+      if (hostIdx > 0) {
+        fragmentAllowed = false;
+        try {
+          const regionalCi = await ttFetchJson(`${host}/webcast/room/create_info/`);
+          if (regionalCi && regionalCi.status_code === 0 && regionalCi.data) {
+            createInfo = regionalCi.data;
+            fragmentAllowed = [true, 1, '1'].includes(createInfo.can_show_fragment);
+          }
+        } catch (err) { ctx.debugBridgeCatch?.('stream.regionalCreateInfo', err); }
+      }
+      if (hostIdx === 0) fragmentAllowed = [true, 1, '1'].includes(createInfo?.can_show_fragment);
+      const hostFirstAttempt = boostFeed.buildCreateRoomFormParams({
+        params,
+        createInfo,
+        hashtagCatalog,
+        liveInfo,
+        isRetry: Boolean(lastFailed10011Attempt),
+        previousAttempt: lastFailed10011Attempt,
+      });
+
       requireMediaSdk();
       try {
         const resp = await ttFetchJson(`${host}/webcast/room/create/`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-          body: bodyStr,
+          body: hostFirstAttempt.body,
         });
         lastResp = resp;
         if (resp && typeof resp.status_code === 'number') {
           state.webcastBaseUrl = host;
+          if (resp.status_code === 10011) {
+            lastFailed10011Attempt = hostFirstAttempt;
+            const [hashtagResp, liveInfoResp] = await Promise.all([
+              ttFetchJson(`${host}/webcast/room/hashtag/list/`).catch(() => null),
+              ttFetchJson(`${host}/webcast/anchor/live_info/get/`).catch(() => null),
+            ]);
+            if (hashtagResp && hashtagResp.status_code === 0 && hashtagResp.data) {
+              hashtagCatalog = boostFeed.parseHashtagListResponse(hashtagResp);
+              state.lastHashtagCatalog = hashtagCatalog;
+            }
+            if (liveInfoResp && typeof liveInfoResp === 'object') {
+              liveInfo = liveInfoResp;
+            }
+            const retryAttempt = boostFeed.buildCreateRoomFormParams({
+              params,
+              createInfo,
+              hashtagCatalog,
+              liveInfo,
+              isRetry: true,
+              previousAttempt: hostFirstAttempt,
+            });
+            requireMediaSdk();
+            try {
+              const retryResp = await ttFetchJson(`${host}/webcast/room/create/`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+                body: retryAttempt.body,
+              });
+              if (retryResp && typeof retryResp.status_code === 'number') {
+                lastResp = retryResp;
+                state.webcastBaseUrl = host;
+                if (retryResp.status_code === 10011 && hasFallbackHost) {
+                  continue;
+                }
+                return retryResp;
+              }
+            } catch {
+              // Preserve the original 10011 server response if no fallback host remains.
+            }
+            if (hasFallbackHost) {
+              continue;
+            }
+          }
           return resp;
         }
       } catch (err) {
@@ -258,6 +315,9 @@ module.exports = function createStreamRpcHandlers(ctx) {
     }
     return lastResp || { status_code: -1, data: { message: 'No response from Webcast server' } };
   }),
+
+  'webcast.highlight': async ({ roomId }) => ({ result: await highlight.cut(roomId) }),
+  'webcast.highlightKey': async params => ({ registered: highlight.bind(params) }),
 
   'webcast.pingAnchor': async (params) => {
     const form = new URLSearchParams();
@@ -457,7 +517,6 @@ module.exports = function createStreamRpcHandlers(ctx) {
     const layoutMode = height > width ? 1 : 0;
 
     await initMediaSdk({ width, height, fps });
-    elevateMediaProcessPriorities();
     await ensureCanvasReady(width, height, fps, layoutMode);
     await ensureHeadlessSharedTextureSurface(width, height);
 
@@ -468,12 +527,12 @@ module.exports = function createStreamRpcHandlers(ctx) {
       try {
         let fallbackDev = null;
         let inputType = 2; // render loopback
-        const defOut = await callMediaSdk('ls_audio.GetDefaultOutput', {}).catch(() => null);
+        const defOut = await callMediaSdk('ls_audio.GetDefaultOutput', {}).catch(err => { ctx.debugBridgeCatch?.('ls_audio.GetDefaultOutput', err); return null; });
         if (defOut && defOut.audioDevice && defOut.audioDevice.id) {
           fallbackDev = defOut.audioDevice;
           inputType = 2;
         } else {
-          const defIn = await callMediaSdk('ls_audio.GetDefaultInput', {}).catch(() => null);
+          const defIn = await callMediaSdk('ls_audio.GetDefaultInput', {}).catch(err => { ctx.debugBridgeCatch?.('ls_audio.GetDefaultInput', err); return null; });
           if (defIn && defIn.audioDevice && defIn.audioDevice.id) {
             fallbackDev = defIn.audioDevice;
             inputType = 1;
@@ -506,7 +565,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
             state.activeAudioIds = Array.from(state.audioChannelMap.values()).map((v) => v.audioId);
           }
         }
-      } catch {}
+      } catch (err) { ctx.debugBridgeCatch?.('stream.audioFallback', err); }
     }
 
     // ensureCanvasReady already configured the mix. Reapplying it here resets live textures.
@@ -717,6 +776,7 @@ module.exports = function createStreamRpcHandlers(ctx) {
       requireMediaSdk();
       if (state.activeStreamId !== streamId) throw new Error('Stream start was cancelled.');
       state.isStreaming = true;
+      if (activeRoom && activeRoom.id === roomId) activeRoom.startedAt ??= readPerfClockMs();
       // Startup can replace display state after preflight. Don't delay RTMP confirmation.
       void ctx.captureGuard.auditProgram?.(true);
       if (state.seiSentForStreamId !== streamId) {
@@ -759,6 +819,9 @@ module.exports = function createStreamRpcHandlers(ctx) {
     state.isStreaming = false;
     state.activeStreamId = null;
     state.seiSentForStreamId = null;
+    cachedSdkDeviceInfo = null;
+    cachedSdkDeviceInfoAt = 0;
+    cachedSdkDeviceInfoPid = null;
     requireMediaSdk();
     if (!sid) throw new Error('No active stream to stop.');
     const res = await callMediaSdk('ls_rtmp.StopStream', {
@@ -778,11 +841,17 @@ module.exports = function createStreamRpcHandlers(ctx) {
   },
 
   'mediasdk.reconfigVideo': async (params) => {
+    // Never apply a mismatched layout to a live canvas, including stale requests.
+    if (!state.activeStreamId || params.streamId !== state.activeStreamId ||
+        Number(params.width) !== state.canvasWidth || Number(params.height) !== state.canvasHeight ||
+        !(Number(params.fps) > 0 && Number(params.fps) <= state.canvasFps)) {
+      throw new Error('LIVE adaptation must preserve the active canvas and frame rate limit.');
+    }
     return callMediaSdk('ls_videoqualitymanager.ReconfigVideoOutput', {
       streamId: String(params.streamId || state.activeStreamId || ''),
-      width: Number(params.width) || 1280,
-      height: Number(params.height) || 720,
-      fps: Number(params.fps) || 30,
+      width: state.canvasWidth,
+      height: state.canvasHeight,
+      fps: Number(params.fps),
       reason: String(params.reason || 'perf'),
       abrStrategy: String(params.abrStrategy || '{}'),
     });
@@ -790,6 +859,9 @@ module.exports = function createStreamRpcHandlers(ctx) {
 
   'mediasdk.getStats': async (params = {}) => {
     if (!state.mediaSdkReady) {
+      cachedSdkDeviceInfo = null;
+      cachedSdkDeviceInfoAt = 0;
+      cachedSdkDeviceInfoPid = null;
       return {
         ready: false,
         isStreaming: false,
@@ -799,10 +871,47 @@ module.exports = function createStreamRpcHandlers(ctx) {
       };
     }
     const sid = String(params.streamId || state.activeStreamId || '');
-    const [perf, rtmp, inProc] = await Promise.all([
+    const shouldQueryDeviceInfo = Boolean(sid || state.isStreaming);
+    const currentServerPid = state.mediaServerPid ?? null;
+    const nowMs = readPerfClockMs();
+    let deviceInfoPromise = Promise.resolve(null);
+    if (shouldQueryDeviceInfo) {
+      const cacheFresh =
+        cachedSdkDeviceInfoAt > 0 &&
+        cachedSdkDeviceInfoPid === currentServerPid &&
+        nowMs >= cachedSdkDeviceInfoAt &&
+        nowMs - cachedSdkDeviceInfoAt < DEVICE_INFO_CACHE_TTL_MS;
+      if (cacheFresh) {
+        deviceInfoPromise = Promise.resolve(cachedSdkDeviceInfo);
+      } else if (inflightSdkDeviceInfo) {
+        deviceInfoPromise = inflightSdkDeviceInfo;
+      } else {
+        const fetchedAt = nowMs;
+        inflightSdkDeviceInfo = callMediaSdk('ls_config.GetDeviceInfo', {})
+          .then((res) => {
+            const normalizedRes = res && typeof res === 'object' ? res : null;
+            cachedSdkDeviceInfo = normalizedRes;
+            cachedSdkDeviceInfoAt = fetchedAt;
+            cachedSdkDeviceInfoPid = currentServerPid;
+            return normalizedRes;
+          })
+          .catch(() => {
+            cachedSdkDeviceInfo = null;
+            cachedSdkDeviceInfoAt = fetchedAt;
+            cachedSdkDeviceInfoPid = currentServerPid;
+            return null;
+          })
+          .finally(() => {
+            inflightSdkDeviceInfo = null;
+          });
+        deviceInfoPromise = inflightSdkDeviceInfo;
+      }
+    }
+    const [rawPerf, rtmp, inProc, deviceInfo] = await Promise.all([
       callMediaSdk('ls_config.GetPerformance', {}).catch(() => ({})),
       sid ? callMediaSdk('ls_rtmp.GetActiveStatistic', { streamId: sid }).catch(() => ({})) : {},
-      sid ? callMediaSdk('ls_rtmp.IsStreamInProcess', { streamId: sid }).catch(() => null) : null,
+      sid ? callMediaSdk('ls_rtmp.IsStreamInProcess', { streamId: sid }).catch(err => { ctx.debugBridgeCatch?.('ls_rtmp.IsStreamInProcess', err); return null; }) : null,
+      deviceInfoPromise,
     ]);
     requireMediaSdk();
     let isStreaming = false;
@@ -813,9 +922,12 @@ module.exports = function createStreamRpcHandlers(ctx) {
       } else {
         isStreaming = Boolean(state.isStreaming);
       }
+    } else if (!sid && state.isStreaming) {
+      isStreaming = true;
     }
-    const screenChecks = ctx.captureGuard.takeScreenChecks();
-    if (isStreaming) ctx.captureGuard.monitor();
+    const perf = streamAudio.normalizeMediaSdkPerf(rawPerf, deviceInfo);
+    const screenChecks = ctx.captureGuard?.takeScreenChecks?.();
+    if (isStreaming) ctx.captureGuard?.monitor?.();
     return {
       ready: true,
       isStreaming,
@@ -833,4 +945,8 @@ module.exports = function createStreamRpcHandlers(ctx) {
     return { shuttingDown: true };
   },
   };
-};
+}
+
+createStreamRpcHandlers.normalizeMediaSdkPerf = streamAudio.normalizeMediaSdkPerf;
+
+module.exports = createStreamRpcHandlers;

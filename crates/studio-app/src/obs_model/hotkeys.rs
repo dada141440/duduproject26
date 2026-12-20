@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub enum HotkeyAction {
     ToggleStream,
     ToggleRecord,
+    Highlight,
     ToggleStudioMode,
     StudioTransition,
     ToggleEcoMode,
@@ -21,9 +22,10 @@ pub enum HotkeyAction {
 }
 
 impl HotkeyAction {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::ToggleStream,
         Self::ToggleRecord,
+        Self::Highlight,
         Self::ToggleStudioMode,
         Self::StudioTransition,
         Self::ToggleEcoMode,
@@ -43,6 +45,7 @@ impl HotkeyAction {
     pub fn label(self) -> &'static str {
         match self {
             Self::ToggleStream => "Start / Stop Streaming",
+            Self::Highlight => "Mark LIVE Highlight",
             Self::ToggleRecord => "Start / Stop Recording",
             Self::ToggleStudioMode => "Toggle Studio Mode",
             Self::StudioTransition => "Transition Scene",
@@ -112,6 +115,8 @@ pub struct HotkeyMap {
     pub toggle_stream: Option<HotkeyBinding>,
     #[serde(default)]
     pub toggle_record: Option<HotkeyBinding>,
+    #[serde(default = "default_highlight")]
+    pub highlight: Option<HotkeyBinding>,
     #[serde(default)]
     pub toggle_studio_mode: Option<HotkeyBinding>,
     #[serde(default)]
@@ -140,6 +145,10 @@ pub struct HotkeyMap {
     pub undo: Option<HotkeyBinding>,
     #[serde(default = "default_hk_redo")]
     pub redo: Option<HotkeyBinding>,
+}
+
+fn default_highlight() -> Option<HotkeyBinding> {
+    Some(HotkeyBinding::new("H", true, false, false))
 }
 
 fn default_hk_fill() -> Option<HotkeyBinding> {
@@ -172,6 +181,7 @@ impl Default for HotkeyMap {
         Self {
             toggle_stream: None,
             toggle_record: None,
+            highlight: default_highlight(),
             toggle_studio_mode: None,
             studio_transition: None,
             toggle_eco_mode: None,
@@ -194,6 +204,15 @@ impl HotkeyMap {
     pub fn get(&self, action: HotkeyAction) -> Option<&HotkeyBinding> {
         match action {
             HotkeyAction::ToggleStream => self.toggle_stream.as_ref(),
+            HotkeyAction::Highlight => self.highlight.as_ref().filter(|b| {
+                // Preserve an older profile's existing Ctrl+H assignment.
+                !HotkeyAction::ALL.into_iter().any(|a| {
+                    a != HotkeyAction::Highlight
+                        && self
+                            .get(a)
+                            .is_some_and(|other| other.matches(&b.key, b.ctrl, b.alt, b.shift))
+                })
+            }),
             HotkeyAction::ToggleRecord => self.toggle_record.as_ref(),
             HotkeyAction::ToggleStudioMode => self.toggle_studio_mode.as_ref(),
             HotkeyAction::StudioTransition => self.studio_transition.as_ref(),
@@ -231,6 +250,7 @@ impl HotkeyMap {
     fn slot_mut(&mut self, action: HotkeyAction) -> &mut Option<HotkeyBinding> {
         match action {
             HotkeyAction::ToggleStream => &mut self.toggle_stream,
+            HotkeyAction::Highlight => &mut self.highlight,
             HotkeyAction::ToggleRecord => &mut self.toggle_record,
             HotkeyAction::ToggleStudioMode => &mut self.toggle_studio_mode,
             HotkeyAction::StudioTransition => &mut self.studio_transition,
@@ -335,4 +355,40 @@ pub fn egui_key_to_token(key: eframe::egui::Key) -> Option<&'static str> {
         Key::Backtick => Some("`"),
         _ => None,
     }
+}
+
+#[test]
+fn live_highlight_rebind_and_old_profiles() {
+    let mut hk: HotkeyMap = serde_json::from_str("{}").unwrap();
+    assert_eq!(
+        hk.match_action("H", true, false, false),
+        Some(HotkeyAction::Highlight)
+    );
+    assert_eq!(
+        hk.match_action("H", false, false, false),
+        Some(HotkeyAction::ToggleSourceVisible)
+    );
+    hk.set(
+        HotkeyAction::Highlight,
+        Some(HotkeyBinding::new("F8", false, false, false)),
+    );
+    let mut hk: HotkeyMap = serde_json::from_value(serde_json::to_value(hk).unwrap()).unwrap();
+    assert_eq!(
+        hk.match_action("F8", false, false, false),
+        Some(HotkeyAction::Highlight)
+    );
+    hk.set(HotkeyAction::Highlight, None);
+    assert!(
+        serde_json::from_value::<HotkeyMap>(serde_json::to_value(hk).unwrap())
+            .unwrap()
+            .highlight
+            .is_none()
+    );
+    let old: HotkeyMap =
+        serde_json::from_str(r#"{"toggle_record":{"key":"H","ctrl":true}}"#).unwrap();
+    assert_eq!(
+        old.match_action("H", true, false, false),
+        Some(HotkeyAction::ToggleRecord)
+    );
+    assert!(old.get(HotkeyAction::Highlight).is_none());
 }

@@ -43,6 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    studio_core::diagnostic_log::init(&project_root);
     let auto_open_modal = if auto_shot.is_some() {
         std::env::var("TTL_AUTO_OPEN_MODAL")
             .ok()
@@ -84,6 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 auto_open_modal,
             )))
         }),
-    )?;
+    )
+    .inspect_err(|_| studio_core::diagnostic_log::error("app/window", "failed"))?;
     Ok(())
 }

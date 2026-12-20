@@ -5,37 +5,79 @@ const protobuf = require('protobufjs');
 const { PROTO_TO_OBJECT_OPTS } = require('./stream_audio.js');
 const { validateTikTokAppealUrl } = require('./ipc_browser.js');
 
-function parseGameTagsResponse(rawResponse) {
+function sanitizePositiveTopicId(raw) {
+  if (raw === undefined || raw === null) return '';
+  const s = String(raw).trim();
+  return /^[1-9]\d{0,18}$/.test(s) ? s : '';
+}
+
+function sanitizeGameTagId(raw, allowOtherGame = false) {
+  if (raw === undefined || raw === null) return '';
+  const s = String(raw).trim();
+  if (allowOtherGame && s === '-1') return '-1';
+  return /^[1-9]\d{0,18}$/.test(s) ? s : '';
+}
+
+function parseHashtagListResponse(rawResponse) {
   const root = rawResponse && typeof rawResponse === 'object' ? rawResponse : {};
   const data = root.data && typeof root.data === 'object' ? root.data : root;
 
+  const topics =
+    (Array.isArray(data.live_studio_hashtag) && data.live_studio_hashtag) ||
+    (Array.isArray(data.third_party_hashtag) && data.third_party_hashtag) ||
+    (Array.isArray(data.hashtag) && data.hashtag) ||
+    [];
+
+  const nonGameTopics = [];
+  const seenNonGame = new Set();
+  for (const t of topics) {
+    if (!t || typeof t !== 'object') continue;
+    const first = t.first_topic && typeof t.first_topic === 'object' ? t.first_topic : null;
+    const id = sanitizePositiveTopicId(t.id !== undefined && t.id !== null ? t.id : first && first.id);
+    if (!id || id === '5' || seenNonGame.has(id)) continue;
+    const name = pickNonEmptyString(
+      t.title,
+      t.show_name,
+      t.full_name,
+      t.short_name,
+      t.name,
+      first && first.title,
+      first && first.show_name,
+      first && first.full_name,
+      first && first.short_name,
+      first && first.name
+    );
+    if (!name) continue;
+    seenNonGame.add(id);
+    nonGameTopics.push({ id, name });
+  }
+
   let rawList = [];
-  if (Array.isArray(data.game_tag_list)) {
+  if (Array.isArray(data.game_tag_list) && data.game_tag_list.length > 0) {
     rawList = data.game_tag_list;
-  } else if (Array.isArray(data.game_tags)) {
+  } else if (Array.isArray(data.game_tags) && data.game_tags.length > 0) {
     rawList = data.game_tags;
-  } else if (Array.isArray(data.tags)) {
+  } else if (Array.isArray(data.tags) && data.tags.length > 0) {
     rawList = data.tags;
   } else {
-    const topics =
-      (Array.isArray(data.live_studio_hashtag) && data.live_studio_hashtag) ||
-      (Array.isArray(data.third_party_hashtag) && data.third_party_hashtag) ||
-      (Array.isArray(data.hashtag) && data.hashtag) ||
-      [];
     const gamingTopic = topics.find(
       (t) => t && (Number(t.id) === 5 || Number(t.first_topic && t.first_topic.id) === 5)
     );
     if (gamingTopic && Array.isArray(gamingTopic.second_topic)) {
       rawList = gamingTopic.second_topic;
+    } else if (gamingTopic && Array.isArray(gamingTopic.game_tag_list)) {
+      rawList = gamingTopic.game_tag_list;
     }
   }
 
   const tags = [];
   const seen = new Set();
+  let positiveOtherId = '';
+  let hasMinusOneOther = false;
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
-    const rawId = item.id !== undefined && item.id !== null ? String(item.id).trim() : '';
-    if (!rawId || rawId === '0') continue;
+    const rawId = sanitizeGameTagId(item.id, true);
+    if (!rawId) continue;
     const name = String(
       item.show_name || item.full_name || item.short_name || item.name || item.title || ''
     ).trim();
@@ -43,63 +85,290 @@ function parseGameTagsResponse(rawResponse) {
     if (seen.has(rawId)) continue;
     seen.add(rawId);
     tags.push({ id: rawId, name });
+    if (rawId === '-1') {
+      hasMinusOneOther = true;
+    } else if (!positiveOtherId && /^others?(?:\s+(?:games?|gaming))?$/i.test(name)) {
+      positiveOtherId = rawId;
+    }
   }
 
+  const defaultNonGameHashtagId = nonGameTopics.length > 0 ? nonGameTopics[0].id : '';
+  const otherGameTagId = positiveOtherId || (hasMinusOneOther ? '-1' : '-1');
+
+  return {
+    tags,
+    nonGameTopics,
+    defaultNonGameHashtagId,
+    otherGameTagId,
+  };
+}
+
+function parseGameTagsResponse(rawResponse) {
+  const { tags } = parseHashtagListResponse(rawResponse);
   return { tags };
 }
 
 // Provenance: TikTok LIVE Studio 1.41.2 static/js/async/30186.09d686bd.js getCreateRoomParams (H)
 // Gaming hashtag id = 5; fallback game_tag_id = -1 ("Other Game") when Gaming is selected without a specific tag.
-function buildCreateRoomTopicParams(params = {}, createInfo = null) {
+function buildCreateRoomTopicParams(params = {}, createInfo = null, hashtagCatalog = null) {
   const p = params && typeof params === 'object' ? params : {};
   const ci = createInfo && typeof createInfo === 'object' ? createInfo : null;
+  const cat = hashtagCatalog && typeof hashtagCatalog === 'object' ? hashtagCatalog : null;
 
-  const explicitHashtag =
-    p.hashtagId !== undefined && p.hashtagId !== null && String(p.hashtagId).trim() !== ''
-      ? String(p.hashtagId).trim()
-      : '';
-  const explicitGameTag =
-    p.gameTagId !== undefined && p.gameTagId !== null && String(p.gameTagId).trim() !== ''
-      ? String(p.gameTagId).trim()
-      : '';
+  const rawExplicitGameTag =
+    p.gameTagId !== undefined && p.gameTagId !== null ? String(p.gameTagId).trim() : '';
+  const explicitOtherGame = rawExplicitGameTag === '-1';
+  const explicitHashtag = sanitizePositiveTopicId(p.hashtagId);
+  const explicitGameTag = sanitizePositiveTopicId(p.gameTagId);
+  const ciHashtag = sanitizePositiveTopicId(ci && ci.hashtag && ci.hashtag.id);
+  const ciGameTag =
+    sanitizePositiveTopicId(ci && ci.game_tag && ci.game_tag.id) ||
+    sanitizePositiveTopicId(ci && ci.hashtag && ci.hashtag.game_tag && ci.hashtag.game_tag.id);
+  const catDefaultNonGame =
+    sanitizePositiveTopicId(cat && cat.defaultNonGameHashtagId) ||
+    (cat && Array.isArray(cat.nonGameTopics) && cat.nonGameTopics.length > 0
+      ? sanitizePositiveTopicId(cat.nonGameTopics[0] && cat.nonGameTopics[0].id)
+      : '');
+  const catOtherGameTag = sanitizeGameTagId(cat && cat.otherGameTagId, true) || '-1';
 
-  let hashtagId;
-  if (explicitHashtag) {
-    hashtagId = explicitHashtag;
-  } else if (p.isGameTopic === false) {
-    hashtagId = '0';
-  } else if (explicitGameTag && explicitGameTag !== '0') {
-    hashtagId = '5';
-  } else if (p.isGameTopic === true) {
-    hashtagId = '5';
-  } else if (ci && ci.hashtag && ci.hashtag.id) {
-    hashtagId = String(ci.hashtag.id);
-  } else {
-    hashtagId = '5';
-  }
-
-  let gameTagId = '0';
-  if (hashtagId !== '5' && p.isGameTopic === false) {
-    gameTagId = '0';
-  } else if (explicitGameTag) {
-    gameTagId = explicitGameTag;
-  } else if (hashtagId === '5') {
-    if (ci && ci.game_tag && ci.game_tag.id && String(ci.game_tag.id) !== '0') {
-      gameTagId = String(ci.game_tag.id);
-    } else if (
-      ci &&
-      ci.hashtag &&
-      ci.hashtag.game_tag &&
-      ci.hashtag.game_tag.id &&
-      String(ci.hashtag.game_tag.id) !== '0'
-    ) {
-      gameTagId = String(ci.hashtag.game_tag.id);
-    } else {
-      gameTagId = '-1';
+  if (p.isGameTopic === false) {
+    let hashtagId = '0';
+    if (explicitHashtag && explicitHashtag !== '5') {
+      hashtagId = explicitHashtag;
+    } else if (ciHashtag && ciHashtag !== '5') {
+      hashtagId = ciHashtag;
+    } else if (catDefaultNonGame && catDefaultNonGame !== '5') {
+      hashtagId = catDefaultNonGame;
     }
+    return { hashtagId, gameTagId: '0' };
   }
 
+  if (
+    p.isGameTopic !== true &&
+    !explicitGameTag &&
+    !explicitOtherGame &&
+    explicitHashtag &&
+    explicitHashtag !== '5'
+  ) {
+    return { hashtagId: explicitHashtag, gameTagId: '0' };
+  }
+
+  const hashtagId = '5';
+  const gameTagId =
+    explicitGameTag || (explicitOtherGame ? catOtherGameTag : ciGameTag || catOtherGameTag);
   return { hashtagId, gameTagId };
+}
+
+function cleanSingleRoomTitle(raw) {
+  if (raw === undefined || raw === null) return '';
+  const cleaned = String(raw)
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/[\x00-\x1F\x7F]+/g, '')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return Array.from(cleaned).slice(0, 32).join('').trim();
+}
+
+function sanitizeCreateRoomTitle(rawTitle, createInfoTitle = '') {
+  return cleanSingleRoomTitle(rawTitle) || cleanSingleRoomTitle(createInfoTitle) || 'Live Streaming';
+}
+
+function cleanCoverUriCandidate(raw) {
+  if (raw === undefined || raw === null) return '';
+  const cleaned = String(raw).replace(/[\x00-\x1F\x7F]+/g, '').trim();
+  if (!cleaned || cleaned === 'null' || cleaned === 'undefined') return '';
+  return cleaned;
+}
+
+function resolveCreateRoomCoverInfo(params = {}, createInfo = null, liveInfo = null) {
+  const p = params && typeof params === 'object' ? params : {};
+  const ci = createInfo && typeof createInfo === 'object' ? createInfo : null;
+  const liRoot = liveInfo && typeof liveInfo === 'object' ? liveInfo : null;
+  const li = liRoot && liRoot.data && typeof liRoot.data === 'object' ? liRoot.data : liRoot;
+
+  const explicit =
+    cleanCoverUriCandidate(p.coverUri) ||
+    cleanCoverUriCandidate(p.cover_uri);
+  if (explicit) return { coverUri: explicit, coverSource: 'explicit' };
+
+  const fromCreateInfo =
+    cleanCoverUriCandidate(ci && ci.cover && ci.cover.uri) ||
+    cleanCoverUriCandidate(ci && ci.cover_uri) ||
+    cleanCoverUriCandidate(ci && ci.room && ci.room.cover && ci.room.cover.uri);
+  if (fromCreateInfo) return { coverUri: fromCreateInfo, coverSource: 'createInfo' };
+
+  const fromLiveInfo =
+    cleanCoverUriCandidate(li && li.cover && li.cover.uri) ||
+    cleanCoverUriCandidate(li && li.cover_uri) ||
+    cleanCoverUriCandidate(li && li.room && li.room.cover && li.room.cover.uri);
+  if (fromLiveInfo) return { coverUri: fromLiveInfo, coverSource: 'liveInfo' };
+
+  const fromAvatar =
+    cleanCoverUriCandidate(ci && ci.user && ci.user.avatar_large && ci.user.avatar_large.uri) ||
+    cleanCoverUriCandidate(ci && ci.user && ci.user.avatar_medium && ci.user.avatar_medium.uri) ||
+    cleanCoverUriCandidate(ci && ci.user && ci.user.avatar_thumb && ci.user.avatar_thumb.uri) ||
+    cleanCoverUriCandidate(li && li.user && li.user.avatar_large && li.user.avatar_large.uri) ||
+    cleanCoverUriCandidate(li && li.user && li.user.avatar_medium && li.user.avatar_medium.uri) ||
+    cleanCoverUriCandidate(li && li.user && li.user.avatar_thumb && li.user.avatar_thumb.uri);
+  if (fromAvatar) return { coverUri: fromAvatar, coverSource: 'avatar' };
+
+  return { coverUri: '', coverSource: 'none' };
+}
+
+function resolveCreateRoomCoverUri(params = {}, createInfo = null, liveInfo = null) {
+  return resolveCreateRoomCoverInfo(params, createInfo, liveInfo).coverUri;
+}
+
+function resolveRetryCreateRoomTopics(
+  params,
+  createInfo,
+  hashtagCatalog,
+  previousAttempt,
+  nextCoverUri
+) {
+  const p = params && typeof params === 'object' ? params : {};
+  const ci = createInfo && typeof createInfo === 'object' ? createInfo : null;
+  const cat = hashtagCatalog && typeof hashtagCatalog === 'object' ? hashtagCatalog : null;
+  const prev = previousAttempt && typeof previousAttempt === 'object' ? previousAttempt : null;
+
+  const ciHashtag = sanitizePositiveTopicId(ci && ci.hashtag && ci.hashtag.id);
+  const ciGameTag =
+    sanitizePositiveTopicId(ci && ci.game_tag && ci.game_tag.id) ||
+    sanitizePositiveTopicId(ci && ci.hashtag && ci.hashtag.game_tag && ci.hashtag.game_tag.id);
+  const nonGameTopics = cat && Array.isArray(cat.nonGameTopics) ? cat.nonGameTopics : [];
+  const nonGameSet = new Set(
+    nonGameTopics.map((t) => sanitizePositiveTopicId(t && t.id)).filter(Boolean)
+  );
+  const gameTags = cat && Array.isArray(cat.tags) ? cat.tags : [];
+  const positiveGameTags = gameTags
+    .map((t) => sanitizePositiveTopicId(t && t.id))
+    .filter(Boolean);
+  const positiveGameSet = new Set(positiveGameTags);
+  const catDefaultNonGame =
+    sanitizePositiveTopicId(cat && cat.defaultNonGameHashtagId) ||
+    (nonGameTopics.length > 0 ? sanitizePositiveTopicId(nonGameTopics[0] && nonGameTopics[0].id) : '');
+  const catOtherGameTag = sanitizeGameTagId(cat && cat.otherGameTagId, true) || '-1';
+
+  if (p.isGameTopic === false) {
+    const candidates = [];
+    if (ciHashtag && ciHashtag !== '5' && (nonGameSet.size === 0 || nonGameSet.has(ciHashtag))) {
+      candidates.push(ciHashtag);
+    }
+    if (catDefaultNonGame && catDefaultNonGame !== '5') {
+      candidates.push(catDefaultNonGame);
+    }
+    for (const id of nonGameSet) {
+      if (id !== '5') candidates.push(id);
+    }
+    if (ciHashtag && ciHashtag !== '5') {
+      candidates.push(ciHashtag);
+    }
+    const prevHashtag = prev && prev.hashtagId ? String(prev.hashtagId) : '';
+    const alt = candidates.find((id) => id && id !== prevHashtag) || candidates[0] || '';
+    if (alt) {
+      return { hashtagId: alt, gameTagId: '0' };
+    }
+    if (ciHashtag === '5' && ciGameTag) {
+      return { hashtagId: '5', gameTagId: ciGameTag };
+    }
+    return { hashtagId: '0', gameTagId: '0' };
+  }
+
+  const explicitGameTag = sanitizePositiveTopicId(p.gameTagId);
+  const prevGameTag = prev && prev.gameTagId ? String(prev.gameTagId) : '';
+  const candidates = [];
+
+  if (explicitGameTag && positiveGameSet.size > 0 && positiveGameSet.has(explicitGameTag)) {
+    candidates.push(explicitGameTag);
+  }
+  if (ciGameTag && (positiveGameSet.size === 0 || positiveGameSet.has(ciGameTag))) {
+    candidates.push(ciGameTag);
+  }
+  if (catOtherGameTag && catOtherGameTag !== '-1') {
+    candidates.push(catOtherGameTag);
+  }
+  if (ciGameTag) {
+    candidates.push(ciGameTag);
+  }
+  for (const id of positiveGameTags) {
+    candidates.push(id);
+  }
+  if (candidates.length === 0) {
+    candidates.push(catOtherGameTag);
+  }
+
+  const prevCoverUri = prev && prev.coverUri ? String(prev.coverUri) : '';
+  const curCoverUri =
+    nextCoverUri !== undefined
+      ? String(nextCoverUri || '')
+      : resolveCreateRoomCoverUri(params, createInfo, null);
+  const distinct = candidates.find((id) => id && id !== prevGameTag);
+  const chosen =
+    (prevGameTag && positiveGameSet.has(prevGameTag) && curCoverUri !== prevCoverUri
+      ? prevGameTag
+      : '') ||
+    distinct ||
+    candidates[0] ||
+    '-1';
+  return { hashtagId: '5', gameTagId: chosen };
+}
+
+function buildCreateRoomFormParams(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const params = opts.params && typeof opts.params === 'object' ? opts.params : {};
+  const createInfo = opts.createInfo && typeof opts.createInfo === 'object' ? opts.createInfo : null;
+  const hashtagCatalog =
+    opts.hashtagCatalog && typeof opts.hashtagCatalog === 'object' ? opts.hashtagCatalog : null;
+  const liveInfo = opts.liveInfo && typeof opts.liveInfo === 'object' ? opts.liveInfo : null;
+  const isRetry = Boolean(opts.isRetry);
+  const previousAttempt =
+    opts.previousAttempt && typeof opts.previousAttempt === 'object' ? opts.previousAttempt : null;
+
+  const title = sanitizeCreateRoomTitle(params.title, createInfo && createInfo.title);
+  let { coverUri, coverSource } = resolveCreateRoomCoverInfo(params, createInfo, liveInfo);
+  if (isRetry && coverSource === 'avatar' && previousAttempt && previousAttempt.coverUri === coverUri) {
+    coverUri = '';
+    coverSource = 'none';
+  }
+
+  const { hashtagId, gameTagId } = isRetry
+    ? resolveRetryCreateRoomTopics(params, createInfo, hashtagCatalog, previousAttempt, coverUri)
+    : buildCreateRoomTopicParams(params, createInfo, hashtagCatalog);
+
+  const form = new URLSearchParams();
+  form.set('title', title);
+  form.set('live_studio', '1');
+  form.set('gen_replay', 'true');
+  form.set('chat_auth', '1');
+  form.set('gift_auth', '1');
+  form.set('age_restricted', '0');
+  if (coverUri) {
+    form.set('cover_uri', coverUri);
+  }
+  form.set('close_room_when_close_stream', 'false');
+  form.set('hashtag_id', hashtagId);
+  form.set('game_tag_id', gameTagId);
+  form.set('screenshot_cover_status', '1');
+  form.set('multi_stream_scene', '0');
+  form.set('chat_l2', '2');
+  form.set('star_comment_switch', 'true');
+  form.set('multi_stream_source', '1');
+  form.set('open_commercial_content_toggle', 'false');
+  form.set('commercial_content_promote_myself', 'false');
+  form.set('commercial_content_promote_third_party', 'false');
+  form.set('rtc_net_enabled', 'false');
+  form.set('visible_scope_type', '0');
+
+  return {
+    form,
+    body: form.toString(),
+    title,
+    coverUri,
+    coverSource,
+    hashtagId,
+    gameTagId,
+  };
 }
 
 // Provenance: TikTok LIVE Studio 1.41.2 static/js/modal.00e4f184.js (M={1:1,4:1,2:2,3:3,5:4,6:5})
@@ -1580,8 +1849,16 @@ function buildRoomChatPayload({ roomId, content, nowMs = Date.now() } = {}) {
 
 
 module.exports = {
+  sanitizePositiveTopicId,
+  sanitizeGameTagId,
+  parseHashtagListResponse,
   parseGameTagsResponse,
   buildCreateRoomTopicParams,
+  sanitizeCreateRoomTitle,
+  resolveCreateRoomCoverInfo,
+  resolveCreateRoomCoverUri,
+  resolveRetryCreateRoomTopics,
+  buildCreateRoomFormParams,
   buildBoostCardListQuery,
   normalizeBoostCardListResponse,
   buildConsumeBoostCardPayload,

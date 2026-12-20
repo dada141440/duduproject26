@@ -2,6 +2,25 @@
 
 All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
 
+## Unreleased
+
+These changes are in the public source tree. The v1.6.4 download remains unchanged.
+
+### Studio controls
+
+- Switch between up to 12 TikTok sign-ins while offline. Accounts share scenes and settings. TikTok may ask you to sign in again when a session expires.
+- Press **Ctrl+H** during an eligible LIVE to request a highlight after the first two minutes. Change the shortcut under **Settings > Hotkeys**.
+- Choose Comic Pop, Royal Gold or Signal HUD for Live Feed and Alert Box. Adjust supported CSS variables and preview an alert before using it.
+- Manage camera support in Extension Hub. Review viewer and gift activity in the updated LIVE summary.
+
+### Preview and reliability
+
+- Restore layer sizes after scene transitions and keep the canvas dimensions when switching encoders.
+- Match the selection area to Color Source bounds and correct Browser Source scaling on small overlays.
+- Reduce idle browser work and limit preview cache growth under memory pressure. Add an 8 FPS compatibility preview for troubleshooting.
+- Open the current log or earlier sessions from Help. Record stream health and rendering progress to investigate stalls.
+- Publish generated MediaSDK schemas only after the file finishes writing, so parallel tests cannot read a partial file.
+
 ## [1.6.4] - 2026-12-16
 
 ### Scene Transitions, Live Overlays & Preview

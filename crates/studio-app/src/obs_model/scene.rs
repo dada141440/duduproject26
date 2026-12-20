@@ -1274,6 +1274,30 @@ pub fn apply_source_tree_drop(
 
 impl ObsScene {
     pub(crate) fn resize_canvas(&mut self, old_size: (i32, i32), size: (i32, i32)) {
+        // A resolution change with the same aspect ratio only changes canvas units.
+        // Keep crop and native source dimensions in source pixels.
+        if old_size.0 > 0
+            && old_size.1 > 0
+            && size.0 > 0
+            && size.1 > 0
+            && i64::from(old_size.0) * i64::from(size.1)
+                == i64::from(old_size.1) * i64::from(size.0)
+        {
+            let scale = f64::from(size.0) / f64::from(old_size.0);
+            for layer in &mut self.layers {
+                if layer.kind.is_visual_renderable() {
+                    for value in [
+                        &mut layer.x,
+                        &mut layer.y,
+                        &mut layer.width,
+                        &mut layer.height,
+                    ] {
+                        *value = (f64::from(*value) * scale) as f32;
+                    }
+                }
+            }
+            return;
+        }
         for layer in &mut self.layers {
             layer.reframe_canvas(
                 old_size.0 as f32,
