@@ -4,6 +4,8 @@
 
 **[Download the Windows installer](https://github.com/hayzeedsukacuking/tiktok-studio-lite/releases/latest)** · [Panduan Bahasa Indonesia](docs/PANDUAN-ID.md) · [User guide](docs/USER_GUIDE.md) · [Changelog](CHANGELOG.md)
 
+**[Join the ZeedHUB Discord community](https://discord.com/invite/ND4MjPhr93)** · **[Donate via SociaBuzz](https://sociabuzz.com/hayzeed/tribe)**
+
 Studio Lite is an unofficial Windows 10 and 11 x64 app for streaming to TikTok and recording locally. Build a scene from a game, a camera and a browser overlay, mix your audio, then check the Program monitor before going live. TikTok determines whether your account can stream.
 
 ## Which version do I need?
