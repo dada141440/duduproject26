@@ -18,6 +18,8 @@ Studio Lite is an unofficial Windows 10 and 11 x64 app for streaming to TikTok a
 
 [Scenes](#scenes-and-canvas) · [Sources](#source-library) · [Audio](#audio-mixer) · [Chat and alerts](#live-feed-and-alerts) · [Extensions](#extension-hub) · [Recording](#streaming-and-recording) · [Shortcuts](#keyboard-shortcuts) · [Performance](#preview-and-performance) · [Build](#build-from-source)
 
+> **Screenshot guide** · Expand a gallery and click any image for the full view. The new screenshots use the v1.6.5 beta in offline demo mode with sample devices, chat and session data. Some menus show beta features that are missing from v1.6.4. The workspace and older settings screenshots are labeled separately.
+
 ## Set up your first stream
 
 1. Download `TikTok-LIVE-Studio-Lite-Setup.exe` and `SHA256SUMS.txt` from the same release. Compare the installer hash with the entry in the checksum file.
@@ -39,11 +41,33 @@ Use **Scenes** to save arrangements for gameplay, a starting screen or a break. 
 - **Visual filters** include Chroma Key, Color Correction, Sharpen, Rounded Corners, Border and Apply LUT. For a webcam with a green background, start with Chroma Key, then adjust color and framing.
 - **Workspace controls** let you resize docks, hide panels and toggle the canvas grid. Use **Scale to Window** to see the whole frame or **Actual Size** to check text and edges.
 
+<details>
+<summary>See the canvas, layer controls and filters</summary>
+
+| Studio Mode and transitions | Edit menu and layer controls |
+| --- | --- |
+| [![Studio Mode and transitions](assets/screenshots/features/studio.png)](assets/screenshots/features/studio.png) | [![Edit menu and layer controls](assets/screenshots/features/edit.png)](assets/screenshots/features/edit.png) |
+
+| Transform and crop settings | Visual filters and color correction |
+| --- | --- |
+| [![Transform and crop settings](assets/screenshots/features/browser.png)](assets/screenshots/features/browser.png) | [![Visual filters and color correction](assets/screenshots/features/visual.png)](assets/screenshots/features/visual.png) |
+
+</details>
+
 ### Import, export and backups
 
 Open **Scenes > Import Scenes** to browse Studio Lite or OBS Studio JSON collections, Streamlabs Desktop JSON files and `.overlay` packages, or a Studio Lite `.ttls` bundle. Choose whether to add scenes or replace the current collection. Check device names and file paths after importing.
 
 Under **Scenes > Export Scenes**, choose JSON for a settings backup on the same PC. Choose **Portable Bundle (.ttls)** to include local images, media and LUTs when moving to another PC. Keep exports private if your browser overlays contain personal URLs. [Scene backup guide](docs/USER_GUIDE.md#scene-backup-and-restore)
+
+<details>
+<summary>See how to move scenes between computers</summary>
+
+| Import a collection | Export JSON or a portable bundle |
+| --- | --- |
+| [![Import a collection](assets/screenshots/features/import-scenes.png)](assets/screenshots/features/import-scenes.png) | [![Export JSON or a portable bundle](assets/screenshots/features/export-scenes.png)](assets/screenshots/features/export-scenes.png) |
+
+</details>
 
 ## Source library
 
@@ -66,6 +90,31 @@ Click **+** under **Sources**, then open **Properties** to change the selected i
 
 For a gaming scene, put Game Capture at the bottom, place a camera above it and keep alerts at the top. Lock the game layer before resizing the camera. Record a few seconds to confirm that an alert appears above the game.
 
+<details>
+<summary>Browse all 15 source types</summary>
+
+| Game Capture | Window Capture | Display Capture |
+| --- | --- | --- |
+| [![Game Capture](assets/screenshots/features/add-source.png)](assets/screenshots/features/add-source.png) | [![Window Capture](assets/screenshots/features/window-capture.png)](assets/screenshots/features/window-capture.png) | [![Display Capture](assets/screenshots/features/monitor.png)](assets/screenshots/features/monitor.png) |
+
+| Camera and capture cards | Mobile Cast | Browser Source |
+| --- | --- | --- |
+| [![Camera and capture cards](assets/screenshots/features/camera.png)](assets/screenshots/features/camera.png) | [![Mobile Cast](assets/screenshots/features/phone.png)](assets/screenshots/features/phone.png) | [![Browser Source](assets/screenshots/features/browser.png)](assets/screenshots/features/browser.png) |
+
+| Media Source | Image | Image Slideshow |
+| --- | --- | --- |
+| [![Media Source](assets/screenshots/features/media.png)](assets/screenshots/features/media.png) | [![Image](assets/screenshots/features/image.png)](assets/screenshots/features/image.png) | [![Image Slideshow](assets/screenshots/features/imageslideshow.png)](assets/screenshots/features/imageslideshow.png) |
+
+| Text | Color Source | Alert Box |
+| --- | --- | --- |
+| [![Text](assets/screenshots/features/text.png)](assets/screenshots/features/text.png) | [![Color Source](assets/screenshots/features/color.png)](assets/screenshots/features/color.png) | [![Alert Box](assets/screenshots/features/alert.png)](assets/screenshots/features/alert.png) |
+
+| Viewer Wishes | Group | Nested scene |
+| --- | --- | --- |
+| [![Viewer Wishes](assets/screenshots/features/viewer-wishes.png)](assets/screenshots/features/viewer-wishes.png) | [![Group](assets/screenshots/features/group.png)](assets/screenshots/features/group.png) | [![Nested scene](assets/screenshots/features/nestedscene.png)](assets/screenshots/features/nestedscene.png) |
+
+</details>
+
 ## Audio mixer
 
 **Desktop Audio** captures computer playback. **Mic/Aux** controls your microphone. **App Audio** isolates a selected application on supported Windows systems. Use the meters, mute buttons and faders to balance each channel.
@@ -73,6 +122,15 @@ For a gaming scene, put Game Capture at the bottom, place a camera above it and 
 - If you enable **Capture Game Audio** or **Capture Window Audio**, check whether Desktop Audio already includes that sound. Capturing it twice can cause an echo.
 - Open **Advanced Audio Properties** to set monitoring, balance and sync offset. If a mono microphone only reaches one ear, enable **Downmix to Mono** and center the balance.
 - Listen through headphones, then check a local recording. What you hear through monitoring can differ from what viewers hear.
+
+<details>
+<summary>See the mixer and audio routing</summary>
+
+| Add an app, microphone or desktop channel | Monitoring, balance and sync offset |
+| --- | --- |
+| [![Add an app, microphone or desktop channel](assets/screenshots/features/add-audio.png)](assets/screenshots/features/add-audio.png) | [![Monitoring, balance and sync offset](assets/screenshots/features/advanced.png)](assets/screenshots/features/advanced.png) |
+
+</details>
 
 ## Live Feed and alerts
 
@@ -82,9 +140,27 @@ For a gaming scene, put Game Capture at the bottom, place a camera above it and 
 
 **Custom CSS** in Live Feed supports selected styles for names, messages, avatars, cards and event accents. The native renderer accepts a subset of CSS. Use Browser Source for a complete web overlay.
 
+<details>
+<summary>Compare the host feed with on-stream alerts</summary>
+
+| Live Feed filters and appearance | Alert events, sound and CSS preview |
+| --- | --- |
+| [![Live Feed filters and appearance](assets/screenshots/features/live-feed-gear.png)](assets/screenshots/features/live-feed-gear.png) | [![Alert events, sound and CSS preview](assets/screenshots/features/alert.png)](assets/screenshots/features/alert.png) |
+
+</details>
+
 ## Extension Hub
 
 Open **Tools > Extension Hub** while offline. Install the components you use and restart Lite when prompted. Both v1.6.4 and the public development build offer Mobile Casting and Viewer Wishes here. The development build also lets you install or remove camera and capture card support from this panel. Installing a component makes it available to the editor. Add its source to a scene when you want it on screen.
+
+<details>
+<summary>See the Extension Hub in the full beta</summary>
+
+| Installed and optional components |
+| --- |
+| [![Installed and optional components](assets/screenshots/features/extension-hub.png)](assets/screenshots/features/extension-hub.png) |
+
+</details>
 
 ### Mobile Casting
 
@@ -98,9 +174,31 @@ Mobile Casting is already available in v1.6.4. Add **Mobile Cast (iOS / Android)
 
 Keep one phone receiver active at a time. Check rotation and audio in a short recording before going live. [Connection troubleshooting](docs/USER_GUIDE.md#mobile-casting-optional)
 
+<details>
+<summary>Compare wireless and USB connections</summary>
+
+| iPhone over AirPlay | Android over Wi-Fi |
+| --- | --- |
+| [![iPhone over AirPlay](assets/screenshots/features/phone.png)](assets/screenshots/features/phone.png) | [![Android over Wi-Fi](assets/screenshots/features/android.png)](assets/screenshots/features/android.png) |
+
+| iPhone over USB | Android over USB |
+| --- | --- |
+| [![iPhone over USB](assets/screenshots/features/iosusb.png)](assets/screenshots/features/iosusb.png) | [![Android over USB](assets/screenshots/features/usb.png)](assets/screenshots/features/usb.png) |
+
+</details>
+
 ### Viewer Wishes
 
 Install the Gift catalog, then open **Tools > Viewer Wishes**. Select two to six Gifts and assign an action to each. For example, let viewers choose the next game challenge. Start a round during LIVE to count Gifts and combo increments. Use **Stop & reset** to end it.
+
+<details>
+<summary>See how to set up a Viewer Wishes round</summary>
+
+| Assign viewer actions | Choose Gifts from the catalog |
+| --- | --- |
+| [![Assign viewer actions](assets/screenshots/features/viewer-wishes.png)](assets/screenshots/features/viewer-wishes.png) | [![Choose Gifts from the catalog](assets/screenshots/features/viewer-gifts.png)](assets/screenshots/features/viewer-gifts.png) |
+
+</details>
 
 ## Streaming and recording
 
@@ -128,6 +226,27 @@ Sign in with a QR code, the browser login flow or a supported session import. Ti
 
 </details>
 
+<details>
+<summary>See broadcast settings, recording and diagnostics</summary>
+
+| Manage Broadcast | Boost Cards before sign-in |
+| --- | --- |
+| [![Manage Broadcast](assets/screenshots/features/manage-broadcast.png)](assets/screenshots/features/manage-broadcast.png) | [![Boost Cards before sign-in](assets/screenshots/features/boost.png)](assets/screenshots/features/boost.png) |
+
+| Canvas resolution and FPS | Encoder, bitrate and recording folder |
+| --- | --- |
+| [![Canvas resolution and FPS](assets/screenshots/features/video.png)](assets/screenshots/features/video.png) | [![Encoder, bitrate and recording folder](assets/screenshots/features/output.png)](assets/screenshots/features/output.png) |
+
+| Adaptive bitrate and frame rate | LIVE Diagnostics |
+| --- | --- |
+| [![Adaptive bitrate and frame rate](assets/screenshots/features/adaptive.png)](assets/screenshots/features/adaptive.png) | [![LIVE Diagnostics](assets/screenshots/features/live-diagnostics.png)](assets/screenshots/features/live-diagnostics.png) |
+
+| Virtual Camera and other tools | Sample LIVE Summary |
+| --- | --- |
+| [![Virtual Camera and other tools](assets/screenshots/features/tools.png)](assets/screenshots/features/tools.png) | [![Sample LIVE Summary](assets/screenshots/features/live-summary.png)](assets/screenshots/features/live-summary.png) |
+
+</details>
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |
@@ -138,6 +257,15 @@ Sign in with a QR code, the browser login flow or a supported session import. Ti
 | **Alt + drag a handle** | Crop a source without changing the original file. |
 | **Ctrl+Shift+L** | Unlock a click-through chat window. |
 | **Ctrl+H** | Request a highlight during an eligible LIVE in the public development build. |
+
+<details>
+<summary>See shortcut settings and the highlight command</summary>
+
+| Settings and hotkeys | Mark LIVE Highlight in Tools |
+| --- | --- |
+| [![Settings and hotkeys](assets/screenshots/features/hotkeys.png)](assets/screenshots/features/hotkeys.png) | [![Mark LIVE Highlight in Tools](assets/screenshots/features/tools.png)](assets/screenshots/features/tools.png) |
+
+</details>
 
 ## Preview and performance
 
@@ -151,6 +279,15 @@ Choose a mode under **View** based on what you need to see while playing. Previe
 | Compatibility Preview (public development build) | Limit the editor to 8 FPS when investigating graphics stalls. |
 
 Lite limits preview caches and reduces work for inactive browser overlays. Memory Guard can reduce preview detail when available RAM runs low. For useful comparisons, measure the editor, bridge, browser and media processes together. [Performance measurements](docs/PERFORMANCE.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
+
+<details>
+<summary>Find preview modes in the View menu</summary>
+
+| Preview, Studio Mode, Low Power, Compatibility and Eco Mode |
+| --- |
+| [![Preview, Studio Mode, Low Power, Compatibility and Eco Mode](assets/screenshots/features/view.png)](assets/screenshots/features/view.png) |
+
+</details>
 
 ## Public development features
 
@@ -167,6 +304,29 @@ These changes are in `main` and are newer than the v1.6.4 installer.
 | LIVE Summary | Review Top Viewers and Top Gifters alongside the transcript when data is available. |
 | Session logs | **Help > Open Error Log** opens the current file. **Help > Open Log Folder** shows up to 20 previous logs. After a freeze or restart, select the file covering the incident and remove personal details before sharing. |
 
+<details>
+<summary>See account switching, audio filters, CPU encoding and logs</summary>
+
+| Add or switch accounts while offline | Microphone filters and noise suppression |
+| --- | --- |
+| [![Add or switch accounts while offline](assets/screenshots/features/account.png)](assets/screenshots/features/account.png) | [![Microphone filters and noise suppression](assets/screenshots/features/filters.png)](assets/screenshots/features/filters.png) |
+
+| CPU H.264 option on supported setups | Current log and session history |
+| --- | --- |
+| [![CPU H.264 option on supported setups](assets/screenshots/features/output.png)](assets/screenshots/features/output.png) | [![Current log and session history](assets/screenshots/features/help.png)](assets/screenshots/features/help.png) |
+
+| Browser dimensions and crop | Top viewers, gifters and chat history |
+| --- | --- |
+| [![Browser dimensions and crop](assets/screenshots/features/browser.png)](assets/screenshots/features/browser.png) | [![Top viewers, gifters and chat history](assets/screenshots/features/live-summary.png)](assets/screenshots/features/live-summary.png) |
+
+</details>
+
+**Gift alert presets**
+
+| Comic Pop | Royal Gold | Signal HUD |
+| --- | --- | --- |
+| [![Comic Pop](assets/screenshots/features/comic-gift.png)](assets/screenshots/features/comic-gift.png) | [![Royal Gold](assets/screenshots/features/gold-gift.png)](assets/screenshots/features/gold-gift.png) | [![Signal HUD](assets/screenshots/features/cyber-gift.png)](assets/screenshots/features/cyber-gift.png) |
+
 ## Full v1.6.5 beta preview
 
 The following features are being tested separately. They are **not available by compiling this repository or installing v1.6.4**. The beta has no public GitHub release yet. TikTok controls account eligibility for Dual LIVE, Multi-Guest and Goody Bag.
@@ -180,6 +340,23 @@ The following features are being tested separately. They are **not available by 
 | Mobile Casting fixes | The beta revises USB connection handling and latency settings. Direct phone audio aims to avoid duplicate sound when Desktop Audio is also enabled on supported systems. |
 
 YouTube Double Stream, Multi-Guest and Goody Bag are optional extensions in the full beta. Double Layout is a mode in Scenes. Mobile Casting remains an existing feature.
+
+<details>
+<summary>Preview the full beta controls offline</summary>
+
+| Double Layout and orientation tabs | YouTube output layout and encoder |
+| --- | --- |
+| [![Double Layout and orientation tabs](assets/screenshots/features/dual.png)](assets/screenshots/features/dual.png) | [![YouTube output layout and encoder](assets/screenshots/features/youtube.png)](assets/screenshots/features/youtube.png) |
+
+| Multi-Guest requests before LIVE | Goody Bag before LIVE |
+| --- | --- |
+| [![Multi-Guest requests before LIVE](assets/screenshots/features/guests.png)](assets/screenshots/features/guests.png) | [![Goody Bag before LIVE](assets/screenshots/features/goody.png)](assets/screenshots/features/goody.png) |
+
+| USB casting and latency controls | Phone audio routing and monitoring |
+| --- | --- |
+| [![USB casting and latency controls](assets/screenshots/features/usb.png)](assets/screenshots/features/usb.png) | [![Phone audio routing and monitoring](assets/screenshots/features/phone.png)](assets/screenshots/features/phone.png) |
+
+</details>
 
 ## Build from source
 
