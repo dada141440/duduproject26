@@ -9,8 +9,6 @@ use image::imageops::FilterType;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use studio_core::bridge_client::{DEFAULT_TIKTOK_BASE_DIRS, resolve_tiktok_install_dir};
-
 mod composer;
 mod media;
 mod pool;
@@ -20,10 +18,6 @@ pub use pool::{clear_frame_buffers, recycle_frame_buffer, take_frame_buffer};
 const MAX_ICO_BYTES: u64 = 4 * 1024 * 1024;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
-#[cfg(test)]
-use composer::{
-    FRAME_DIGEST_IV, compute_image_alpha_bounds, compute_preview_dimensions, mix_frame_digest,
-};
 pub use composer::{PreviewImageCache, compose_local_obs_preview, preview_frame_fingerprint};
 #[cfg(any(test, target_os = "windows"))]
 use composer::{
@@ -31,21 +25,36 @@ use composer::{
     rects_overlap_meaningfully,
 };
 #[cfg(test)]
+use composer::{compute_image_alpha_bounds, compute_preview_dimensions};
+#[cfg(test)]
 use media::decode_ico_best_rgba;
 pub use media::{
-    OfficialBrandIcon, decode_avatar_bytes_to_color_image, decode_image_bytes_to_color_image,
-    load_image_file_to_color_image, load_official_tiktok_icon, play_live_alert_sound,
+    BrandIcon, decode_avatar_bytes_to_color_image, decode_image_bytes_to_color_image,
+    load_app_brand_icon, load_image_file_to_color_image, play_live_alert_sound,
 };
 #[cfg(target_os = "windows")]
 use win32::win32_gdi;
 pub use win32::{
-    OwnedWin32WindowIcons, WinMultimediaTimerGuard, apply_window_click_through_titled,
-    apply_window_topmost_titled, apply_window_transparency_titled, attach_parent_console_if_needed,
-    augment_catalog_with_win32_windows, detach_window_owner_titled,
+    OwnedWin32WindowIcons, WinMultimediaTimerGuard, apply_window_topmost_titled,
+    apply_window_transparency_titled, attach_parent_console_if_needed,
+    augment_catalog_with_win32_windows, cursor_screen_position, detach_window_owner_titled,
     disable_current_process_eco_qos, enable_per_monitor_dpi_awareness,
-    focus_existing_window_titled, foreground_fullscreen_other_process, is_global_ctrl_shift_l_down,
+    focus_existing_window_titled, foreground_fullscreen_other_process,
     optimize_media_child_processes, set_current_thread_below_normal, trim_process_working_set,
+    window_client_screen_bounds,
 };
+
+pub(crate) fn desktop_display_bounds() -> Vec<(String, (i32, i32, i32, i32))> {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::desktop_displays()
+            .into_iter()
+            .map(|display| (display.id, display.bounds))
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    Vec::new()
+}
 
 /// Fresh HWNDs for bridge resolution, never written back to the saved source.
 pub(crate) fn capture_windows() -> Vec<serde_json::Value> {
@@ -560,31 +569,13 @@ mod tests {
         assert_ne!(preview_frame_fingerprint(&a), preview_frame_fingerprint(&b));
         let c = ColorImage::new([320, 181], Color32::from_rgb(12, 34, 56));
         assert_ne!(preview_frame_fingerprint(&b), preview_frame_fingerprint(&c));
-        assert_eq!(FRAME_DIGEST_IV, studio_core::PIPE_TAG_IV);
-        assert_eq!(
-            mix_frame_digest(1920, 1080, 0x89ab_cdef),
-            0xc9ff_b981_f00e_b191
-        );
-        assert_eq!(
-            mix_frame_digest(1280, 720, 0x0000_0000),
-            0xc58d_8f1d_9ec2_84f8
-        );
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
-    fn loads_real_official_tiktok_icon_when_installed() {
-        if let Ok(install_dir) = resolve_tiktok_install_dir() {
-            let default_ico = install_dir
-                .join("resources")
-                .join("app")
-                .join("assets")
-                .join("icon.ico");
-            if default_ico.is_file() {
-                let icon = load_official_tiktok_icon(Path::new(".")).expect("load official icon");
-                assert_eq!((icon.width, icon.height), (256, 256));
-                assert_eq!(icon.rgba.len(), 256 * 256 * 4);
-            }
-        }
+    fn loads_the_bundled_app_brand_icon() {
+        let project_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let icon = load_app_brand_icon(&project_root).expect("load app brand icon");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
     }
 }

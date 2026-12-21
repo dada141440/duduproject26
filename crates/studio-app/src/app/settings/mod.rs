@@ -56,7 +56,7 @@ fn mobile_connection_mode(
                 "Download Bonjour from Apple",
                 "https://support.apple.com/kb/DL999",
             );
-            "AirPlay discovery is unavailable. Install Bonjour and restart Studio Lite, or select iOS Wired."
+            "AirPlay discovery is unavailable. Install Bonjour and restart TikTok Rust Lite, or select iOS Wired."
         }
         1 => {
             "Keep this source visible in the active scene. On the same local network, open Control Center > Screen Mirroring and select the receiver below. Avoid guest Wi-Fi."
@@ -242,7 +242,7 @@ impl StudioLiteApp {
                 if self.obs_import_collections.is_empty() {
                     ui.label(
                         RichText::new(
-                            "No local OBS Studio or Streamlabs Desktop collections detected. Use Browse to pick a .json scene collection, Streamlabs .overlay package, or Studio Lite profile.",
+                            "No local OBS Studio or Streamlabs Desktop collections detected. Use Browse to pick a .json scene collection, Streamlabs .overlay package, or TikTok Rust Lite profile.",
                         )
                         .color(TEXT_MUTED)
                         .size(11.5),
@@ -267,7 +267,7 @@ impl StudioLiteApp {
 
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Studio Lite / OBS (.json) or Streamlabs (.overlay)")
+                    RichText::new("TikTok Rust Lite / OBS (.json) or Streamlabs (.overlay)")
                         .color(TEXT_SECONDARY)
                         .size(11.5),
                 );
@@ -312,7 +312,7 @@ impl StudioLiteApp {
                     );
                 }
 
-                ui.small("Supports Studio Lite (.ttls bundle / .json), OBS Studio (.json), and Streamlabs (.json / .overlay). Dual-orientation Lite exports restore both layouts automatically.");
+                ui.small("Supports TikTok Rust Lite (.ttls bundle / .json), OBS Studio (.json), and Streamlabs (.json / .overlay). Dual-orientation exports restore both layouts automatically.");
                 let can_import = !self.obs_import_selected_path.trim().is_empty()
                     && Path::new(self.obs_import_selected_path.trim()).is_file();
                 modal_footer_sep(ui, inner_w);

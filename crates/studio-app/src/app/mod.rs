@@ -2,29 +2,28 @@ use crate::obs_icons::{
     ICON_IDLE, ObsIcon, icon_button, icon_label_button, paint_icon, segmented_icon_tab,
 };
 use crate::obs_model::{
-    AudioCandidate, AudioChannelKind, AudioDspMode, AudioFilterClipboard, AudioFilterConfig,
-    AudioFilterKind, AudioMixerLayout, BoostCard, BrowserContentBounds, CanvasZoomMode,
-    DEFAULT_AUDIO_DEVICE_ID, DEFAULT_MIC_ANS_OPTION, DragHandle, FeedCssPreset, GameTag,
-    HardwareCatalog, HotkeyAction, HotkeyBinding, HotkeyMap, LayerKind, LinkHealth, LiveFeedFilter,
-    LiveFeedItem, LiveFeedKind, LiveFeedState, NoiseSuppressionMethod, ObsAudioChannel,
-    ObsCollectionFile, ObsLayer, ObsProfile, ObsScene, RuntimeCadence, RuntimePowerInput,
-    SceneExportFormat, SceneExportOptions, SceneExportSummary, SceneTransitionKind, SnapGuides,
-    SourceCandidate, SourceTreeDrop, SourceTreeRow, StreamSyncAction, StreamSyncMonitor,
-    SyncedLayerInfo, TransitionComposite, TransitionLayerDraw, UndoHistory, VisualFilterConfig,
-    VisualFilterKind, app_target_from_audio_payload, app_target_from_source_payload,
-    apply_browser_auto_fit_bounds, apply_drag_step, apply_runtime_layer_resize,
-    apply_source_tree_drop, apply_synced_layer_sizes, boost_use_blocker, browser_auto_fit_enabled,
-    browser_frame_latest_path, build_create_room_params, can_move_layer_down, can_move_layer_up,
-    canvas_to_screen_rect, compile_feed_theme_css, compute_runtime_cadence,
-    compute_transition_composite, compute_zoomed_stage_rect, decode_base64_bytes,
-    default_browser_source_dimensions, default_initial_audio_channels, detect_alert_sound_kind,
-    discover_obs_scene_collections, duplicate_layer, effective_preview_target_size,
-    egui_key_to_token, filter_game_tags, flatten_scene_layers, format_boost_duration,
-    format_boost_expiry, format_compact_count, go_live_blocker, handle_positions, hit_test_handles,
-    is_live_stream_genuinely_stressed, layer_display_name, linear_gain_to_db_label,
-    linear_peak_to_db, link_health, match_game_tag, migrate_audio_defaults,
-    monitor_device_looks_virtual, move_item, move_layer_down, move_layer_up, next_audio_filter_id,
-    next_unique_audio_filter_name, normalize_group_layer_positions, nudge_layer, parse_boost_cards,
+    AudioCandidate, AudioChannelKind, AudioFilterClipboard, AudioMixerLayout, BoostCard,
+    BrowserContentBounds, CanvasZoomMode, DEFAULT_AUDIO_DEVICE_ID, DEFAULT_MIC_ANS_OPTION,
+    DragHandle, FeedCssPreset, GameTag, HardwareCatalog, HotkeyAction, HotkeyBinding, HotkeyMap,
+    LayerKind, LinkHealth, LiveFeedFilter, LiveFeedItem, LiveFeedKind, LiveFeedState,
+    MAX_TEXT_SCROLL_SPEED, MIN_TEXT_SCROLL_SPEED, ObsAudioChannel, ObsCollectionFile, ObsLayer,
+    ObsProfile, ObsScene, RuntimeCadence, RuntimePowerInput, SceneExportFormat, SceneExportOptions,
+    SceneExportSummary, SceneTransitionKind, SnapGuides, SourceCandidate, SourceTreeDrop,
+    SourceTreeRow, StreamSyncAction, StreamSyncMonitor, SyncedLayerInfo, TextMotion,
+    TransitionComposite, TransitionLayerDraw, UndoHistory, VisualFilterConfig, VisualFilterKind,
+    app_target_from_audio_payload, app_target_from_source_payload, apply_browser_auto_fit_bounds,
+    apply_drag_step, apply_runtime_layer_resize, apply_source_tree_drop, apply_synced_layer_sizes,
+    boost_use_blocker, browser_auto_fit_enabled, browser_frame_latest_path,
+    build_create_room_params, can_move_layer_down, can_move_layer_up, canvas_to_screen_rect,
+    compile_feed_theme_css, compute_runtime_cadence, compute_transition_composite,
+    compute_zoomed_stage_rect, decode_base64_bytes, default_browser_source_dimensions,
+    default_initial_audio_channels, detect_alert_sound_kind, discover_obs_scene_collections,
+    duplicate_layer, effective_preview_target_size, egui_key_to_token, filter_game_tags,
+    flatten_scene_layers, format_boost_duration, format_boost_expiry, format_compact_count,
+    go_live_blocker, handle_positions, hit_test_handles, is_live_stream_genuinely_stressed,
+    layer_display_name, linear_gain_to_db_label, link_health, match_game_tag,
+    migrate_audio_defaults, monitor_device_looks_virtual, move_item, move_layer_down,
+    move_layer_up, normalize_group_layer_positions, nudge_layer, parse_boost_cards,
     parse_game_tags, parse_hardware_catalog, parse_json_i64, parse_json_id,
     parse_scene_collection_with_assets, parse_synced_layers,
     reset_layer_crop_preserving_visual_position, resolve_audio_channel_device_label,
@@ -37,17 +36,17 @@ use crate::obs_widgets::{
 };
 use crate::source_render::{
     ALERT_BOX_DEFAULT_H, ALERT_BOX_DEFAULT_W, AlertCardSpec, AlertKind, TextRenderSpec,
-    render_alert_box_png, render_color_source_png, render_text_gdi_png,
+    render_alert_box_png, render_color_source_png, render_text_source,
     render_transparent_alert_png,
 };
 use crate::win_preview::{
-    OfficialBrandIcon, OwnedWin32WindowIcons, PreviewImageCache, WinMultimediaTimerGuard,
+    BrandIcon, OwnedWin32WindowIcons, PreviewImageCache, WinMultimediaTimerGuard,
     apply_window_transparency_titled, augment_catalog_with_win32_windows,
     compose_local_obs_preview, decode_avatar_bytes_to_color_image,
-    decode_image_bytes_to_color_image, disable_current_process_eco_qos,
-    load_image_file_to_color_image, load_official_tiktok_icon, optimize_media_child_processes,
-    play_live_alert_sound, preview_frame_fingerprint, recycle_frame_buffer,
-    set_current_thread_below_normal, trim_process_working_set,
+    decode_image_bytes_to_color_image, disable_current_process_eco_qos, load_app_brand_icon,
+    load_image_file_to_color_image, optimize_media_child_processes, play_live_alert_sound,
+    preview_frame_fingerprint, recycle_frame_buffer, set_current_thread_below_normal,
+    trim_process_working_set,
 };
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Id, Layout, Margin, Pos2, Rect,
@@ -83,7 +82,6 @@ use studio_core::session_import::{
     copy_original_session_storage, default_original_tiktok_appdata, resolve_userdata_dir,
 };
 
-mod accounts;
 mod diagnostics;
 mod docks;
 mod host_notices;
@@ -98,7 +96,6 @@ use downloads::ExtensionHub;
 mod settings;
 mod state;
 mod studio_mode;
-mod ui_kit;
 mod wishes;
 use crate::obs_model::ViewerWish;
 use wishes::{WishEditor, WishSession};
@@ -146,8 +143,6 @@ pub(crate) use state::{
 
 impl eframe::App for StudioLiteApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        use studio_core::diagnostic_log::{Phase, ui_phase};
-        ui_phase(Phase::Input);
         if !self.win32_icons_applied
             && let Some(icons) = &self.win32_window_icons
         {
@@ -179,7 +174,6 @@ impl eframe::App for StudioLiteApp {
             }
         }
 
-        ui_phase(Phase::Workers);
         self.drain_worker_messages(ctx);
         if self.busy_label.as_deref() == Some("Reconnecting streaming engine...")
             && (self.bridge.is_some() || self.error_banner.is_some())
@@ -197,7 +191,6 @@ impl eframe::App for StudioLiteApp {
                 self.error_banner = Some(reason);
             }
         }
-        ui_phase(Phase::Widgets);
         self.tick_alert_box_layers();
         self.tick_wishes();
         self.poll_qr_if_needed();
@@ -206,50 +199,12 @@ impl eframe::App for StudioLiteApp {
             let vp = i.viewport();
             (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
         });
-        let live_feed_popped_out = self.live_feed_popped_out && self.profile.show_live_feed;
-        let popout_focused = live_feed_popped_out
-            && ctx.input_for(
-                egui::ViewportId::from_hash_of("tiktok_live_feed_popout_v1"),
-                |i| i.viewport().focused.unwrap_or(false),
-            );
-        let any_studio_focused = focused || popout_focused;
-        self.sync_highlight_key(minimized || !any_studio_focused);
-        #[cfg(windows)]
-        let camera_active = self.virtual_camera.is_some();
-        #[cfg(not(windows))]
-        let camera_active = false;
-        let can_idle = !self.is_live
-            && !self.is_recording
-            && !camera_active
-            && self.busy_label.is_none()
-            && self.live_stop_flag.is_none()
-            && self.active_drag.is_none()
-            && self.active_transition.is_none();
-        let idle = if can_idle {
-            match self.idle_probe {
-                Some((at, asleep))
-                    if at.elapsed() < Duration::from_secs(1)
-                        && !(asleep && ctx.input(|i| !i.events.is_empty())) =>
-                {
-                    asleep
-                }
-                _ => {
-                    let asleep = memory_guard::desktop_idle();
-                    self.idle_probe = Some((Instant::now(), asleep));
-                    asleep
-                }
-            }
-        } else {
-            self.idle_probe = None;
-            false
-        };
-        memory_guard::ui_tick(idle && self.profile.preview_enabled);
-        if (minimized || !any_studio_focused || idle) && !self.is_live && !self.is_recording {
+        if minimized && !self.is_live && !self.is_recording {
             self._win_timer_guard = None;
         } else if self._win_timer_guard.is_none() {
             self._win_timer_guard = Some(WinMultimediaTimerGuard::acquire_1ms());
         }
-        let fullscreen_game_foreground = if !any_studio_focused && !minimized {
+        let fullscreen_game_foreground = if !focused && !minimized {
             match self.last_fullscreen_probe {
                 Some((at, cached)) if at.elapsed() < Duration::from_millis(500) => cached,
                 _ => {
@@ -268,16 +223,10 @@ impl eframe::App for StudioLiteApp {
                     .layers
                     .iter()
                     .any(|l| l.visible));
-        let busy_or_polling = self.qr_token.is_some()
-            || self.busy_label.is_some()
-            || self.live_chat_sending
-            || self.boost_cards_inflight.load(Ordering::SeqCst)
-            || self.boost_consume_inflight.load(Ordering::SeqCst)
-            || self.engine_check_inflight
-            || self.engine_download_inflight;
-        let mut effective_cadence = compute_runtime_cadence(RuntimePowerInput {
+        let live_feed_popped_out = self.live_feed_popped_out && self.profile.show_live_feed;
+        let mut cadence = compute_runtime_cadence(RuntimePowerInput {
             minimized,
-            focused: any_studio_focused,
+            focused,
             low_power_preview: self.profile.low_power_preview,
             live_feed_popped_out,
             portrait: self.profile.height > self.profile.width,
@@ -290,55 +239,35 @@ impl eframe::App for StudioLiteApp {
             is_recording: self.is_recording,
             eco_mode: self.profile.eco_mode,
             fullscreen_game_foreground,
-            busy_or_polling,
+            busy_or_polling: self.qr_token.is_some()
+                || self.busy_label.is_some()
+                || self.live_chat_sending
+                || self.boost_cards_inflight.load(Ordering::SeqCst)
+                || self.boost_consume_inflight.load(Ordering::SeqCst)
+                || self.engine_check_inflight
+                || self.engine_download_inflight,
         });
-        if self.is_live && self.active_drag.is_none() {
-            effective_cadence.limit_preview_cpu(self.telemetry_cpu_pct, any_studio_focused);
-        }
-        let preview_textures_ready = !has_visible_layers
-            || (self.preview_texture.is_some()
-                && (!self.studio_mode || self.program_preview_texture.is_some()));
-        if !self.is_live
-            && !self.is_recording
-            && self.active_drag.is_none()
-            && self.active_transition.is_none()
-            && !self.scene_dirty
-            && !self.sync_inflight.load(Ordering::SeqCst)
-            && self.preview_frames_after_sync >= 2
-            && preview_textures_ready
-            && !self.has_dynamic_preview_layers()
-        {
-            effective_cadence.preview_interval_ms = None;
-            effective_cadence.allow_mediasdk_snapshot = false;
-            let peaks_floor = if any_studio_focused { 200 } else { 500 };
-            if let Some(peaks_ms) = &mut effective_cadence.peaks_interval_ms {
-                *peaks_ms = (*peaks_ms).max(peaks_floor);
-            }
-            let mut repaint_ms: Option<u64> = None;
-            for candidate in [
-                effective_cadence.peaks_interval_ms,
-                if live_feed_popped_out {
-                    Some(150)
-                } else {
-                    None
-                },
-                if busy_or_polling { Some(150) } else { None },
-            ]
+        let capture_source_visible = [self.profile.active_scene_idx, self.program_scene_idx_safe()]
             .into_iter()
-            .flatten()
-            {
-                repaint_ms = Some(repaint_ms.map_or(candidate, |cur| cur.min(candidate)));
-            }
-            effective_cadence.repaint_interval_ms = repaint_ms;
-        }
-        if idle && self.profile.preview_enabled {
-            effective_cadence.preview_interval_ms = None;
-            effective_cadence.allow_mediasdk_snapshot = false;
-            effective_cadence.drop_preview_buffers = true;
-            effective_cadence.peaks_interval_ms = None;
-            effective_cadence.repaint_interval_ms = Some(if busy_or_polling { 150 } else { 1000 });
-        }
-        self.preview_paused_by_eco = effective_cadence.preview_paused_by_eco;
+            .filter_map(|idx| self.profile.scenes.get(idx))
+            .flat_map(|scene| &scene.layers)
+            .any(|layer| {
+                layer.visible
+                    && matches!(
+                        layer.kind,
+                        LayerKind::Monitor
+                            | LayerKind::Window
+                            | LayerKind::Game
+                            | LayerKind::Camera
+                    )
+            });
+        crate::obs_model::limit_capture_preview_load(
+            &mut cadence,
+            capture_source_visible,
+            self.preview_worker.memory_constrained()
+                || (self.is_live && Instant::now() < self.preview_load_until),
+        );
+        self.preview_paused_by_eco = cadence.preview_paused_by_eco;
 
         // Only the editor needs browser hit-test readbacks. The native capture
         // and encoder clocks are independent of this hint.
@@ -359,12 +288,12 @@ impl eframe::App for StudioLiteApp {
                     }
                 }
             }
-            let interval = if effective_cadence.preview_interval_ms.is_none()
+            let interval = if cadence.preview_interval_ms.is_none()
                 || !has_visible_browser
-                || (!any_studio_focused && !has_auto_fit_browser)
+                || (!focused && !has_auto_fit_browser)
             {
                 0_u64
-            } else if !any_studio_focused {
+            } else if !focused {
                 1000
             } else if self.profile.low_power_preview && (self.is_live || self.is_recording) {
                 500
@@ -380,7 +309,7 @@ impl eframe::App for StudioLiteApp {
                 thread::spawn(move || {
                     let _ = client.call(
                         "mediasdk.setEditorSampling",
-                        json!({"interval":interval, "seq":seq, "autoFitOnly": !any_studio_focused}),
+                        json!({"interval":interval, "seq":seq}),
                         Duration::from_secs(5),
                     );
                 });
@@ -389,7 +318,7 @@ impl eframe::App for StudioLiteApp {
             self.editor_sampling = None;
         }
 
-        if effective_cadence.drop_preview_buffers {
+        if cadence.drop_preview_buffers {
             self.preview_texture = None;
             self.program_preview_texture = None;
             self.active_transition = None;
@@ -397,7 +326,6 @@ impl eframe::App for StudioLiteApp {
                 // Dropped textures must be uploaded again even if the scene is static.
                 self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
                 self.program_scene_gen = self.program_scene_gen.wrapping_add(1);
-                self.preview_frames_after_sync = 0;
                 self.preview_worker.release_idle_cache();
                 self.preview_buffers_trimmed = true;
             }
@@ -405,63 +333,31 @@ impl eframe::App for StudioLiteApp {
             self.preview_buffers_trimmed = false;
         }
 
-        ui_phase(Phase::Preview);
-        self.tick_live_preview_and_audio_meters(ctx, effective_cadence);
-        if effective_cadence.preview_interval_ms.is_none() {
+        self.tick_live_preview_and_audio_meters(ctx, cadence);
+        if cadence.preview_interval_ms.is_none() {
             studio_mode::release_upload_frames();
         }
         self.handle_shortcuts(ctx);
 
-        if let Some(ms) = effective_cadence.repaint_interval_ms {
-            let repaint_ms = if self.preview_worker.surface_steady_active()
-                && self.active_drag.is_none()
-                && self.active_transition.is_none()
-                && effective_cadence.preview_interval_ms.is_some()
-            {
-                // On the shared-surface fast path, ttl-preview-worker owns frame pacing and
-                // wakes the UI via request_repaint() only when a new frame is published.
-                // Keep a bounded timer for audio meters, pop-out chat, and worker refresh.
-                let mut non_preview = 250_u64;
-                for candidate in [
-                    effective_cadence.peaks_interval_ms,
-                    live_feed_popped_out.then_some(150),
-                    busy_or_polling.then_some(150),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    non_preview = non_preview.min(candidate);
-                }
-                non_preview.max(ms)
-            } else {
-                ms
-            };
-            ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+        if let Some(ms) = cadence.repaint_interval_ms {
+            ctx.request_repaint_after(Duration::from_millis(ms));
         }
         if minimized {
             // Keep a popped-out Live Feed window alive and interactive while the main stage sleeps;
             // omitting `show_viewport_immediate` would cause eframe to destroy the secondary viewport.
             if self.live_feed_popped_out && self.profile.show_live_feed {
-                ui_phase(Phase::Feed);
                 self.ui_live_feed_dock(ctx);
             }
             // Do not recalculate a tiny physical stage or animate the hidden UI.
             // Windows sends a viewport event on restore, even without focus.
-            ui_phase(Phase::History);
             self.history_tick(ctx);
-            ui_phase(Phase::Waiting);
             return;
         }
 
-        ui_phase(Phase::Docks);
         self.ui_menu_bar(ctx);
         self.ui_bottom_status_bar(ctx);
-        self.ui_obs_docks(ctx);
-        ui_phase(Phase::Feed);
+        self.ui_dock_workspace(ctx);
         self.ui_live_feed_dock(ctx);
-        ui_phase(Phase::Canvas);
-        self.ui_central_obs_stage(ctx);
-        ui_phase(Phase::Dialogs);
         self.ui_modals(ctx);
         if let Some((punish_id, url)) = self.host_notices.take_appeal_request() {
             const APPEAL_FALLBACK_URL: &str = "https://livecenter.tiktok.com/";
@@ -485,7 +381,6 @@ impl eframe::App for StudioLiteApp {
             }
         }
         paint_keyboard_focus_ring(ctx);
-        ui_phase(Phase::History);
         self.history_tick(ctx);
         if Instant::now() < self.history_hold_until {
             ctx.request_repaint_after(Duration::from_millis(650));
@@ -516,18 +411,16 @@ impl eframe::App for StudioLiteApp {
         } else if self.auto_screenshot_path.is_some() {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
-        ui_phase(Phase::Waiting);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_profile_save();
-        studio_core::diagnostic_log::ui_phase(studio_core::diagnostic_log::Phase::Shutdown);
         self.shutdown_outputs_and_bridge();
         if self.hub.restart
             && let Err(err) =
                 std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn())
         {
-            eprintln!("Restart failed: {err}. Reopen Studio Lite manually.");
+            eprintln!("Restart failed: {err}. Reopen TikTok Rust Lite manually.");
         }
     }
 }

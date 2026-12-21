@@ -467,7 +467,11 @@ test('a failed portrait switch releases the portrait canvas, never the outgoing 
     initMediaSdk: record('init'), elevateMediaProcessPriorities: record('priority'),
     ensureCanvasReady: record('canvas'), ensureHeadlessSharedTextureSurface: record('surface'),
     shouldUseMediaSdkSceneTransition: () => true, flushAllDeferredTransitionScenes: record('flush'),
-    ensureCanvasTransitionFilter: record('transition'), applyLayoutCanvasViewport: record('viewport'),
+    ensureCanvasTransitionFilter: async (...args) => {
+      calls.push(['transition', ...args]);
+      return 'transition-filter';
+    },
+    applyLayoutCanvasViewport: record('viewport'),
     cleanupDeferredTransitionScene: record('dispose'),
   });
   await assert.rejects(handlers['mediasdk.syncObsScene']({

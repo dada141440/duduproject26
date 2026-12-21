@@ -5,6 +5,10 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+pub const DEFAULT_ZOOM_FOLLOW_SCALE: f32 = 2.0;
+pub const MIN_ZOOM_FOLLOW_SCALE: f32 = 1.0;
+pub const MAX_ZOOM_FOLLOW_SCALE: f32 = 4.0;
+
 /// Sanitizes a Browser Source layer ID for frame filenames (`browser_<safe_id>_*.png`).
 /// Must stay in lockstep with `sanitizeBrowserLayerId` in `bridge/app/protocol_core.js`
 /// (tested with identical vectors on both sides).
@@ -341,6 +345,51 @@ impl LayerKind {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TextMotion {
+    #[default]
+    Static,
+    ScrollLeft,
+    ScrollRight,
+    Fade,
+    Pulse,
+    Blink,
+    Bounce,
+}
+
+pub const DEFAULT_TEXT_SCROLL_SPEED: f32 = 100.0;
+pub const MIN_TEXT_SCROLL_SPEED: f32 = 20.0;
+pub const MAX_TEXT_SCROLL_SPEED: f32 = 300.0;
+
+fn default_text_scroll_speed() -> f32 {
+    DEFAULT_TEXT_SCROLL_SPEED
+}
+
+impl TextMotion {
+    pub const ALL: [Self; 7] = [
+        Self::Static,
+        Self::ScrollLeft,
+        Self::ScrollRight,
+        Self::Fade,
+        Self::Pulse,
+        Self::Blink,
+        Self::Bounce,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Static",
+            Self::ScrollLeft => "Scroll left",
+            Self::ScrollRight => "Scroll right",
+            Self::Fade => "Fade",
+            Self::Pulse => "Pulse",
+            Self::Blink => "Blink",
+            Self::Bounce => "Bounce",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VisualFilterKind {
     ChromaKey,
@@ -546,6 +595,10 @@ pub struct ObsLayer {
     #[serde(default = "default_text_outline_color")]
     pub text_outline_color: [u8; 4],
     #[serde(default)]
+    pub text_motion: TextMotion,
+    #[serde(default = "default_text_scroll_speed")]
+    pub text_scroll_speed: f32,
+    #[serde(default)]
     pub media_path: String,
     #[serde(default = "default_true")]
     pub media_loop: bool,
@@ -628,6 +681,8 @@ impl Default for ObsLayer {
             text_bg_color: [0, 0, 0, 0],
             text_outline: true,
             text_outline_color: default_text_outline_color(),
+            text_motion: TextMotion::default(),
+            text_scroll_speed: default_text_scroll_speed(),
             media_path: String::new(),
             media_loop: true,
             media_hard_decode: true,
@@ -647,6 +702,54 @@ impl Default for ObsLayer {
             alert_preview_always: false,
         }
     }
+}
+
+pub fn zoom_follow_crop(
+    layer: &ObsLayer,
+    focus_x: f32,
+    focus_y: f32,
+    zoom_factor: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    if !matches!(
+        layer.kind,
+        LayerKind::Monitor | LayerKind::Window | LayerKind::Game
+    ) || !focus_x.is_finite()
+        || !focus_y.is_finite()
+        || !zoom_factor.is_finite()
+    {
+        return None;
+    }
+
+    let source_w = layer.source_width;
+    let source_h = layer.source_height;
+    if !source_w.is_finite() || !source_h.is_finite() || source_w <= 1.0 || source_h <= 1.0 {
+        return None;
+    }
+
+    let left = layer.crop_left.clamp(0.0, source_w - 1.0);
+    let top = layer.crop_top.clamp(0.0, source_h - 1.0);
+    let right = layer
+        .crop_right
+        .clamp(0.0, (source_w - left - 1.0).max(0.0));
+    let bottom = layer
+        .crop_bottom
+        .clamp(0.0, (source_h - top - 1.0).max(0.0));
+    let visible_w = source_w - left - right;
+    let visible_h = source_h - top - bottom;
+    let zoom_factor = zoom_factor.clamp(MIN_ZOOM_FOLLOW_SCALE, MAX_ZOOM_FOLLOW_SCALE);
+    let zoom_w = (visible_w / zoom_factor).max(1.0);
+    let zoom_h = (visible_h / zoom_factor).max(1.0);
+    let focus_x = focus_x.clamp(left, source_w - right);
+    let focus_y = focus_y.clamp(top, source_h - bottom);
+    let zoom_left = (focus_x - zoom_w / 2.0).clamp(left, source_w - right - zoom_w);
+    let zoom_top = (focus_y - zoom_h / 2.0).clamp(top, source_h - bottom - zoom_h);
+
+    Some((
+        zoom_left,
+        zoom_top,
+        source_w - zoom_left - zoom_w,
+        source_h - zoom_top - zoom_h,
+    ))
 }
 
 /// Relative aspect-ratio tolerance within which `Fill` and new-Game auto-fill cover the full
@@ -677,6 +780,48 @@ fn is_symmetric_full_canvas_fill_crop(layer: &ObsLayer, canvas_w: f32, canvas_h:
 }
 
 impl ObsLayer {
+    pub fn zoom_follow_enabled(&self) -> bool {
+        self.payload["zoomFollow"].as_bool().unwrap_or(false)
+    }
+
+    pub fn zoom_follow_scale(&self) -> f32 {
+        self.payload["zoomFollowScale"]
+            .as_f64()
+            .map(|scale| (scale as f32).clamp(MIN_ZOOM_FOLLOW_SCALE, MAX_ZOOM_FOLLOW_SCALE))
+            .filter(|scale| scale.is_finite())
+            .unwrap_or(DEFAULT_ZOOM_FOLLOW_SCALE)
+    }
+
+    pub fn set_zoom_follow_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if !self.payload.is_object() {
+                self.payload = json!({});
+            }
+            self.payload["zoomFollow"] = json!(true);
+        } else if let Some(payload) = self.payload.as_object_mut() {
+            payload.remove("zoomFollow");
+        }
+    }
+
+    pub fn set_zoom_follow_scale(&mut self, scale: f32) {
+        let scale_tenths = if scale.is_finite() {
+            (scale.clamp(MIN_ZOOM_FOLLOW_SCALE, MAX_ZOOM_FOLLOW_SCALE) * 10.0).round() as u8
+        } else {
+            (DEFAULT_ZOOM_FOLLOW_SCALE * 10.0) as u8
+        };
+        let scale = f64::from(scale_tenths) / 10.0;
+        if (scale - f64::from(DEFAULT_ZOOM_FOLLOW_SCALE)).abs() < 0.05 {
+            if let Some(payload) = self.payload.as_object_mut() {
+                payload.remove("zoomFollowScale");
+            }
+        } else {
+            if !self.payload.is_object() {
+                self.payload = json!({});
+            }
+            self.payload["zoomFollowScale"] = json!(scale);
+        }
+    }
+
     pub fn to_bridge_json(&self) -> Value {
         let filters: Vec<Value> = self
             .filters
@@ -695,14 +840,33 @@ impl ObsLayer {
         } else {
             self.image_path.clone()
         };
+        let animated_text = self.kind == LayerKind::Text && self.text_motion != TextMotion::Static;
+        let bridge_kind = if animated_text {
+            "media"
+        } else {
+            self.kind.bridge_key()
+        };
+        let bridge_media_path = if animated_text {
+            active_image.clone()
+        } else {
+            self.media_path.clone()
+        };
+        let mut payload = self.payload.clone();
+        if let Some(payload) = payload.as_object_mut() {
+            payload.remove("zoomFollow");
+            payload.remove("zoomFollowScale");
+        }
         json!({
             "id": self.id,
             "name": self.name,
-            "kind": self.kind.bridge_key(),
+            "kind": bridge_kind,
             "sourceKey": self.source_key,
-            "payload": self.payload,
+            "payload": payload,
+            "zoomFollow": self.zoom_follow_enabled(),
+            "zoomFollowScale": f64::from((self.zoom_follow_scale() * 10.0).round() as u8) / 10.0,
             "imagePath": active_image,
-            "mediaPath": self.media_path,
+            "mediaPath": bridge_media_path,
+            "animatedText": animated_text,
             "mediaLoop": self.media_loop,
             "mediaHardDecode": self.media_hard_decode,
             "mediaRestartOnActive": self.media_restart_on_active,
@@ -2073,10 +2237,15 @@ pub fn apply_runtime_layer_resize(
         && (layer.height - ch).abs() <= 0.5
         && ((old_src_aspect - canvas_aspect).abs() / canvas_aspect) > 0.005;
     let was_fill = was_cropped_fill || was_uncropped_fill;
+    // A centered custom box can span one canvas edge without being an auto-fit transform.
+    let old_fit_scale = (cw / layer.source_width.max(16.0)).min(ch / layer.source_height.max(16.0));
+    let old_fit_width = (layer.source_width.max(16.0) * old_fit_scale).round();
+    let old_fit_height = (layer.source_height.max(16.0) * old_fit_scale).round();
     let was_fit = !has_crop
+        && (layer.width - old_fit_width).abs() <= 3.0
+        && (layer.height - old_fit_height).abs() <= 3.0
         && (((cw - layer.width) * 0.5 - layer.x).abs() <= 3.0)
-        && (((ch - layer.height) * 0.5 - layer.y).abs() <= 3.0)
-        && ((layer.width - cw).abs() <= 3.0 || (layer.height - ch).abs() <= 3.0);
+        && (((ch - layer.height) * 0.5 - layer.y).abs() <= 3.0);
 
     let prev_geom = (
         layer.x,
@@ -2142,6 +2311,118 @@ pub fn apply_runtime_layer_resize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_follow_crop_tracks_focus_and_stays_inside_existing_crop() {
+        let mut layer = ObsLayer {
+            kind: LayerKind::Monitor,
+            source_width: 1920.0,
+            source_height: 1080.0,
+            crop_left: 100.0,
+            crop_top: 40.0,
+            crop_right: 120.0,
+            crop_bottom: 60.0,
+            ..ObsLayer::default()
+        };
+        assert_eq!(
+            zoom_follow_crop(&layer, 500.0, 300.0, 2.0),
+            Some((100.0, 55.0, 970.0, 535.0))
+        );
+        assert_eq!(
+            zoom_follow_crop(&layer, 1800.0, 1000.0, 2.0),
+            Some((950.0, 530.0, 120.0, 60.0))
+        );
+        assert_eq!(
+            zoom_follow_crop(&layer, 500.0, 300.0, 4.0),
+            Some((287.5, 177.5, 1207.5, 657.5))
+        );
+        assert_eq!(
+            zoom_follow_crop(&layer, 500.0, 300.0, 1.0),
+            Some((100.0, 40.0, 120.0, 60.0))
+        );
+        layer.kind = LayerKind::Camera;
+        assert_eq!(zoom_follow_crop(&layer, 500.0, 300.0, 2.0), None);
+    }
+
+    #[test]
+    fn zoom_follow_flag_is_saved_but_not_forwarded_as_source_payload() {
+        let mut layer = ObsLayer {
+            payload: json!({"deviceId": "screen-1"}),
+            ..ObsLayer::default()
+        };
+        layer.set_zoom_follow_enabled(true);
+        layer.set_zoom_follow_scale(3.4);
+        assert!(layer.zoom_follow_enabled());
+        assert!((layer.zoom_follow_scale() - 3.4).abs() < 0.001);
+        let persisted: ObsLayer = serde_json::from_value(
+            serde_json::to_value(&layer).expect("serialize zoom-follow source"),
+        )
+        .expect("restore zoom-follow source");
+        assert!(persisted.zoom_follow_enabled());
+        assert!((persisted.zoom_follow_scale() - 3.4).abs() < 0.001);
+        let bridge = layer.to_bridge_json();
+        assert_eq!(bridge["zoomFollow"], true);
+        assert_eq!(bridge["zoomFollowScale"], 3.4);
+        assert_eq!(bridge["payload"], json!({"deviceId": "screen-1"}));
+        layer.set_zoom_follow_enabled(false);
+        assert!(!layer.zoom_follow_enabled());
+        assert_eq!(layer.payload["deviceId"], "screen-1");
+        assert_eq!(layer.payload["zoomFollowScale"], 3.4);
+    }
+
+    #[test]
+    fn runtime_capture_resize_preserves_custom_full_width_layouts() {
+        for kind in [
+            LayerKind::Monitor,
+            LayerKind::Window,
+            LayerKind::Game,
+            LayerKind::Camera,
+        ] {
+            let mut layer = ObsLayer {
+                kind,
+                source_width: 1440.0,
+                source_height: 1080.0,
+                x: 0.0,
+                y: 140.0,
+                width: 1920.0,
+                height: 800.0,
+                ..ObsLayer::default()
+            };
+            let original_geometry = (layer.x, layer.y, layer.width, layer.height);
+
+            assert_eq!(
+                apply_runtime_layer_resize(&mut layer, 1920.0, 1080.0, 1920.0, 1080.0),
+                (true, false),
+                "{kind:?}"
+            );
+            assert_eq!(
+                (layer.x, layer.y, layer.width, layer.height),
+                original_geometry,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_motion_defaults_for_older_layers_and_serializes_by_name() {
+        let mut stored =
+            serde_json::to_value(ObsLayer::default()).expect("serialize default source");
+        stored
+            .as_object_mut()
+            .expect("source object")
+            .remove("text_motion");
+        stored
+            .as_object_mut()
+            .expect("source object")
+            .remove("text_scroll_speed");
+        let old: ObsLayer = serde_json::from_value(stored).expect("deserialize old source");
+        assert_eq!(old.text_motion, TextMotion::Static);
+        assert_eq!(old.text_scroll_speed, DEFAULT_TEXT_SCROLL_SPEED);
+        assert_eq!(
+            serde_json::to_value(TextMotion::ScrollLeft).expect("serialize text motion"),
+            serde_json::json!("scroll_left")
+        );
+    }
 
     #[test]
     fn default_canvas_drag_step_preserves_aspect_across_corners_and_edges() {

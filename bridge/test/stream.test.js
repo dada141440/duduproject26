@@ -529,6 +529,7 @@ test('filterEnumeratedAppAudios and resolveAppAudioTarget re-resolve live PIDs a
   const filtered = filterEnumeratedAppAudios([
     { id: '100', name: 'MediaSDK_Server.exe', exe: 'C:\\app\\MediaSDK_Server.exe' },
     { id: '101', name: 'TikTok LIVE Studio.exe', exe: 'C:\\app\\TikTok LIVE Studio.exe' },
+    { id: '103', name: 'tiktok-rust-lite.exe', exe: 'C:\\app\\tiktok-rust-lite.exe' },
     { id: '102', name: 'tiktok-studio-lite.exe', exe: 'C:\\app\\tiktok-studio-lite.exe' },
     { id: '4200', name: 'javaw.exe', exe: '\\Device\\HarddiskVolume3\\Program Files\\Java\\bin\\javaw.exe' },
     { id: '5792', name: 'Discord.exe', exe: '\\Device\\HarddiskVolume3\\Discord\\Discord.exe' },

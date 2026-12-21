@@ -1,6 +1,55 @@
 # Changelog
 
-All notable changes to **TikTok LIVE Studio Lite** are documented in this file.
+All notable changes to **TikTok Rust Lite** are documented in this file.
+
+## [1.6.11] - 2026-12-20
+
+### Live Chat
+
+- Refresh TikTok session cookies before sending host chat and retry Webcast regional hosts when the selected host rejects the request.
+- Keep the Send button visible in narrow Live Feed docks and restore the draft when the server rejects a message.
+
+## [1.6.10] - 2026-12-20
+
+### Branding
+
+- Removed the logo's square background and preserved smooth transparency in the app, installer, Windows icons, and screenshots.
+
+## [1.6.9] - 2026-12-20
+
+### Branding
+
+- Replaced the app, installer, executable, Windows resource, runtime-copy, and shortcut logos with the supplied TikTok Rust Lite artwork.
+- Renamed the product and versioned installer to **TikTok Rust Lite**; existing legacy install folders and shortcuts remain upgrade-compatible.
+
+## [1.6.8] - 2026-12-20
+
+### Reliability
+
+- **Preview rendering**: Restore local rendering for still images while retaining animated image support.
+- **Startup readiness**: Retry transient bridge ping failures and report the last connection error if readiness times out.
+
+## [1.6.7] - 2026-12-20
+
+### Performance
+
+- **Lighter editor preview**: Cap local Preview and Program canvases at 30 FPS and 1280 pixels on the long edge by default, without changing LIVE or recording output settings. Skip cursor/display polling when cursor-follow zoom is not enabled.
+
+### Boost Cards
+
+- **Visible load failures**: Distinguish an empty account inventory from a failed Boost Cards request and show the request error in the modal.
+
+## [1.6.6] - 2026-12-20
+
+### Scene Sources
+
+- **Zoom follow cursor controls**: Fixed capture transform updates, applied zoom-follow to the local scene preview, and added a per-source zoom level from 1× to 4×.
+
+## [1.6.5] - 2026-12-20
+
+### Scene Sources
+
+- **Per-source Zoom follow cursor**: Display, Game, and Window sources can independently apply 2× zoom that follows the pointer, with each scene retaining its own setting.
 
 ## Unreleased
 
@@ -29,7 +78,7 @@ The changes below are in the public source. The Windows beta installer also incl
 
 - **Live Text & Color Source hot-reload**: Editing a Text or Color Source now bumps `assetRev` and hot-reloads the updated PNG in MediaSDK in-place (`replaceImageSource`) while previewing, recording, or LIVE without recreating the visual layer. Multi-line `ratio_locked` Text sources expand naturally without squashing while preserving user scale.
 - **Seamless Media Source `CloneVisual` transitions**: Scene transitions (`Fade`, `Slide`, `Luma Wipe`, `Fade to Color`) now clone shared Media Sources onto the incoming scene via `ls_visual.CloneVisual` and retain shared `sourceId` decoders across deferred scene cleanup, eliminating black flashes and video restarts.
-- **Unfocused & Snipping Tool preview retention**: Keeps full native preview active while Studio Lite is unfocused (such as during Windows Snipping Tool `Win+Shift+S` or multi-window workflows) whenever **Eco Mode** is off, throttling background preview only during foreground fullscreen gameplay or when Eco Mode is enabled.
+- **Unfocused & Snipping Tool preview retention**: Keeps full native preview active while TikTok Rust Lite is unfocused (such as during Windows Snipping Tool `Win+Shift+S` or multi-window workflows) whenever **Eco Mode** is off, throttling background preview only during foreground fullscreen gameplay or when Eco Mode is enabled.
 
 ### OBS Canvas, Source Editing & Anti-Cheat Capture
 
@@ -53,7 +102,7 @@ The changes below are in the public source. The Windows beta installer also incl
 
 ### Live Feed & Pop-Out Overlay
 
-- **Always-on-top & independent pop-out**: Pop-out Live Feed now defaults to floating above games and other apps (**Pin**), detaches from the main owner window so minimizing Studio Lite never hides Live Feed, and keeps smooth 60 FPS preview pacing active.
+- **Always-on-top & independent pop-out**: Pop-out Live Feed now defaults to floating above games and other apps (**Pin**), detaches from the main owner window so minimizing TikTok Rust Lite never hides Live Feed, and keeps smooth 60 FPS preview pacing active.
 - **Background-only Glass transparency**: **Glass** mode uses Win32 DWM per-pixel alpha compositing (**Background** `0%–100%` and **Clear**) so only the window and card backgrounds become transparent while viewer chat text, usernames, badges, and profile photos stay 100% crisp and opaque with high-contrast text shadows.
 - **Flicker-free viewer profile photos**: Canonical query-stripped CDN caching, per-viewer avatar memory across events, iOS `.heic`/`.heif` fallback URLs, and 512-slot pinned LRU GPU caching eliminate blinking between real TikTok profile photos and letter monograms.
 
@@ -66,7 +115,7 @@ The changes below are in the public source. The Windows beta installer also incl
 
 ### Installation & Single-Instance Safety
 
-- **Single-instance guard**: Launching Studio Lite while an instance is already open now restores and focuses the active window instead of restarting `.runtime` processes, and `--self-check` automatically runs in non-destructive offline mode when a session is active.
+- **Single-instance guard**: Launching TikTok Rust Lite while an instance is already open now restores and focuses the active window instead of restarting `.runtime` processes, and `--self-check` automatically runs in non-destructive offline mode when a session is active.
 - During reinstall, move a leftover MediaSDK game capture plugin to a separate backup folder when it is the only file in the old runtime. Keep saved profiles in place.
 - If Setup finds other files or cannot move the plugin, suggest an unused folder. Review the location and click Install Now again to confirm.
 
@@ -132,12 +181,12 @@ The changes below are in the public source. The Windows beta installer also incl
 ## [1.6.1] - 2026-12-14
 
 ### Fixed
-- Removed Mobile Casting from Windows Setup. Install it from **Tools > Extension Hub** and restart Studio Lite.
+- Removed Mobile Casting from Windows Setup. Install it from **Tools > Extension Hub** and restart TikTok Rust Lite.
 
 ## [1.6.0] - 2026-12-13
 
 ### Added
-- **Extension Hub**: use the cloud button or Tools menu to install Viewer Wishes, Camera Support and Mobile Casting. Restart Studio Lite to activate new extensions.
+- **Extension Hub**: use the cloud button or Tools menu to install Viewer Wishes, Camera Support and Mobile Casting. Restart TikTok Rust Lite to activate new extensions.
 - Drag the dividers between Scenes, Sources, Audio Mixer, Scene Transitions and Controls, or drag the top edge of the dock row. Sizes are saved. Use **Docks > Reset Docks** to restore the layout.
 - **Viewer Wishes**: select Gifts, assign actions and count viewer contributions. Gift images are cached on demand, and empty scores stay hidden.
 - **Source controls**: lock position and aspect ratio independently, and select camera resolution and frame rate.
@@ -156,7 +205,7 @@ The changes below are in the public source. The Windows beta installer also incl
 ## [1.5.2] - 2026-12-12
 
 ### Added
-- Added **Import Scenes** (`Import` button in the Scenes dock) supporting **OBS Studio** (`%APPDATA%\obs-studio\basic\scenes\*.json`), **Streamlabs Desktop** (`%APPDATA%\slobs-client\SceneCollections\*.json` with `manifest.json` collection names + Dual Output/Folders + exported `.overlay` ZIP packages with bundled assets), and **TikTok LIVE Studio Lite** profile backups (`obs_studio_profile.json`), with Add/Replace import modes and full conversion of Display/Game/Window/Camera/Browser/Image/Media/Color/Text/Slideshow/Nested Scene/Group sources, transforms/crops/bounds/alignment, and visual filters.
+- Added **Import Scenes** (`Import` button in the Scenes dock) supporting **OBS Studio** (`%APPDATA%\obs-studio\basic\scenes\*.json`), **Streamlabs Desktop** (`%APPDATA%\slobs-client\SceneCollections\*.json` with `manifest.json` collection names + Dual Output/Folders + exported `.overlay` ZIP packages with bundled assets), and **TikTok Rust Lite** profile backups (`obs_studio_profile.json`), with Add/Replace import modes and full conversion of Display/Game/Window/Camera/Browser/Image/Media/Color/Text/Slideshow/Nested Scene/Group sources, transforms/crops/bounds/alignment, and visual filters.
 
 ### Fixed
 - Fixed full-screen / `Fill` Game & Window Capture edge cropping on maximized 16:9 windows (such as windowed maximized `1920x1009` Minecraft on a `1920x1080` canvas): explicitly zeroed `proto3_optional` `prepareClip` in `composeLayerTransformWithClientCrop` so MediaSDK does not double-crop the top edge, updated `ObsLayer::fill_to_canvas` and `should_fill_new_game_layer` with an 8.5% uncropped aspect tolerance (`FILL_UNCROPPED_ASPECT_TOLERANCE = 0.085`), cleared stale symmetric `Fill` crops on `Stretch` / `Fit`, and added startup profile auto-healing (`heal_stale_maximized_fill_crop`).
@@ -212,4 +261,4 @@ The changes below are in the public source. The Windows beta installer also incl
 ## [1.3.0] - 2026-12-11
 
 ### Added
-- Single-file Windows installer (`TikTok-LIVE-Studio-Lite-Setup.exe`) with Start Menu/Desktop shortcuts, standalone core engine CDN bootstrap, and uninstall option.
+- Single-file Windows installer with Start Menu/Desktop shortcuts, standalone core engine CDN bootstrap, and uninstall option.

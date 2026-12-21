@@ -1,11 +1,18 @@
 use super::*;
 
+#[derive(Clone)]
 struct Notice {
     id: String,
     title: String,
     body: String,
     appeal_url: String,
     is_violation: bool,
+}
+
+fn is_regulated_goods_notice(notice: &Notice) -> bool {
+    format!("{} {}", notice.title, notice.body)
+        .to_ascii_lowercase()
+        .contains("regulated goods")
 }
 
 const VIOLATION_SUBSTRINGS: &[&str] = &[
@@ -66,6 +73,7 @@ pub(super) struct HostNotices {
     dialogs: VecDeque<Notice>,
     toast: Option<(String, Instant)>,
     pending_appeal: Option<(String, String)>,
+    troubleshooting_open: bool,
 }
 
 impl HostNotices {
@@ -74,6 +82,7 @@ impl HostNotices {
         self.room.push_str(room);
         self.dialogs.clear();
         self.toast = None;
+        self.troubleshooting_open = false;
         if room.is_empty() {
             self.pending_appeal = None;
         }
@@ -87,6 +96,9 @@ impl HostNotices {
         let id = field("punishId");
         if data["retract"] == true {
             if !id.is_empty() {
+                if self.dialogs.front().is_some_and(|notice| notice.id == id) {
+                    self.troubleshooting_open = false;
+                }
                 self.dialogs.retain(|n| n.id != id);
             }
             return;
@@ -125,6 +137,7 @@ impl HostNotices {
     }
 
     pub(super) fn dismiss(&mut self) -> bool {
+        self.troubleshooting_open = false;
         self.dialogs.pop_front().is_some()
     }
 
@@ -151,7 +164,7 @@ impl HostNotices {
                     });
             }
         }
-        let Some(notice) = self.dialogs.front() else {
+        let Some(notice) = self.dialogs.front().cloned() else {
             return;
         };
         let show_appeal = notice.is_violation || !notice.appeal_url.is_empty();
@@ -160,6 +173,7 @@ impl HostNotices {
         let mut open = true;
         let mut dismiss = false;
         let mut appeal = false;
+        let mut troubleshoot = false;
         show_studio_modal(
             ctx,
             "host_notice",
@@ -189,14 +203,78 @@ impl HostNotices {
                     if show_appeal && modal_secondary_button(ui, "Appeal...").clicked() {
                         appeal = true;
                     }
+                    if notice.is_violation && modal_secondary_button(ui, "Troubleshoot").clicked() {
+                        troubleshoot = true;
+                    }
                 });
             },
         );
+        if troubleshoot {
+            self.troubleshooting_open = true;
+        }
         if appeal {
-            self.pending_appeal = Some((notice_id, notice_appeal_url));
+            self.pending_appeal = Some((notice_id.clone(), notice_appeal_url.clone()));
         }
         if !open || dismiss {
             self.dismiss();
+        }
+        if !self.troubleshooting_open || !self.is_open() {
+            return;
+        }
+
+        let regulated_goods = is_regulated_goods_notice(&notice);
+        let mut help_open = true;
+        let mut close_help = false;
+        let mut open_appeal = false;
+        show_studio_modal(
+            ctx,
+            "host_notice_troubleshooting",
+            "LIVE restriction help",
+            Some(ObsIcon::AlertBox),
+            520.0,
+            &mut help_open,
+            |ui, width| {
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        if regulated_goods {
+                            ui.label(
+                                RichText::new("TikTok cited Regulated Goods and Services.")
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                "Before going LIVE again, review products, services, demonstrations, titles, overlays, links, and visible props. Stop presenting content that violates TikTok's current LIVE rules.",
+                            );
+                        } else {
+                            ui.label(
+                                "Review the full notice in TikTok and identify the rule and any stated restriction period before starting another LIVE.",
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.label("If you believe this action is mistaken, use TikTok's official appeal and provide accurate context or evidence.");
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "TikTok Rust Lite cannot remove or change a TikTok restriction. Only TikTok can review or lift it.",
+                            )
+                            .color(TEXT_SECONDARY),
+                        );
+                    });
+                modal_footer_sep(ui, width);
+                ui.horizontal(|ui| {
+                    if show_appeal && modal_secondary_button(ui, "Open Appeal...").clicked() {
+                        open_appeal = true;
+                    }
+                    close_help = modal_primary_button(ui, "Close", true).clicked();
+                });
+            },
+        );
+        if open_appeal {
+            self.pending_appeal = Some((notice_id, notice_appeal_url));
+            self.troubleshooting_open = false;
+        } else if !help_open || close_help {
+            self.troubleshooting_open = false;
         }
     }
 }
@@ -287,6 +365,7 @@ mod tests {
             "appealUrl": "https://livecenter.tiktok.com/"
         }));
         assert_eq!(notices.take_appeal_request(), None);
+        notices.troubleshooting_open = true;
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             notices.show(ctx);
@@ -298,5 +377,23 @@ mod tests {
             Some(("p_55".into(), "https://livecenter.tiktok.com/".into()))
         );
         assert_eq!(notices.take_appeal_request(), None);
+    }
+
+    #[test]
+    fn regulated_goods_reason_selects_compliance_guidance() {
+        let notice = Notice {
+            id: String::new(),
+            title: "LIVE restricted for some audiences".into(),
+            body: "Reason: Regulated Goods and Services".into(),
+            appeal_url: String::new(),
+            is_violation: true,
+        };
+        assert!(is_regulated_goods_notice(&notice));
+
+        let generic = Notice {
+            body: "Reason: Community Guidelines".into(),
+            ..notice
+        };
+        assert!(!is_regulated_goods_notice(&generic));
     }
 }

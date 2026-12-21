@@ -1,89 +1,225 @@
 use super::*;
+use crate::app::docks::StudioDockTab;
+use egui_dock::{DockArea, DockState, NodeIndex, Style, SurfaceIndex, TabIndex, TabViewer};
 
-const DOCK_GAP: f32 = 8.0;
-// Keep the source toolbar, a vertical mixer strip and compact controls usable.
-const MIN_DOCK_WIDTHS: [f32; 5] = [136.0, 166.0, 192.0, 146.0, 194.0];
+pub(crate) fn default_dock_state() -> DockState<StudioDockTab> {
+    default_dock_state_for_layout(&crate::obs_model::DockLayout::default(), 700.0)
+}
 
-fn dock_widths(weights: [f32; 5], hidden: [bool; 5], available: f32) -> [f32; 5] {
-    let min: [f32; 5] = std::array::from_fn(|i| if hidden[i] { 0.0 } else { MIN_DOCK_WIDTHS[i] });
-    let sum: f32 = min.iter().sum();
-    if sum == 0.0 {
-        return [0.0; 5];
-    }
-    if sum >= available {
-        return min.map(|w| w * available / sum);
-    }
-    let total: f32 = weights
+fn default_dock_state_for_layout(
+    layout: &crate::obs_model::DockLayout,
+    available_height: f32,
+) -> DockState<StudioDockTab> {
+    let mut weights = layout.weights;
+    let total_weight: f32 = weights.iter().sum();
+    if !weights
         .iter()
+        .all(|weight| weight.is_finite() && *weight > 0.0 && *weight <= 1.0)
+        || !total_weight.is_finite()
+        || total_weight <= 0.0
+    {
+        weights = crate::obs_model::DockLayout::default().weights;
+    }
+    let total_weight: f32 = weights.iter().sum();
+    weights
+        .iter_mut()
+        .for_each(|weight| *weight /= total_weight);
+
+    let controls_split = weights[..4].iter().sum::<f32>().clamp(0.05, 0.95);
+    let transitions_split =
+        (weights[..3].iter().sum::<f32>() / weights[..4].iter().sum::<f32>()).clamp(0.05, 0.95);
+    let audio_split =
+        (weights[..2].iter().sum::<f32>() / weights[..3].iter().sum::<f32>()).clamp(0.05, 0.95);
+    let sources_split = (weights[0] / (weights[0] + weights[1])).clamp(0.05, 0.95);
+    let available_height = available_height.max(1.0);
+    let bottom_height = layout
+        .height
+        .clamp(220.0, (available_height - 120.0).max(220.0));
+    let preview_split = ((available_height - bottom_height) / available_height).clamp(0.18, 0.85);
+
+    let mut dock_state = DockState::new(vec![StudioDockTab::Preview]);
+    let tree = dock_state.main_surface_mut();
+    let [main, _live_feed] =
+        tree.split_right(NodeIndex::root(), 0.78, vec![StudioDockTab::LiveFeed]);
+    let [_, bottom] = tree.split_below(main, preview_split, vec![StudioDockTab::Scenes]);
+    let [left, _controls] = tree.split_right(bottom, controls_split, vec![StudioDockTab::Controls]);
+    let [left, _transitions] = tree.split_right(
+        left,
+        transitions_split,
+        vec![StudioDockTab::SceneTransitions],
+    );
+    let [left, _audio] = tree.split_right(left, audio_split, vec![StudioDockTab::AudioMixer]);
+    tree.split_right(left, sources_split, vec![StudioDockTab::Sources]);
+    dock_state
+}
+
+pub(crate) fn load_dock_workspace(
+    profile: &crate::obs_model::ObsProfile,
+) -> Result<DockState<StudioDockTab>, serde_json::Error> {
+    let mut state = match profile.dock_layout.state.as_ref() {
+        Some(saved) => serde_json::from_value(saved.clone())?,
+        None => default_dock_state_for_layout(&profile.dock_layout, 700.0),
+    };
+    sync_dock_visibility(&mut state, profile);
+    Ok(state)
+}
+
+fn dock_tab_location(
+    state: &DockState<StudioDockTab>,
+    target: StudioDockTab,
+) -> Option<(SurfaceIndex, NodeIndex, TabIndex)> {
+    state
+        .iter_surfaces()
         .enumerate()
-        .filter(|(i, _)| !hidden[*i])
-        .map(|(_, w)| w)
-        .sum();
-    let extra: [f32; 5] = std::array::from_fn(|i| {
-        if hidden[i] {
-            0.0
+        .find_map(|(surface_index, surface)| {
+            surface
+                .iter_nodes()
+                .enumerate()
+                .find_map(|(node_index, node)| {
+                    node.tabs()?
+                        .iter()
+                        .position(|tab| *tab == target)
+                        .map(|tab_index| {
+                            (
+                                SurfaceIndex::from(surface_index),
+                                NodeIndex(node_index),
+                                TabIndex::from(tab_index),
+                            )
+                        })
+                })
+        })
+}
+
+fn sync_dock_visibility(
+    state: &mut DockState<StudioDockTab>,
+    profile: &crate::obs_model::ObsProfile,
+) {
+    for tab in StudioDockTab::ALL {
+        if tab.is_open(profile) {
+            if dock_tab_location(state, tab).is_none() {
+                state.push_to_focused_leaf(tab);
+            }
         } else {
-            (available * weights[i] / total - min[i]).max(0.0)
+            while let Some(location) = dock_tab_location(state, tab) {
+                state.remove_tab(location);
+            }
         }
-    });
-    let scale = (available - sum) / extra.iter().sum::<f32>();
-    std::array::from_fn(|i| min[i] + extra[i] * scale)
+    }
 }
 
-fn resize_pair(widths: &mut [f32; 5], left: usize, right: usize, delta: f32) {
-    let delta = delta.clamp(
-        -(widths[left] - MIN_DOCK_WIDTHS[left]).max(0.0),
-        (widths[right] - MIN_DOCK_WIDTHS[right]).max(0.0),
-    );
-    widths[left] += delta;
-    widths[right] -= delta;
+impl StudioLiteApp {
+    pub(in crate::app) fn reset_dock_workspace(&mut self) {
+        self.dock_state = default_dock_state();
+        self.profile.dock_layout = Default::default();
+        self.save_profile();
+    }
+
+    pub(in crate::app) fn ui_dock_workspace(&mut self, ctx: &egui::Context) {
+        let use_legacy_layout = self.profile.dock_layout.state.is_none();
+        let legacy_layout = self.profile.dock_layout.clone();
+        let mut dock_state = std::mem::replace(&mut self.dock_state, DockState::new(Vec::new()));
+        sync_dock_visibility(&mut dock_state, &self.profile);
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CHROME)
+                    .inner_margin(Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                if use_legacy_layout {
+                    dock_state =
+                        default_dock_state_for_layout(&legacy_layout, ui.available_height());
+                    sync_dock_visibility(&mut dock_state, &self.profile);
+                }
+                DockArea::new(&mut dock_state)
+                    .id(Id::new("studio_dock_workspace"))
+                    .style(Style::from_egui(ui.style().as_ref()))
+                    .show_inside(ui, &mut StudioDockTabViewer { app: self });
+            });
+        self.dock_state = dock_state;
+
+        match serde_json::to_value(&self.dock_state) {
+            Ok(saved) if self.profile.dock_layout.state.as_ref() != Some(&saved) => {
+                self.profile.dock_layout.state = Some(saved);
+                self.save_profile();
+            }
+            Ok(_) => {}
+            Err(err) => {
+                self.error_banner = Some(format!("Could not save the dock layout: {err}"));
+            }
+        }
+    }
 }
 
-fn dock_divider(ui: &mut egui::Ui, id: Id, rect: Rect, vertical: bool) -> egui::Response {
-    let cursor = if vertical {
-        egui::CursorIcon::ResizeHorizontal
-    } else {
-        egui::CursorIcon::ResizeVertical
-    };
-    let resp = ui.interact(rect, id, Sense::drag()).on_hover_cursor(cursor);
-    let active = resp.hovered() || resp.dragged();
-    let size = if vertical {
-        Vec2::new(2.0, if active { rect.height() } else { 28.0 })
-    } else {
-        Vec2::new(if active { rect.width() } else { 48.0 }, 2.0)
-    };
-    ui.painter().rect_filled(
-        Rect::from_center_size(rect.center(), size),
-        1.0,
-        if active {
-            OBS_BLUE_ACCENT
-        } else {
-            BORDER_CONTROL
-        },
-    );
-    resp
+struct StudioDockTabViewer<'a> {
+    app: &'a mut StudioLiteApp,
 }
 
-#[test]
-fn resizing_skips_hidden_panels_and_preserves_minimum_widths() {
-    let hidden = [false, true, false, false, false];
-    let mut widths = dock_widths(
-        crate::obs_model::DockLayout::default().weights,
-        hidden,
-        1100.0,
-    );
-    let other = widths[4];
-    resize_pair(&mut widths, 0, 2, 1200.0);
-    assert_eq!(widths[2], MIN_DOCK_WIDTHS[2]);
-    assert_eq!(widths[1], 0.0);
-    assert_eq!(widths[4], other);
-    resize_pair(&mut widths, 0, 2, -1200.0);
-    assert_eq!(widths[0], MIN_DOCK_WIDTHS[0]);
-    assert!((widths.iter().sum::<f32>() - 1100.0).abs() < 0.01);
-    let narrow = dock_widths(widths, hidden, 760.0);
-    assert!((narrow.iter().sum::<f32>() - 760.0).abs() < 0.01);
-    assert!(narrow[0] >= MIN_DOCK_WIDTHS[0]);
-    assert_eq!(dock_widths(widths, [true; 5], 760.0), [0.0; 5]);
+impl TabViewer for StudioDockTabViewer<'_> {
+    type Tab = StudioDockTab;
+
+    fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        tab.title().into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        match tab {
+            StudioDockTab::Preview => {
+                egui::Frame::new()
+                    .fill(BG_CHROME)
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| self.app.ui_central_obs_stage(ui));
+            }
+            StudioDockTab::Scenes
+            | StudioDockTab::Sources
+            | StudioDockTab::AudioMixer
+            | StudioDockTab::SceneTransitions
+            | StudioDockTab::Controls => {
+                egui::Frame::new()
+                    .fill(BG_DOCK)
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .stroke(Stroke::new(1.0_f32, BORDER_DOCK))
+                    .show(ui, |ui| {
+                        let rect = ui.available_rect_before_wrap();
+                        match tab {
+                            StudioDockTab::Scenes => self.app.ui_dock_scenes(ui, rect),
+                            StudioDockTab::Sources => self.app.ui_dock_sources(ui, rect),
+                            StudioDockTab::AudioMixer => self.app.ui_dock_audio_mixer(ui, rect),
+                            StudioDockTab::SceneTransitions => {
+                                self.app.ui_dock_scene_transitions(ui, rect)
+                            }
+                            StudioDockTab::Controls => self.app.ui_dock_controls(ui, rect),
+                            _ => unreachable!(),
+                        }
+                    });
+            }
+            StudioDockTab::LiveFeed if self.app.live_feed_popped_out => {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(RichText::new("Live Feed is open in a separate window").strong());
+                    ui.add_space(8.0);
+                    if ui.button("Dock Live Feed").clicked() {
+                        self.app.toggle_feed_popout();
+                    }
+                });
+            }
+            StudioDockTab::LiveFeed => {
+                egui::Frame::new()
+                    .fill(BG_DOCK)
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .stroke(Stroke::new(1.0_f32, BORDER_DOCK))
+                    .show(ui, |ui| {
+                        let ctx = ui.ctx().clone();
+                        self.app.ui_live_feed_body(&ctx, ui, false);
+                    });
+            }
+        }
+    }
+
+    fn on_close(&mut self, tab: &mut Self::Tab) -> bool {
+        tab.set_open(&mut self.app.profile, false);
+        true
+    }
 }
 
 impl StudioLiteApp {
@@ -299,119 +435,6 @@ impl StudioLiteApp {
             });
     }
 
-    pub(in crate::app) fn ui_obs_docks(&mut self, ctx: &egui::Context) {
-        let hidden = self.profile.hidden_docks;
-        let Some(last) = hidden.iter().rposition(|h| !*h) else {
-            return;
-        };
-        let visible = hidden.iter().filter(|h| !**h).count();
-        let layout = &mut self.profile.dock_layout;
-        if !layout.weights.iter().all(|w| *w > 0.0 && *w <= 1.0) {
-            layout.weights = crate::obs_model::DockLayout::default().weights;
-        }
-        let weights = layout.weights;
-        let bounds = ctx.available_rect();
-        let max_height = (bounds.height() - 240.0).max(220.0);
-        let height = layout.height.clamp(220.0, max_height);
-        egui::TopBottomPanel::bottom("obs_docks_panel")
-            .resizable(false)
-            .exact_height(height)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_CHROME)
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
-            )
-            .show(ctx, |ui| {
-                let total_rect = ui.available_rect_before_wrap();
-                let gap = DOCK_GAP;
-                let avail_w = (total_rect.width() - gap * (visible - 1) as f32).max(1.0);
-                let card_h = total_rect.height();
-                let mut widths = dock_widths(weights, hidden, avail_w);
-                let top = Rect::from_min_size(
-                    total_rect.left_top() - Vec2::new(0.0, 7.0),
-                    Vec2::new(total_rect.width(), 7.0),
-                );
-                let edge = dock_divider(ui, Id::new("dock_row_height"), top, false);
-                if edge.dragged()
-                    && let Some(pointer) = edge.interact_pointer_pos()
-                {
-                    self.profile.dock_layout.height =
-                        (height + top.center().y - pointer.y).clamp(220.0, max_height);
-                }
-                let mut save = edge.drag_stopped();
-                ui.allocate_space(total_rect.size());
-                let mut cursor_x = total_rect.min.x;
-                for col_idx in 0..=last {
-                    if hidden[col_idx] {
-                        continue;
-                    }
-                    if let Some(next) = (col_idx + 1..=last).find(|&i| !hidden[i]) {
-                        let divider = Rect::from_min_size(
-                            Pos2::new(cursor_x + widths[col_idx], total_rect.top()),
-                            Vec2::new(gap, card_h),
-                        );
-                        let response =
-                            dock_divider(ui, Id::new(("dock_width", col_idx, next)), divider, true);
-                        if response.dragged()
-                            && let Some(pos) = response.interact_pointer_pos()
-                        {
-                            resize_pair(&mut widths, col_idx, next, pos.x - divider.center().x);
-                            let total: f32 = weights
-                                .iter()
-                                .enumerate()
-                                .filter(|(i, _)| !hidden[*i])
-                                .map(|(_, w)| w)
-                                .sum();
-                            // Preserve the share of hidden docks so showing one restores its size.
-                            for (i, width) in widths.iter().enumerate() {
-                                if !hidden[i] {
-                                    self.profile.dock_layout.weights[i] = total * width / avail_w;
-                                }
-                            }
-                        }
-                        save |= response.drag_stopped();
-                    }
-                    let max_x = if col_idx == last {
-                        total_rect.max.x
-                    } else {
-                        cursor_x + widths[col_idx]
-                    };
-                    let card_rect = Rect::from_min_max(
-                        Pos2::new(cursor_x, total_rect.min.y),
-                        Pos2::new(max_x, total_rect.min.y + card_h),
-                    );
-                    cursor_x = max_x + gap;
-
-                    ui.painter().rect(
-                        card_rect,
-                        CornerRadius::same(5),
-                        BG_DOCK,
-                        Stroke::new(1.0_f32, BORDER_DOCK),
-                        StrokeKind::Inside,
-                    );
-
-                    let inner_rect = card_rect.shrink(8.0);
-                    let mut card_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(inner_rect)
-                            .layout(Layout::top_down(Align::LEFT)),
-                    );
-                    card_ui.shrink_clip_rect(card_rect);
-                    match col_idx {
-                        0 => self.ui_dock_scenes(&mut card_ui, inner_rect),
-                        1 => self.ui_dock_sources(&mut card_ui, inner_rect),
-                        2 => self.ui_dock_audio_mixer(&mut card_ui, inner_rect),
-                        3 => self.ui_dock_scene_transitions(&mut card_ui, inner_rect),
-                        _ => self.ui_dock_controls(&mut card_ui, inner_rect),
-                    }
-                }
-                if save {
-                    self.save_profile();
-                }
-            });
-    }
-
     pub(in crate::app) fn ui_dock_scenes(&mut self, ui: &mut egui::Ui, inner_rect: Rect) {
         ui.horizontal(|ui| {
             ui.label(
@@ -427,7 +450,7 @@ impl StudioLiteApp {
         let tab_width = (inner_rect.width() - 4.0) * 0.5;
         for (portrait, title, ratio) in [(false, "Landscape", "16:9"), (true, "Portrait", "9:16")] {
             let active = self.profile.is_portrait == portrait;
-            let enabled = self.can_resize_canvas();
+            let enabled = self.can_switch_scene_mode();
             let x = inner_rect.left() + if portrait { tab_width + 4.0 } else { 0.0 };
             let rect = Rect::from_min_size(
                 Pos2::new(x, inner_rect.top() + 22.0),
@@ -447,13 +470,14 @@ impl StudioLiteApp {
                     "{title} ({ratio}) — separate scenes and resolution"
                 ))
                 .on_disabled_hover_text(
-                    "Stop streaming or recording and wait for pending tasks to finish.",
+                    "Stop recording, close Virtual Camera, and wait for pending tasks to finish.",
                 );
             if response.clicked() && !active {
                 let (width, height) = self.profile.alternate_size();
                 self.switch_scene_mode(width, height);
             }
         }
+
         let footer_line_y = (inner_rect.max.y - 32.0).max(header_line_y + 36.0);
         ui.painter().line_segment(
             [
@@ -704,7 +728,9 @@ impl StudioLiteApp {
             .min_size(Vec2::new(50.0, 22.0));
             if ui
                 .add(obs_btn)
-                .on_hover_text("Import scenes (OBS Studio, Streamlabs, Studio Lite .ttls / .json)")
+                .on_hover_text(
+                    "Import scenes (OBS Studio, Streamlabs, TikTok Rust Lite .ttls / .json)",
+                )
                 .clicked()
             {
                 self.open_scene_import();
@@ -1412,6 +1438,12 @@ impl StudioLiteApp {
             });
         }
 
+        body_ui.label(
+            RichText::new("Applied on the next scene switch")
+                .color(TEXT_MUTED)
+                .size(10.5),
+        );
+
         if changed {
             self.save_profile();
             self.apply_scene_transition_to_bridge();
@@ -1650,5 +1682,71 @@ impl StudioLiteApp {
                 self.show_account_modal = true;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestDockViewer;
+
+    impl TabViewer for TestDockViewer {
+        type Tab = StudioDockTab;
+
+        fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+            tab.title().into()
+        }
+
+        fn ui(&mut self, _ui: &mut egui::Ui, _tab: &mut Self::Tab) {}
+    }
+
+    fn tab_count(state: &DockState<StudioDockTab>, target: StudioDockTab) -> usize {
+        state
+            .iter_surfaces()
+            .flat_map(|surface| surface.iter_all_tabs())
+            .filter(|(_, tab)| **tab == target)
+            .count()
+    }
+
+    #[test]
+    fn default_dock_workspace_round_trips_every_panel() {
+        let mut state = default_dock_state();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 900.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            DockArea::new(&mut state).show(ctx, &mut TestDockViewer);
+        });
+        let saved = serde_json::to_value(&state).expect("dock state should serialize");
+        let restored: DockState<StudioDockTab> =
+            serde_json::from_value(saved).expect("dock state should deserialize");
+
+        for tab in StudioDockTab::ALL {
+            assert_eq!(
+                tab_count(&restored, tab),
+                1,
+                "{tab:?} should be present once"
+            );
+        }
+
+        let mut profile = crate::obs_model::ObsProfile::default();
+        profile.show_preview_panel = false;
+        profile.hidden_docks[2] = true;
+        profile.show_live_feed = false;
+        sync_dock_visibility(&mut state, &profile);
+        assert_eq!(tab_count(&state, StudioDockTab::Preview), 0);
+        assert_eq!(tab_count(&state, StudioDockTab::AudioMixer), 0);
+        assert_eq!(tab_count(&state, StudioDockTab::LiveFeed), 0);
+
+        profile.show_preview_panel = true;
+        profile.hidden_docks[2] = false;
+        profile.show_live_feed = true;
+        sync_dock_visibility(&mut state, &profile);
+        assert_eq!(tab_count(&state, StudioDockTab::Preview), 1);
+        assert_eq!(tab_count(&state, StudioDockTab::AudioMixer), 1);
+        assert_eq!(tab_count(&state, StudioDockTab::LiveFeed), 1);
     }
 }

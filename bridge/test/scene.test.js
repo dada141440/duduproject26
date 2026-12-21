@@ -65,6 +65,7 @@ const {
   buildCanvasTransitionFilterPayload,
   layoutCanvasId,
   shouldUseMediaSdkSceneTransition,
+  shouldPreserveOutgoingCanvas,
   analyzeBitmapPixels,
   IM_SOCIAL_ACTION,
   IM_MEMBER_ACTION,
@@ -1279,8 +1280,9 @@ test('buildVisualFilterPayload encodes Chroma Key, Color Correction, Sharpen, Co
   assert.equal(lut.visualFilter.colorLutFilter.amount, 0.75);
 });
 
-test('filterEnumeratedCaptureWindows excludes TikTok LIVE Studio Lite self windows from Game and Window capture', () => {
+test('filterEnumeratedCaptureWindows excludes TikTok Rust Lite and legacy self windows from Game and Window capture', () => {
   const raw = [
+    { hwnd: '100', titleName: 'TikTok Rust Lite', executeName: 'tiktok-rust-lite.exe' },
     { hwnd: '101', titleName: 'TikTok LIVE Studio Lite', executeName: 'tiktok-studio-lite.exe' },
     { hwnd: '102', titleName: 'TikTok Studio Lite', executeName: 'C:\\app\\tiktok-studio-lite.running.120000.exe' },
     { hwnd: '103', titleName: 'Hidden Host', executeName: 'TikTok LIVE Studio.exe' },
@@ -1300,7 +1302,7 @@ test('filterEnumeratedCaptureWindows excludes TikTok LIVE Studio Lite self windo
       { hwnd: '106', titleName: 'Minecraft 1.21.4', executeName: 'javaw.exe' },
       { hwnd: '201', titleName: 'Discord', executeName: 'Discord.exe' },
       { hwnd: '202', titleName: 'Program Manager', executeName: 'explorer.exe' },
-      { hwnd: '101', titleName: 'TikTok LIVE Studio Lite', executeName: 'tiktok-studio-lite.exe' },
+      { hwnd: '100', titleName: 'TikTok Rust Lite', executeName: 'tiktok-rust-lite.exe' },
     ]
   );
   assert.equal(merged.length, 2);
@@ -1404,6 +1406,15 @@ test('layout canvas preserves 64-bit IDs and never routes portrait to the empty 
   assert.equal(layoutCanvasId({ canvasIds: [id] }, 1), null);
 });
 
+test('outgoing canvas stays alive until an active output has switched scenes', () => {
+  assert.equal(shouldPreserveOutgoingCanvas({ isStreaming: true }), true);
+  assert.equal(shouldPreserveOutgoingCanvas({ activeStreamId: 'live-1' }), true);
+  assert.equal(shouldPreserveOutgoingCanvas({ isRecording: true }), true);
+  assert.equal(shouldPreserveOutgoingCanvas({ activeRecordStreamId: 'record-1' }), true);
+  assert.equal(shouldPreserveOutgoingCanvas({ hasLiveClonable: true }), true);
+  assert.equal(shouldPreserveOutgoingCanvas(), false);
+});
+
 test('shouldUseMediaSdkSceneTransition activates dual-scene SwitchScene transitions only on real cross-scene non-cut switches', (t) => {
   const base = {
     fromClientSceneId: 'scene_1',
@@ -1464,6 +1475,47 @@ test('shouldUseMediaSdkSceneTransition activates dual-scene SwitchScene transiti
   );
   assert.equal(decoded.transitionId, 'tr_9');
   assert.equal(decoded.oldCanvasId, 'canvas_old_1');
+});
+
+test('scene transition apply reports filter failures instead of claiming a cut succeeded', async () => {
+  const state = { mediaSdkReady: true, activeCanvasId: 'canvas_old' };
+  const handlers = require('../app/rpc/scene.js')({
+    state,
+    ensureCanvasTransitionFilter: async () => {
+      throw new Error('filter create failed');
+    },
+    sendEvent() {},
+  });
+
+  const result = await handlers['mediasdk.applySceneTransition']({
+    kind: 'fade',
+    durationMs: 650,
+  });
+
+  assert.equal(state.activeTransitionConfig.durationMs, 650);
+  assert.equal(result.applied, false);
+  assert.match(result.error, /filter create failed/);
+});
+
+test('scene transition settings are retained while MediaSDK has no active canvas', async () => {
+  const state = { mediaSdkReady: false, activeCanvasId: null };
+  const handlers = require('../app/rpc/scene.js')({
+    state,
+    ensureCanvasTransitionFilter: async () => {
+      throw new Error('must not run before canvas setup');
+    },
+    sendEvent() {},
+  });
+
+  const result = await handlers['mediasdk.applySceneTransition']({
+    kind: 'slide',
+    durationMs: 900,
+    direction: 2,
+  });
+
+  assert.equal(state.activeTransitionConfig.direction, 2);
+  assert.equal(result.applied, true);
+  assert.equal(result.pending, true);
 });
 
 test('orderVisualIdsTopToBottom reverses bottom-to-top OBS layers for MediaSDK ResetOrder', () => {
@@ -1716,7 +1768,7 @@ test('syncObsScene clones live Mobile Cast across deferred layout switches witho
   assert.ok(cloneIdx >= 0 && addIdx > cloneIdx && removeOldIdx > addIdx);
 });
 
-test('buildSceneLayerSignature hashes payload.assetRev for image-backed layer kinds and ignores it on non-image layers', () => {
+test('buildSceneLayerSignature hashes generated asset revisions for image and animated text layers', () => {
   for (const kind of [
     'text',
     'color',
@@ -1742,6 +1794,18 @@ test('buildSceneLayerSignature hashes payload.assetRev for image-backed layer ki
   const monA = { id: 'mon_1', kind: 'monitor', sourceKey: 'disp_0', payload: {} };
   const monB = { id: 'mon_1', kind: 'monitor', sourceKey: 'disp_0', payload: { assetRev: 5 } };
   assert.equal(buildSceneLayerSignature(monA), buildSceneLayerSignature(monB));
+
+  const animatedText = {
+    id: 'text_1',
+    kind: 'media',
+    animatedText: true,
+    mediaPath: 'C:\\userdata\\text_1.gif',
+    payload: { assetRev: 1 },
+  };
+  assert.notEqual(
+    buildSceneLayerSignature(animatedText),
+    buildSceneLayerSignature({ ...animatedText, payload: { assetRev: 2 } })
+  );
 });
 
 test('syncObsScene reloads regenerated ls_image PNGs in-place on assetRev bump or disk mtime/size change and falls back on swap error', async (t) => {

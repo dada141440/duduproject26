@@ -1,0 +1,15 @@
+Selamat datang di TikTok Rust Lite. Kelola siaran LIVE dan penonton dari satu aplikasi.
+
+Masuk lewat QR code atau browser resmi. Isi judul dan kategori, pilih game, lalu tentukan format layar.
+
+Buat scene; tambahkan kamera, game, browser, atau media. Atur posisi di canvas.
+
+Cek mikrofon, suara desktop, transisi, dan hotkey sebelum tayang.
+
+Live Feed merangkum chat, komentar, gift, follow, share, dan like. Gunakan filter untuk fokus.
+
+Klik Go Live, konfirmasi detail, pantau status dan interaksi. Mulai rekaman bila perlu.
+
+Usai siaran, LIVE Summary menampilkan durasi, penonton, aktivitas, dan transkrip chat yang tersimpan di perangkat.
+
+Siapkan scene, cek audio, dan mulai LIVE.

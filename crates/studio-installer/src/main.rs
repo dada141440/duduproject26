@@ -27,14 +27,14 @@ use studio_core::engine_updater::{
 };
 use studio_core::hide_console_window;
 
-const APP_NAME: &str = "TikTok LIVE Studio Lite";
+const APP_NAME: &str = "TikTok Rust Lite";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const UNINSTALL_REG_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\TikTokLiveStudioLite";
 
 static EMBEDDED_PAYLOAD: &[u8] = include_bytes!(env!("TTL_EMBEDDED_PAYLOAD"));
 
-// TikTok Creator Studio Palette
+// TikTok Rust Lite palette
 const BG_WINDOW: Color32 = Color32::from_rgb(11, 13, 18); // #0B0D12
 const BG_CARD: Color32 = Color32::from_rgb(18, 21, 30); // #12151E
 const BG_INPUT: Color32 = Color32::from_rgb(12, 15, 22); // #0C0F16
@@ -140,14 +140,46 @@ struct SetupApp {
 }
 
 fn default_install_dir() -> String {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local)
-            .join("Programs")
-            .join(APP_NAME)
-            .to_string_lossy()
-            .into_owned();
+    if let Some(installed) = registered_install_dir() {
+        return installed.to_string_lossy().into_owned();
     }
-    r"C:\TikTok LIVE Studio Lite".into()
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let programs = PathBuf::from(local).join("Programs");
+        let legacy = programs.join("TikTok LIVE Studio Lite");
+        let install_dir = if legacy.join("tiktok-studio-lite.exe").is_file() {
+            legacy
+        } else {
+            programs.join(APP_NAME)
+        };
+        return install_dir.to_string_lossy().into_owned();
+    }
+    r"C:\TikTok Rust Lite".into()
+}
+
+fn registered_install_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let output = Command::new("reg")
+            .args(["query", UNINSTALL_REG_KEY, "/v", "InstallLocation"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout
+            .lines()
+            .find(|line| line.trim_start().starts_with("InstallLocation"))?;
+        let value = line.split_once("REG_SZ")?.1.trim();
+        let install_dir = PathBuf::from(value);
+        if install_dir.join("Uninstall.exe").is_file()
+            && (install_dir.join("tiktok-rust-lite.exe").is_file()
+                || install_dir.join("tiktok-studio-lite.exe").is_file())
+        {
+            return Some(install_dir);
+        }
+    }
+    None
 }
 
 fn detect_uninstall_dir() -> String {
@@ -186,8 +218,9 @@ fn sync_windows_shortcuts(
             $ErrorActionPreference = 'Stop'
             $wsh = New-Object -ComObject WScript.Shell
             $dir = $env:TTL_SETUP_DIR
-            $target = Join-Path $dir 'tiktok-studio-lite.exe'
-            $icon = Join-Path $dir '.runtime\resources\app\assets\icon.ico'
+            $target = Join-Path $dir 'tiktok-rust-lite.exe'
+            $legacyTarget = Join-Path $dir 'tiktok-studio-lite.exe'
+            $icon = Join-Path $dir 'assets\tiktok-rust-lite.ico'
             if (-not [IO.File]::Exists($icon)) { $icon = $target }
             function Sync-Link($path, $enabled) {
                 if ($enabled -ne 'true') {
@@ -200,15 +233,30 @@ fn sync_windows_shortcuts(
                 $link = $wsh.CreateShortcut($path)
                 $link.TargetPath = $target
                 $link.WorkingDirectory = $dir
-                $link.Description = 'TikTok LIVE Studio Lite'
+                $link.Description = 'TikTok Rust Lite'
                 $link.IconLocation = "$icon,0"
                 $link.Save()
             }
-            Sync-Link (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\TikTok LIVE Studio Lite.lnk') $env:TTL_SETUP_MENU
-            Sync-Link (Join-Path $env:USERPROFILE 'Desktop\TikTok LIVE Studio Lite.lnk') $env:TTL_SETUP_DESKTOP
+            $legacyLinks = @(
+                (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\TikTok LIVE Studio Lite.lnk'),
+                (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\TikTok Studio Lite.lnk'),
+                (Join-Path $env:USERPROFILE 'Desktop\TikTok LIVE Studio Lite.lnk'),
+                (Join-Path $env:USERPROFILE 'Desktop\TikTok Studio Lite.lnk'),
+                (Join-Path $dir 'TikTok LIVE Studio Lite.lnk'),
+                (Join-Path $dir 'TikTok Studio Lite.lnk')
+            )
+            foreach ($legacyPath in $legacyLinks) {
+                if ([IO.File]::Exists($legacyPath)) {
+                    $legacyLink = $wsh.CreateShortcut($legacyPath)
+                    if ($legacyLink.TargetPath -eq $target -or $legacyLink.TargetPath -eq $legacyTarget) {
+                        [IO.File]::Delete($legacyPath)
+                    }
+                }
+            }
+            Sync-Link (Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\TikTok Rust Lite.lnk') $env:TTL_SETUP_MENU
+            Sync-Link (Join-Path $env:USERPROFILE 'Desktop\TikTok Rust Lite.lnk') $env:TTL_SETUP_DESKTOP
             if ($env:TTL_SETUP_UNINSTALL -eq 'true') {
-                Sync-Link (Join-Path $dir 'TikTok LIVE Studio Lite.lnk') 'false'
-                Sync-Link (Join-Path $dir 'TikTok Studio Lite.lnk') 'false'
+                Sync-Link (Join-Path $dir 'TikTok Rust Lite.lnk') 'false'
             }
         "#;
         run_windows_command(
@@ -230,17 +278,12 @@ fn register_windows_uninstaller(install_dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let uninstall_exe = install_dir.join("Uninstall.exe");
-        let icon_ico = install_dir
-            .join(".runtime")
-            .join("resources")
-            .join("app")
-            .join("assets")
-            .join("icon.ico");
+        let icon_ico = install_dir.join("assets").join("tiktok-rust-lite.ico");
         let display_icon = if icon_ico.is_file() {
             icon_ico.to_string_lossy().into_owned()
         } else {
             install_dir
-                .join("tiktok-studio-lite.exe")
+                .join("tiktok-rust-lite.exe")
                 .to_string_lossy()
                 .into_owned()
         };
@@ -248,7 +291,7 @@ fn register_windows_uninstaller(install_dir: &Path) -> Result<(), String> {
         let reg_entries = [
             ("DisplayName", "REG_SZ", APP_NAME.to_string()),
             ("DisplayVersion", "REG_SZ", APP_VERSION.to_string()),
-            ("Publisher", "REG_SZ", "TikTok LIVE Studio Lite".to_string()),
+            ("Publisher", "REG_SZ", "TikTok Rust Lite".to_string()),
             (
                 "InstallLocation",
                 "REG_SZ",
@@ -289,7 +332,7 @@ fn remove_if_present(
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!(
-            "Cannot remove {}: {e}. Close Studio Lite and retry.",
+            "Cannot remove {}: {e}. Close TikTok Rust Lite and retry.",
             path.display()
         )),
     }
@@ -662,7 +705,7 @@ impl SetupApp {
                 if committing.swap(true, Ordering::SeqCst) {
                     return Err("Installation cancelled.".into());
                 }
-                emit(0.94, "Activating Studio Lite...".into());
+                emit(0.94, "Activating TikTok Rust Lite...".into());
                 if reuse {
                     cleanup_stale_staged_runtime_processes(&target_dir);
                 }
@@ -670,6 +713,9 @@ impl SetupApp {
                     repair.activate(&cancel)?;
                 }
                 stage.publish(&target_dir, &files)?;
+                remove_if_present(&target_dir.join("tiktok-studio-lite.exe"), |path| {
+                    std::fs::remove_file(path)
+                })?;
                 if let Some(engine) = prepared {
                     engine.activate(&cancel)?;
                 } else if reuse {
@@ -680,7 +726,7 @@ impl SetupApp {
                 register_windows_uninstaller(&target_dir)?;
                 sync_windows_shortcuts(&target_dir, create_start_menu, create_desktop, false)?;
                 emit(1.0, "Installation complete.".into());
-                Ok(target_dir.join("tiktok-studio-lite.exe"))
+                Ok(target_dir.join("tiktok-rust-lite.exe"))
             };
 
             let _ = tx.send(WorkerEvent::InstallDone(run()));
@@ -693,14 +739,14 @@ impl SetupApp {
             Ok(dir) if is_installation(&dir) => dir,
             _ => {
                 self.error_text =
-                    Some("Run Uninstall.exe from the Studio Lite installation folder.".into());
+                    Some("Run Uninstall.exe from the TikTok Rust Lite installation folder.".into());
                 return;
             }
         };
         self.error_text = None;
         self.stage = WizardStage::Working;
         self.progress_frac = 0.15;
-        self.status_text = "Removing TikTok LIVE Studio Lite...".into();
+        self.status_text = "Removing TikTok Rust Lite...".into();
 
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
@@ -711,7 +757,7 @@ impl SetupApp {
                 let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                 if exe != target_dir.join("Uninstall.exe") {
                     return Err(
-                        "Run Uninstall.exe from the Studio Lite installation folder.".into(),
+                        "Run Uninstall.exe from the TikTok Rust Lite installation folder.".into(),
                     );
                 }
                 if is_studio_runtime(&target_dir.join(".runtime")) {
@@ -1149,9 +1195,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(if uninstall_mode {
-                "Uninstall TikTok LIVE Studio Lite"
+                "Uninstall TikTok Rust Lite"
             } else {
-                "TikTok LIVE Studio Lite Setup"
+                "TikTok Rust Lite Setup"
             })
             .with_icon(Arc::new(make_window_icon()))
             .with_inner_size([560.0, 470.0])
@@ -1159,7 +1205,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "TikTok LIVE Studio Lite Setup",
+        "TikTok Rust Lite Setup",
         options,
         Box::new(move |cc| {
             let mut visuals = egui::Visuals::dark();

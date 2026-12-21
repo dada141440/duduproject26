@@ -551,9 +551,7 @@ mod tests {
 
     #[test]
     fn write_zip_entries_roundtrips_deflate_stored_and_rejects_unsafe_paths() {
-        let compressible = "TikTok LIVE Studio Lite scene payload "
-            .repeat(40)
-            .into_bytes();
+        let compressible = "TikTok Rust Lite scene payload ".repeat(40).into_bytes();
         let tiny_bin = b"\x89PNG\r\n\x1a\n".to_vec();
         let bytes = write_zip_entries(&[
             ("scenes.json".into(), compressible.clone()),

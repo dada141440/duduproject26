@@ -3,5 +3,9 @@ mod windows_version;
 
 fn main() {
     println!("cargo:rerun-if-changed=../windows_version.rs");
-    windows_version::embed("TikTok LIVE Studio Lite");
+    println!("cargo:rerun-if-changed=../../assets/tiktok-rust-lite.ico");
+    windows_version::embed_with_icon(
+        "TikTok Rust Lite",
+        Some(std::path::Path::new("../../assets/tiktok-rust-lite.ico")),
+    );
 }

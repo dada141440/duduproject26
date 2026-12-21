@@ -274,7 +274,7 @@ impl StudioLiteApp {
 
     pub(super) fn logout_account(&mut self) {
         let Some(client) = self.bridge.clone() else {
-            self.error_banner = Some("Restart Studio Lite to complete sign out.".into());
+            self.error_banner = Some("Restart TikTok Rust Lite to complete sign out.".into());
             return;
         };
         self.busy_label = Some("Signing out...".into());
@@ -300,6 +300,7 @@ impl StudioLiteApp {
         self.qr_texture = None;
         self.show_boost_cards_modal = false;
         self.boost_cards.clear();
+        self.boost_cards_error = None;
         self.boost_cards_fetched_session = false;
         self.clear_active_boost();
         self.live_feed.reset_for_new_room();

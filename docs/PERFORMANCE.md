@@ -1,8 +1,10 @@
-# Measuring Studio Lite performance
+# Measuring TikTok Rust Lite performance
 
 Use **Help > LIVE Diagnostics** to inspect capture, encoder and outgoing video statistics. Compare the same scene, frame rate, resolution and encoder over the same interval. Record which other apps are using the GPU. GPU utilization and encoder utilization are separate counters.
 
 Include the editor, bridge, MediaSDK and browser processes when reporting memory. In development builds, open **Help > Open Log Folder** to find memory samples. Older builds wrote them to `.userdata/memory.log`. Summed working sets can count shared pages multiple times. Private bytes measure committed memory and can include pages outside physical RAM.
+
+While LIVE, recording, and offline, the local Preview and Program canvases refresh at up to 30 FPS and 1280 pixels on the long edge by default. This lowers repeated preview/compositing work while leaving the encoder's configured frame rate and output resolution unchanged. Low Power Preview and memory pressure lower the preview budget further.
 
 **Smooth preview & 2-hour LIVE endurance tests on Windows, 16 December 2026**
 
@@ -16,6 +18,6 @@ The [buffer test](../crates/studio-app/src/win_preview/pool.rs) runs with `cargo
 
 ## Resource comparison (v1.6.3)
 
-![TikTok LIVE Studio vs Studio Lite v1.6.3 Benchmark](../assets/benchmark-comparison.png)
+![TikTok LIVE Studio vs TikTok Rust Lite v1.6.3 Benchmark](../assets/benchmark-comparison.png)
 
-*Measured on Windows 11 x64 (i5-13500HX · 16 GB RAM · RTX 4050): official TikTok LIVE Studio 1.41.2 vs Studio Lite v1.6.3.*
+*Measured on Windows 11 x64 (i5-13500HX · 16 GB RAM · RTX 4050): official TikTok LIVE Studio 1.41.2 vs TikTok Rust Lite v1.6.3.*

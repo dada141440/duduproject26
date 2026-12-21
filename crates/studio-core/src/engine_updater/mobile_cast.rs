@@ -333,12 +333,12 @@ pub fn commit_verified_mobile_cast_files(
             if std::fs::OpenOptions::new().write(true).open(&dst).is_err() {
                 let existing = std::fs::read(&dst).map_err(|e| {
                     format!(
-                        "File '{rel_path}' is locked by the running bridge/stream and could not be read ({e}). Stop the stream and close TikTok LIVE Studio Lite before updating Mobile Casting."
+                        "File '{rel_path}' is locked by the running bridge/stream and could not be read ({e}). Stop the stream and close TikTok Rust Lite before updating Mobile Casting."
                     )
                 })?;
                 md5_manifest.verify_file_bytes(rel_path, &existing).map_err(|_| {
                     format!(
-                        "File '{rel_path}' is locked by the running bridge/stream and its MD5 does not match the new package. Stop the stream and close TikTok LIVE Studio Lite before updating Mobile Casting."
+                        "File '{rel_path}' is locked by the running bridge/stream and its MD5 does not match the new package. Stop the stream and close TikTok Rust Lite before updating Mobile Casting."
                     )
                 })?;
                 skip_locked_valid = true;
@@ -367,12 +367,12 @@ pub fn commit_verified_mobile_cast_files(
             if dst.is_file() {
                 let existing = std::fs::read(&dst).map_err(|e| {
                     format!(
-                        "File '{rel_path}' became locked during update and could not be read ({e}). Stop the stream and close TikTok LIVE Studio Lite before retrying."
+                        "File '{rel_path}' became locked during update and could not be read ({e}). Stop the stream and close TikTok Rust Lite before retrying."
                     )
                 })?;
                 md5_manifest.verify_file_bytes(rel_path, &existing).map_err(|_| {
                     format!(
-                        "File '{rel_path}' is locked by the running bridge/stream and its MD5 does not match the new package. Stop the stream and close TikTok LIVE Studio Lite before retrying."
+                        "File '{rel_path}' is locked by the running bridge/stream and its MD5 does not match the new package. Stop the stream and close TikTok Rust Lite before retrying."
                     )
                 })?;
                 let _ = std::fs::remove_file(&tmp_path);
@@ -895,7 +895,7 @@ pub fn repair_mobile_cast_firewall(project_root: &Path) -> Result<(), String> {
                $rawApp = $r.ApplicationName; \
                if (-not $rawApp) {{ continue }} \
                $app = [Environment]::ExpandEnvironmentVariables($rawApp).Trim('\"'); \
-               if ($app -ieq $target -and ([int]$r.Action -eq 0 -or $r.Name -like 'TikTok LIVE Studio Lite (MediaSDK_Server*')) {{ \
+               if ($app -ieq $target -and ([int]$r.Action -eq 0 -or $r.Name -like 'TikTok Rust Lite (MediaSDK_Server*' -or $r.Name -like 'TikTok LIVE Studio Lite (MediaSDK_Server*')) {{ \
                  $toRemove += $r.Name; \
                }} \
              }} \
@@ -904,7 +904,7 @@ pub fn repair_mobile_cast_firewall(project_root: &Path) -> Result<(), String> {
              }} \
              foreach ($pair in @(@('TCP', 6), @('UDP', 17))) {{ \
                $rule = New-Object -ComObject HNetCfg.FwRule; \
-               $rule.Name = 'TikTok LIVE Studio Lite (MediaSDK_Server ' + $pair[0] + ')'; \
+               $rule.Name = 'TikTok Rust Lite (MediaSDK_Server ' + $pair[0] + ')'; \
                $rule.ApplicationName = $target; \
                $rule.Protocol = [int]$pair[1]; \
                $rule.Direction = 1; \

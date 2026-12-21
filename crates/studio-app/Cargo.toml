@@ -7,14 +7,15 @@ license.workspace = true
 publish = false
 
 [[bin]]
-name = "tiktok-studio-lite"
+name = "tiktok-rust-lite"
 path = "src/main.rs"
 
 [dependencies]
 crc32fast = "1"
 studio-core = { path = "../studio-core" }
 eframe = "0.31"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+egui_dock = { version = "0.16", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 qrcode = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

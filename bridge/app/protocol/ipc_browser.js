@@ -474,7 +474,8 @@ function buildSceneLayerSignature(layer) {
     kind: normKind,
     sourceKey: (layer && layer.sourceKey) || '',
     imagePath: (layer && layer.imagePath) || '',
-    assetRev: IMAGE_BACKED_LAYER_KINDS.has(normKind)
+    assetRev: IMAGE_BACKED_LAYER_KINDS.has(normKind) ||
+      (normKind === 'media' && layer && layer.animatedText === true)
       ? `ar:${payload && payload.assetRev !== undefined && payload.assetRev !== null ? String(payload.assetRev) : ''}`
       : undefined,
     mediaPath: (layer && layer.mediaPath) || '',

@@ -1,4 +1,4 @@
-# Contributing to TikTok LIVE Studio Lite
+# Contributing to TikTok Rust Lite
 
 Thank you for contributing! Please review the ground rules below before opening a pull request.
 
@@ -22,7 +22,7 @@ Thank you for contributing! Please review the ground rules below before opening 
 
 ## Hard Rules
 
-1. **No proprietary binaries**: Never commit TikTok/ByteDance executables, `.dll`, `.node`, `.asar`, `.pak`, `.ico`, or generated `mediasdk_proto.json` files.
+1. **No proprietary binaries**: Never commit TikTok/ByteDance executables, `.dll`, `.node`, `.asar`, `.pak`, proprietary icons, or generated `mediasdk_proto.json` files. Project-owned artwork such as `assets/tiktok-rust-lite.ico` is allowed.
 2. **Preserve attribution and provenance**: Do not alter `LICENSE` (GPL-3.0-only), `NOTICE`, provenance comments (`port of`, `mirrors`, `verified from main-bundle.js`), or `reference-js/rust/*/recorded-from.json` and `cases.jsonl` fixtures.
 3. **Document every `unsafe` block**: `[workspace.lints.clippy]` enforces `undocumented_unsafe_blocks`. Every `unsafe` block must explain the exact memory/FFI invariants it relies on.
 4. **Conventional Commits**: Prefix commits with `feat:`, `fix:`, `security:`, `reliability:`, `refactor:`, `chore:`, or `docs:`.

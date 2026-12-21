@@ -1,14 +1,10 @@
-pub fn embed(description: &str) {
-    embed_with_icon(description, None);
-}
-
 pub fn embed_with_icon(description: &str, icon: Option<&std::path::Path>) {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let mut resource = tauri_winres::WindowsResource::new();
     resource
-        .set("ProductName", "TikTok LIVE Studio Lite")
+        .set("ProductName", "TikTok Rust Lite")
         .set("FileDescription", description);
     if let Some(icon) = icon {
         resource.set_icon(icon.to_str().expect("UTF-8 icon path"));

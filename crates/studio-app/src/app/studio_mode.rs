@@ -1,43 +1,6 @@
 use super::*;
 use crate::obs_model::canonical_avatar_key;
 
-// The generic ladder can choose 720p60 after 1080p30. MediaSDK shares
-// the Program canvas with scene transforms, so never resize it during LIVE.
-fn constrain_live_adaptation(
-    mut next: AutoAdaptDecision,
-    current: (i32, i32, i32, i32),
-) -> Option<AutoAdaptDecision> {
-    let (w, h, fps, kbps) = current;
-    if next.action != "downgrade" || next.fps <= 0 || next.bitrate_kbps <= 0 {
-        return None;
-    }
-    next.width = w;
-    next.height = h;
-    next.fps = next.fps.min(fps);
-    next.bitrate_kbps = next.bitrate_kbps.min(kbps);
-    if next.fps == fps && next.bitrate_kbps == kbps {
-        return None;
-    }
-    next.min_bitrate_kbps = next.min_bitrate_kbps.clamp(1, next.bitrate_kbps);
-    next.abr_strategy = json!({"up":next.bitrate_kbps,"down":next.min_bitrate_kbps}).to_string();
-    Some(next)
-}
-
-fn highlight_message(result: &str) -> &'static str {
-    match result {
-        "accepted" => "TikTok accepted the highlight. Check LIVE Center after processing.",
-        "offline" => "Highlights require an active TikTok LIVE.",
-        "unavailable" => "TikTok has not enabled highlights for this account or LIVE.",
-        "early" => "Wait until you have been LIVE for 2 minutes.",
-        "busy" => "A highlight was just requested. Please wait.",
-        "conflict" => {
-            "Global highlight shortcut unavailable. Choose another in Settings > Hotkeys."
-        }
-        "rejected" => "TikTok declined this highlight.",
-        _ => "Highlight unconfirmed. Check LIVE Center before trying again.",
-    }
-}
-
 /// Converts raw internal/OS/IPC error messages into clean user-facing text without exposing
 /// internal pipe paths, OS error codes, or raw exit codes in the UI banner.
 fn friendly_user_error(raw: &str) -> String {
@@ -93,36 +56,13 @@ fn browser_hit_uv(layer: &ObsLayer, bounds: Rect) -> Rect {
     uv
 }
 
-// Keep the selected frame independent of instantaneous picking.
-const DEFAULT_IDLE_FRAME: Rect = Rect::from_min_max(
-    // Centered 30% of viewport width and height before the first alert.
-    Pos2::new(0.35, 0.35),
-    Pos2::new(0.65, 0.65),
-);
-
-fn remember_browser_frame(memo: &mut HashMap<String, Rect>, layer: &ObsLayer, bounds: Rect) {
-    let rect = bounds.intersect(FULL_VIEWPORT);
-    if !rect.is_positive()
-        || rect.width() * layer.source_width < 24.0
-        || rect.height() * layer.source_height < 24.0
-        || rect.area() >= 0.9
-    {
-        return;
-    }
-    memo.entry(layer.id.clone())
-        .and_modify(|m| *m = m.union(rect))
-        .or_insert(rect);
-}
-
-fn selected_frame_uv(layer: &ObsLayer, content: Rect, memo: Option<Rect>) -> Rect {
-    if layer.kind != LayerKind::Browser {
-        return content;
-    }
-    match (content.is_positive(), memo.filter(Rect::is_positive)) {
-        (true, Some(m)) => m.union(content),
-        (true, None) => content,
-        (false, Some(m)) => m,
-        (false, None) => DEFAULT_IDLE_FRAME,
+// Only the selected source gets a fallback frame. Canvas picking must still
+// pass through an empty browser to the sources underneath it.
+fn selected_frame_uv(layer: &ObsLayer, content: Rect) -> Rect {
+    if layer.kind == LayerKind::Browser && !content.is_positive() {
+        FULL_VIEWPORT
+    } else {
+        content
     }
 }
 
@@ -167,6 +107,7 @@ fn canvas_handle_hint(kind: LayerKind) -> &'static str {
 
 // Drag and snap the visible box, then invert its transform for the SDK. Never
 // resize the browser's viewport or persist a crop based on a transient alert.
+#[cfg(test)]
 fn drag_selection(
     drag: &mut ActiveCanvasDrag,
     layer: &mut ObsLayer,
@@ -174,6 +115,18 @@ fn drag_selection(
     cw: f32,
     ch: f32,
     shift: bool,
+) -> SnapGuides {
+    drag_selection_with_threshold(drag, layer, delta, cw, ch, shift, 12.0)
+}
+
+fn drag_selection_with_threshold(
+    drag: &mut ActiveCanvasDrag,
+    layer: &mut ObsLayer,
+    delta: Vec2,
+    cw: f32,
+    ch: f32,
+    shift: bool,
+    snap_threshold: f32,
 ) -> SnapGuides {
     if drag.cropping {
         layer.drag_media_crop(drag.handle, delta);
@@ -187,7 +140,7 @@ fn drag_selection(
         drag.handle,
         delta,
         Vec2::new(cw, ch),
-        12.0,
+        snap_threshold,
         preserve_aspect,
     );
     if uv != FULL_VIEWPORT {
@@ -299,55 +252,6 @@ fn stop_broadcast_output(
     stopped.map(|_| ())
 }
 
-const PINNED_RECENT_FEED_AVATARS: usize = 32;
-
-/// Evicts oldest avatar entries until `textures.len() < max_entries`.
-/// Prefers evicting avatars no longer in the Live Feed first, then older off-screen
-/// feed entries while pinning the host, active alert, and most recent rows.
-fn evict_avatar_cache<T, R>(
-    textures: &mut HashMap<String, T>,
-    raw_images: &mut HashMap<String, R>,
-    lru: &mut VecDeque<String>,
-    max_entries: usize,
-    active_canon: &HashSet<&str>,
-    pinned_canon: &HashSet<&str>,
-) {
-    if max_entries == 0 {
-        textures.clear();
-        raw_images.clear();
-        lru.clear();
-        return;
-    }
-    for protected in [active_canon, pinned_canon] {
-        let scan_limit = lru.len();
-        for _ in 0..scan_limit {
-            if textures.len() < max_entries {
-                return;
-            }
-            let Some(candidate) = lru.pop_front() else {
-                break;
-            };
-            if !textures.contains_key(&candidate) {
-                raw_images.remove(&candidate);
-                continue;
-            }
-            if protected.contains(canonical_avatar_key(&candidate)) {
-                lru.push_back(candidate);
-            } else {
-                textures.remove(&candidate);
-                raw_images.remove(&candidate);
-            }
-        }
-    }
-    while textures.len() >= max_entries {
-        let Some(candidate) = lru.pop_front() else {
-            break;
-        };
-        textures.remove(&candidate);
-        raw_images.remove(&candidate);
-    }
-}
-
 fn appended_feed_items(feed: &LiveFeedState, added: usize) -> std::ops::Range<usize> {
     // Each insertion can also evict an item from the front of the bounded feed.
     let len = feed.items.len();
@@ -407,19 +311,6 @@ thread_local! {
     };
 }
 
-fn reclaim_completed_upload_frames(frames: &mut Vec<Arc<ColorImage>>) {
-    let mut i = 0;
-    while i < frames.len() {
-        if Arc::strong_count(&frames[i]) == 1 {
-            if let Some(done) = Arc::into_inner(frames.swap_remove(i)) {
-                recycle_frame_buffer(done.pixels);
-            }
-        } else {
-            i += 1;
-        }
-    }
-}
-
 // A paused preview has no next upload to reclaim renderer references.
 pub(super) fn release_upload_frames() {
     IN_FLIGHT.with_borrow_mut(|frames| frames.clear());
@@ -435,7 +326,16 @@ fn upload_frame(
     options: TextureOptions,
 ) {
     IN_FLIGHT.with_borrow_mut(|frames| {
-        reclaim_completed_upload_frames(frames);
+        let mut i = 0;
+        while i < frames.len() {
+            if Arc::strong_count(&frames[i]) == 1 {
+                if let Some(done) = Arc::into_inner(frames.swap_remove(i)) {
+                    recycle_frame_buffer(done.pixels);
+                }
+            } else {
+                i += 1;
+            }
+        }
         track_frame(frames, &image);
     });
     let image = egui::ImageData::Color(image);
@@ -535,7 +435,8 @@ impl StudioLiteApp {
 
     pub(super) fn start_live_broadcast(&mut self) {
         if !self.mediasdk_ready {
-            self.error_banner = Some("The media engine is not ready. Restart Studio Lite.".into());
+            self.error_banner =
+                Some("The media engine is not ready. Restart TikTok Rust Lite.".into());
             return;
         }
         if !self.check_staged_runtime_version_guard(None) {
@@ -572,7 +473,7 @@ impl StudioLiteApp {
         let audio_bitrate_kbps = self.profile.audio_bitrate_kbps;
         let video_codec_name = self.profile.video_codec_name.clone();
         let preview_enabled = self.profile.preview_enabled;
-        let compact_preview = self.profile.compact_display();
+        let compact_preview = self.profile.low_power_preview;
         let uid = self.uid.clone();
         let auto_adapt_on = self.profile.auto_adapt_enabled;
 
@@ -648,10 +549,11 @@ impl StudioLiteApp {
             if status_code != 0 {
                 let prompt = room_resp["data"]["prompts"]
                     .as_str()
-                    .or_else(|| room_resp["data"]["message"].as_str());
-                let _ = tx.send(WorkerMsg::Error(
-                    crate::obs_model::format_create_room_rejection(status_code, prompt),
-                ));
+                    .or_else(|| room_resp["data"]["message"].as_str())
+                    .unwrap_or("Live access required on this account.");
+                let _ = tx.send(WorkerMsg::Error(format!(
+                    "Live room rejected ({status_code}): {prompt}"
+                )));
                 return;
             }
 
@@ -779,15 +681,6 @@ impl StudioLiteApp {
                 let _ = stop_broadcast_output(&client, &stream_id, &room_id);
                 return;
             }
-            diagnostics::Sample::new(
-                0,
-                (width, height, fps, bitrate_kbps),
-                &start_resp,
-                &StreamSyncAction::None,
-            )
-            .log_live();
-            let mut next_log = 0;
-            let mut was_stalled = false;
             optimize_bridge_response_pids(&start_resp);
 
             let _ = tx.send(WorkerMsg::LiveStarted {
@@ -796,8 +689,8 @@ impl StudioLiteApp {
             });
 
             let started = Instant::now();
-            let cur_w = width;
-            let cur_h = height;
+            let mut cur_w = width;
+            let mut cur_h = height;
             let mut cur_fps = fps;
             let mut cur_br = bitrate_kbps;
             let mut adapt_stress_streak: u32 = 0;
@@ -844,9 +737,6 @@ impl StudioLiteApp {
                         .as_str()
                         .map(str::trim)
                         .unwrap_or("");
-                    if !last_err.is_empty() {
-                        studio_core::diagnostic_log::error("live/rtmp", last_err);
-                    }
                     let rtmp = &stats["rtmp"];
                     let perf = &stats["perf"];
                     let send_br = rtmp["sendBitrate"].as_f64().unwrap_or(0.0);
@@ -862,24 +752,9 @@ impl StudioLiteApp {
                         last_resync_at.elapsed().as_secs(),
                         last_err,
                     );
-                    let sample = diagnostics::Sample::new(elapsed, output, &stats, &action);
-                    let stalled = !is_streaming_now
-                        || enc_fps < 1.0
-                        || send_br <= 0.0
-                        || !last_err.is_empty();
-                    if elapsed >= next_log
-                        || stalled != was_stalled
-                        || matches!(
-                            action,
-                            StreamSyncAction::ResyncStream { .. }
-                                | StreamSyncAction::GiveUpDisconnect(_)
-                        )
-                    {
-                        sample.log_live();
-                        next_log = elapsed + 15;
-                    }
-                    was_stalled = stalled;
-                    let _ = tx.send(WorkerMsg::LiveSample(sample));
+                    let _ = tx.send(WorkerMsg::LiveSample(diagnostics::Sample::new(
+                        elapsed, output, &stats, &action,
+                    )));
                     match action {
                         StreamSyncAction::SetAbrOffset(offset) => {
                             let _ = client.call(
@@ -1005,7 +880,7 @@ impl StudioLiteApp {
                             current_bitrate_kbps: cur_br,
                             is_portrait,
                         })
-                        && let Some(decision) = constrain_live_adaptation(decision, output)
+                        && decision.action == "downgrade"
                     {
                         let reconfigured = client.call(
                             "mediasdk.reconfigVideo",
@@ -1020,13 +895,11 @@ impl StudioLiteApp {
                             Duration::from_secs(8),
                         );
                         if reconfigured.is_ok() {
-                            next_log = 0;
+                            cur_w = decision.width;
+                            cur_h = decision.height;
                             cur_fps = decision.fps;
                             cur_br = decision.bitrate_kbps;
                             applied_adapt = Some(decision);
-                        }
-                        if reconfigured.is_err() {
-                            studio_core::diagnostic_log::error("live/adapt", "failed");
                         }
                         adapt_stress_streak = 0;
                         last_reconfig_at = Instant::now();
@@ -1042,7 +915,6 @@ impl StudioLiteApp {
                         adapt: applied_adapt,
                     });
                 } else {
-                    studio_core::diagnostic_log::error("live/stats", "failed");
                     let _ = tx.send(WorkerMsg::LiveSample(diagnostics::Sample::new(
                         elapsed,
                         output,
@@ -1163,7 +1035,6 @@ impl StudioLiteApp {
         self.live_feed.transport.clear();
         self.clear_active_boost();
         self.avatar_failed.clear();
-        self.avatar_failed.shrink_to_fit();
         // Reclaim transient viewer avatar textures & raw buffers that are no longer visible
         // in the retained feed or host header, then advise Windows to trim idle pages.
         let keep: HashSet<String> = self
@@ -1176,7 +1047,6 @@ impl StudioLiteApp {
                 (!self.host_avatar_url.is_empty())
                     .then(|| canonical_avatar_key(&self.host_avatar_url).to_string()),
             )
-            .chain(self.live_report.ranked_avatar_keys().map(str::to_owned))
             .collect();
         self.avatar_textures.retain(|k, _| keep.contains(k));
         self.avatar_textures.shrink_to_fit();
@@ -1184,19 +1054,11 @@ impl StudioLiteApp {
         self.avatar_raw_images.shrink_to_fit();
         self.avatar_lru.retain(|k| keep.contains(k));
         self.avatar_lru.shrink_to_fit();
-        if self.bridge.is_none() {
-            self.avatar_pending.clear();
-            self.avatar_pending.shrink_to_fit();
-        } else if self.avatar_pending.len() > crate::obs_model::MAX_AVATAR_PENDING {
-            self.avatar_pending.retain(|k| keep.contains(k));
-            self.avatar_pending.shrink_to_fit();
-        }
         trim_process_working_set();
     }
 
     fn output_disconnected(&mut self, bridge_lost: bool) {
         self.browser_bounds.clear();
-        self.browser_frame_memo.clear();
         if bridge_lost {
             self.bridge = None;
             self.ttnet_ready = false;
@@ -1217,10 +1079,10 @@ impl StudioLiteApp {
         self.clear_live_state();
         self.error_banner = Some(if self.is_recording {
             self.clear_recording_state();
-            "Media engine disconnected. The recording may be incomplete. Restart Studio Lite."
+            "Media engine disconnected. The recording may be incomplete. Restart TikTok Rust Lite."
                 .into()
         } else {
-            "Media engine disconnected. Restart Studio Lite.".into()
+            "Media engine disconnected. Restart TikTok Rust Lite.".into()
         });
     }
 
@@ -1236,10 +1098,7 @@ impl StudioLiteApp {
         } else {
             "obs_live_canvas_1"
         };
-        use studio_core::diagnostic_log::{Phase, ui_phase};
-        ui_phase(Phase::Upload);
         upload_frame(ctx, &mut self.preview_texture, name, img, tex_opts);
-        ui_phase(Phase::Preview);
         if let Some(tr) = &mut self.active_transition
             && !tr.target_program
             && tr.started_at.is_none()
@@ -1281,10 +1140,6 @@ impl StudioLiteApp {
                     if !self.hub.camera_busy {
                         self.hub.camera_active =
                             studio_core::engine_updater::is_camera_installed(&self.project_root);
-                        self.hub.camera_pending =
-                            studio_core::engine_updater::is_camera_uninstall_pending(
-                                &self.project_root,
-                            );
                     }
                     self.engine_bootstrap_open = false;
                     let bridge_ready_ver = client
@@ -1371,19 +1226,13 @@ impl StudioLiteApp {
                         self.qr_client_secret.clear();
                     }
                 }
-                WorkerMsg::HardwareLoaded {
-                    catalog: mut cat,
-                    cameras_enumerated,
-                } => {
+                WorkerMsg::HardwareLoaded(cat) => {
                     if !self
                         .bridge
                         .as_ref()
                         .is_some_and(|client| client.is_connected())
                     {
                         continue;
-                    }
-                    if !cameras_enumerated && self.hub.camera_active && cat.cameras.is_empty() {
-                        cat.cameras = std::mem::take(&mut self.catalog.cameras);
                     }
                     self.busy_label = None;
                     self.mediasdk_ready = true;
@@ -1430,7 +1279,19 @@ impl StudioLiteApp {
                 WorkerMsg::BoostCardsLoaded(cards) => {
                     if self.logged_in {
                         self.boost_cards_fetched_session = true;
+                        self.boost_cards_error = None;
                         self.boost_cards = cards;
+                    }
+                }
+                WorkerMsg::BoostCardsLoadFailed {
+                    message,
+                    report_error,
+                } => {
+                    if self.logged_in {
+                        self.boost_cards_error = Some(message.clone());
+                        if report_error {
+                            self.error_banner = Some(friendly_user_error(&message));
+                        }
                     }
                 }
                 WorkerMsg::BoostCardConsumed { task_id, end_time } => {
@@ -1475,7 +1336,6 @@ impl StudioLiteApp {
                                 }
                                 if idx == preview {
                                     self.preview_scene_gen = self.preview_scene_gen.wrapping_add(1);
-                                    self.preview_frames_after_sync = 0;
                                 }
                             }
                             break;
@@ -1572,21 +1432,10 @@ impl StudioLiteApp {
                     self.profile.live_feed_settings.alert_bg_image_path = path;
                     self.alert_bg_cached_image = None;
                     self.alert_last_rendered_key.clear();
-                    self.alert_preview_texture = None;
-                    self.alert_web_debounce_until = None;
                     self.save_profile();
                     if let Some(id) = self.edit_source_layer_id.clone() {
                         self.trigger_test_alert(&id, LiveFeedKind::Follow);
                     }
-                }
-                WorkerMsg::AlertCardRendered {
-                    layer_id,
-                    path,
-                    width,
-                    height,
-                    seq,
-                } => {
-                    self.handle_alert_card_rendered(layer_id, path, width, height, seq);
                 }
                 WorkerMsg::ScenesExported(path) => {
                     self.scene_export_busy = false;
@@ -1628,7 +1477,6 @@ impl StudioLiteApp {
                     match saved_path {
                         Ok(path) => self.record_output_path = path,
                         Err(err) => {
-                            studio_core::diagnostic_log::error("recording", &err);
                             self.error_banner = Some(format!("Recording failed: {err}"));
                         }
                     }
@@ -1684,7 +1532,6 @@ impl StudioLiteApp {
                     } = match result {
                         Ok(layers) => layers,
                         Err(err) => {
-                            studio_core::diagnostic_log::error("scene/sync", &err);
                             self.scene_synced_once = false;
                             self.error_banner = Some(err);
                             continue;
@@ -1739,9 +1586,10 @@ impl StudioLiteApp {
                             })
                         }));
                 }
-                WorkerMsg::HighlightResult { room, result } => {
-                    if self.is_live && self.active_room_id == room {
-                        self.host_notices.show_message(highlight_message(&result));
+                WorkerMsg::ZoomFollowUpdated(result) => {
+                    self.zoom_follow_inflight.store(false, Ordering::SeqCst);
+                    if let Err(err) = result {
+                        self.error_banner = Some(format!("Cursor zoom update failed: {err}"));
                     }
                 }
                 WorkerMsg::LiveStarted { room_id, stream_id } => {
@@ -1792,7 +1640,6 @@ impl StudioLiteApp {
                 }
                 WorkerMsg::LiveDropped(reason) => {
                     self.busy_label = None;
-                    studio_core::diagnostic_log::error("live/dropped", &reason);
                     let clean_reason = friendly_user_error(&reason);
                     self.live_report.finish_session(
                         &self.live_feed,
@@ -1825,13 +1672,9 @@ impl StudioLiteApp {
                             &self.host_avatar_url,
                             &content,
                         );
-                        self.live_report.record_host_chat(
-                            &self.nickname,
-                            &content,
-                            &self.host_avatar_url,
-                        );
+                        self.live_report.record_host_chat(&self.nickname, &content);
                     } else if let Some(err) = error {
-                        studio_core::diagnostic_log::error("live/chat", &err);
+                        self.live_chat_draft = content;
                         self.error_banner = Some(err);
                     }
                 }
@@ -1872,9 +1715,9 @@ impl StudioLiteApp {
                         self.avatar_failed.remove(&store_key);
                         // Store strictly one entry per canonical URL (zero duplicate RgbaImage
                         // clones or rotating-token leaks) and never evict visible avatars.
-                        let max_avatar_textures = crate::obs_model::MAX_AVATAR_TEXTURES;
+                        const MAX_AVATAR_TEXTURES: usize = 512;
                         if !self.avatar_textures.contains_key(&store_key)
-                            && self.avatar_textures.len() >= max_avatar_textures
+                            && self.avatar_textures.len() >= MAX_AVATAR_TEXTURES
                         {
                             let active_canon: HashSet<&str> = self
                                 .live_feed
@@ -1892,32 +1735,21 @@ impl StudioLiteApp {
                                         .then(|| canonical_avatar_key(&self.host_avatar_url)),
                                 )
                                 .collect();
-                            let pinned_canon: HashSet<&str> = self
-                                .live_feed
-                                .items
-                                .iter()
-                                .rev()
-                                .take(PINNED_RECENT_FEED_AVATARS)
-                                .filter(|it| !it.avatar_url.is_empty())
-                                .map(|it| canonical_avatar_key(&it.avatar_url))
-                                .chain(
-                                    self.active_alert
-                                        .as_ref()
-                                        .map(|(it, _)| canonical_avatar_key(&it.avatar_url)),
-                                )
-                                .chain(
-                                    (!self.host_avatar_url.is_empty())
-                                        .then(|| canonical_avatar_key(&self.host_avatar_url)),
-                                )
-                                .collect();
-                            evict_avatar_cache(
-                                &mut self.avatar_textures,
-                                &mut self.avatar_raw_images,
-                                &mut self.avatar_lru,
-                                max_avatar_textures,
-                                &active_canon,
-                                &pinned_canon,
-                            );
+                            let scan_limit = self.avatar_lru.len();
+                            for _ in 0..scan_limit {
+                                if self.avatar_textures.len() < MAX_AVATAR_TEXTURES {
+                                    break;
+                                }
+                                let Some(candidate) = self.avatar_lru.pop_front() else {
+                                    break;
+                                };
+                                if active_canon.contains(canonical_avatar_key(&candidate)) {
+                                    self.avatar_lru.push_back(candidate);
+                                } else {
+                                    self.avatar_textures.remove(&candidate);
+                                    self.avatar_raw_images.remove(&candidate);
+                                }
+                            }
                         }
                         let raw: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
                         if let Some(rgba) =
@@ -1928,12 +1760,9 @@ impl StudioLiteApp {
                         self.avatar_tex_seq = self.avatar_tex_seq.wrapping_add(1);
                         let tex_name = format!("live_avatar_{}", self.avatar_tex_seq);
                         let tex = ctx.load_texture(tex_name, img, TextureOptions::LINEAR);
-                        if self.avatar_textures.contains_key(&store_key)
-                            && let Some(pos) = self.avatar_lru.iter().position(|k| k == &store_key)
-                        {
-                            self.avatar_lru.remove(pos);
+                        if !self.avatar_textures.contains_key(&store_key) {
+                            self.avatar_lru.push_back(store_key.clone());
                         }
-                        self.avatar_lru.push_back(store_key.clone());
                         self.avatar_textures.insert(store_key.clone(), tex);
                         self.wish_image_ready(&url);
                         if self.active_alert.as_ref().is_some_and(|(it, _)| {
@@ -1943,12 +1772,16 @@ impl StudioLiteApp {
                             self.alert_last_rendered_key.clear();
                         }
                     } else {
-                        crate::obs_model::record_avatar_failure(
-                            &mut self.avatar_failed,
-                            store_key,
-                            &url,
-                            Instant::now(),
-                        );
+                        if self.avatar_failed.len() >= 256 {
+                            self.avatar_failed.clear();
+                        }
+                        let prev_tries = self
+                            .avatar_failed
+                            .get(&store_key)
+                            .or_else(|| self.avatar_failed.get(&url))
+                            .map_or(0, |(_, n)| *n);
+                        self.avatar_failed
+                            .insert(store_key, (Instant::now(), prev_tries.saturating_add(1)));
                     }
                 }
                 WorkerMsg::TelemetryTick {
@@ -2074,18 +1907,13 @@ impl StudioLiteApp {
                                     format!("Engine v{ver} ready (Standalone)");
                                 self.busy_label = Some("Starting engine...".into());
                                 if self.win32_window_icons.is_none()
-                                    && let Some(icon) =
-                                        load_official_tiktok_icon(&self.project_root)
+                                    && let Some(icon) = load_app_brand_icon(&self.project_root)
                                 {
                                     self.win32_window_icons =
                                         OwnedWin32WindowIcons::load_from_ico(&icon.ico_path);
                                     self.win32_icons_applied = false;
                                 }
-                                Self::spawn_bridge_boot(
-                                    self.project_root.clone(),
-                                    self.eager_cameras_for_boot(),
-                                    self.tx.clone(),
-                                );
+                                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
                             }
                         }
                         Err(err) => {
@@ -2098,49 +1926,27 @@ impl StudioLiteApp {
                                 && self.bridge.is_none()
                             {
                                 self.busy_label = Some("Restarting engine...".into());
-                                Self::spawn_bridge_boot(
-                                    self.project_root.clone(),
-                                    self.eager_cameras_for_boot(),
-                                    self.tx.clone(),
-                                );
+                                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
                             }
                         }
                     }
                 }
                 WorkerMsg::CameraProgress(prog) => {
+                    let frac = prog.downloaded_bytes as f32 / prog.total_bytes.max(1) as f32;
                     self.hub.camera_busy = true;
-                    self.hub.camera_status = prog.stage.clone();
-                    if self.bridge.is_none() {
-                        let frac = prog.downloaded_bytes as f32 / prog.total_bytes.max(1) as f32;
-                        self.busy_label = Some(format!(
-                            "Preparing camera support... {:.0}%",
-                            (frac * 100.0).clamp(0.0, 100.0)
-                        ));
-                    }
-                    self.hub.camera_progress = Some(prog);
+                    self.busy_label = Some(format!(
+                        "Preparing camera support... {:.0}%",
+                        (frac * 100.0).clamp(0.0, 100.0)
+                    ));
                 }
                 WorkerMsg::CameraInstalled(result) => {
                     self.hub.camera_busy = false;
-                    self.hub.camera_progress = None;
                     self.hub.camera_active =
                         studio_core::engine_updater::is_camera_installed(&self.project_root);
-                    self.hub.camera_pending =
-                        studio_core::engine_updater::is_camera_uninstall_pending(
-                            &self.project_root,
-                        );
-                    match result {
-                        Ok(()) => {
-                            self.hub.camera_status.clear();
-                            if self.bridge.is_some() {
-                                self.refresh_sources_with_cameras();
-                            }
-                            if self.profile_uses_camera() {
-                                self.mark_scene_dirty();
-                            }
-                        }
-                        Err(err) => {
-                            self.hub.camera_status = err;
-                        }
+                    if let Err(err) = result {
+                        self.error_banner = Some(format!(
+                            "Camera support could not be prepared ({err}). It will retry on the next launch."
+                        ));
                     }
                     if self.bridge.is_none() {
                         self.busy_label = Some("Starting engine...".into());
@@ -2200,7 +2006,6 @@ impl StudioLiteApp {
                     }
                 }
                 WorkerMsg::Error(err) => {
-                    studio_core::diagnostic_log::error("app/worker", &err);
                     self.busy_label = None;
                     self.error_banner = Some(friendly_user_error(&err));
                 }
@@ -2211,14 +2016,7 @@ impl StudioLiteApp {
             let bridge_lost = !client.is_connected();
             let mut sdk_lost = false;
             for (evt, data) in client.drain_events() {
-                if evt == "highlight.result" {
-                    if self.is_live && data["roomId"] == self.active_room_id {
-                        self.host_notices.show_message(highlight_message(
-                            data["result"].as_str().unwrap_or("unknown"),
-                        ));
-                    }
-                } else if evt == "mediasdk.disconnected" {
-                    studio_core::diagnostic_log::error("media/sdk", "disconnected");
+                if evt == "mediasdk.disconnected" {
                     sdk_lost = true;
                 } else if evt == "audio.defaultDeviceChanged" {
                     if let Some(id) = data["defaultMicId"].as_str()
@@ -2299,7 +2097,7 @@ impl StudioLiteApp {
                         for index in appended_feed_items(&self.live_feed, added) {
                             let item = &self.live_feed.items[index];
                             let enabled = match item.kind {
-                                LiveFeedKind::Follow | LiveFeedKind::Subscribe => allow_follow,
+                                LiveFeedKind::Follow => allow_follow,
                                 LiveFeedKind::Gift => allow_gift,
                                 LiveFeedKind::Share => allow_share,
                                 _ => false,
@@ -2314,7 +2112,7 @@ impl StudioLiteApp {
                         && let Some(alert_kind) =
                             detect_alert_sound_kind(&data, &self.profile.live_feed_settings)
                         && match alert_kind {
-                            LiveFeedKind::Follow | LiveFeedKind::Subscribe => allow_follow,
+                            LiveFeedKind::Follow => allow_follow,
                             LiveFeedKind::Gift => allow_gift,
                             LiveFeedKind::Share => allow_share,
                             _ => false,
@@ -2351,7 +2149,6 @@ impl StudioLiteApp {
                             .as_str()
                             .unwrap_or("Open Properties and select the source again.")
                             .trim_start_matches("Error: ");
-                        studio_core::diagnostic_log::error("capture/source", hint);
                         self.error_banner = Some(format!("Cannot capture {}: {hint}", layer.name));
                     }
                 } else if evt == "browser.bounds" {
@@ -2359,18 +2156,10 @@ impl StudioLiteApp {
                         && let Ok([left, top, right, bottom]) =
                             <[f32; 4] as serde::Deserialize>::deserialize(&data["bounds"])
                     {
-                        let rect =
-                            Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom));
-                        self.browser_bounds.insert(id.to_owned(), rect);
-                        if let Some(layer) = self
-                            .profile
-                            .scenes
-                            .iter()
-                            .flat_map(|s| &s.layers)
-                            .find(|l| l.id == id && l.kind == LayerKind::Browser)
-                        {
-                            remember_browser_frame(&mut self.browser_frame_memo, layer, rect);
-                        }
+                        self.browser_bounds.insert(
+                            id.to_owned(),
+                            Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom)),
+                        );
                     }
                 } else if evt == "browser.status" {
                     let layer_id = data["layerId"].as_str().unwrap_or("").trim();
@@ -2467,9 +2256,6 @@ impl StudioLiteApp {
                 }
             }
             // Drain final host control notices before releasing a broken bridge.
-            if bridge_lost {
-                studio_core::diagnostic_log::error("bridge/process", "disconnected");
-            }
             if bridge_lost || sdk_lost {
                 self.output_disconnected(bridge_lost);
             }
@@ -2479,14 +2265,6 @@ impl StudioLiteApp {
         let (preview, program) = self
             .preview_worker
             .take_frames(self.preview_scene_gen, self.program_scene_gen);
-        self.sample_preview(if self.studio_mode {
-            program.is_some()
-        } else {
-            preview.is_some()
-        });
-        if preview.is_none() && program.is_none() {
-            IN_FLIGHT.with_borrow_mut(reclaim_completed_upload_frames);
-        }
         if let Some(image) = preview {
             if self.scene_synced_once {
                 self.preview_frames_after_sync = self.preview_frames_after_sync.saturating_add(1);
@@ -2557,26 +2335,6 @@ impl StudioLiteApp {
         });
     }
 
-    fn selected_transform_uv(&self, layer: &ObsLayer) -> Rect {
-        if let Some(drag) = &self.active_drag
-            && drag.layer_id == layer.id
-        {
-            return drag.hit_uv;
-        }
-        // Missing bounds during a reload mean no sample yet for the frame only.
-        let content =
-            if layer.kind == LayerKind::Browser && !self.browser_bounds.contains_key(&layer.id) {
-                Rect::NOTHING
-            } else {
-                self.selection_uv(layer)
-            };
-        let memo = self
-            .browser_frame_memo
-            .get(&layer.id)
-            .map(|&raw| browser_hit_uv(layer, raw));
-        selected_frame_uv(layer, content, memo)
-    }
-
     fn selection_uv(&self, layer: &ObsLayer) -> Rect {
         if layer.kind != LayerKind::Browser {
             return FULL_VIEWPORT;
@@ -2591,996 +2349,994 @@ impl StudioLiteApp {
             .map_or(FULL_VIEWPORT, |&b| browser_hit_uv(layer, b))
     }
 
-    pub(super) fn ui_central_obs_stage(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_CHROME)
-                    .inner_margin(Margin::symmetric(10, 6)),
-            )
-            .show(ctx, |ui| {
-                let panel_w = ui.available_width();
-                if let Some(err) = self.error_banner.clone() {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(46, 18, 24))
-                        .stroke(Stroke::new(1.0_f32, STATE_RED))
-                        .corner_radius(CornerRadius::same(5))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.set_width((panel_w - 22.0).max(200.0));
-                            ui.horizontal(|ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Dismiss").clicked() {
-                                        self.error_banner = None;
-                                    }
-                                    if self.bridge.is_none()
-                                        && !self.engine_download_inflight
-                                        && self.busy_label.is_none()
-                                        && ui.small_button("Retry Engine").clicked()
-                                    {
-                                        self.error_banner = None;
-                                        self.busy_label =
-                                            Some("Reconnecting streaming engine...".into());
-                                        Self::spawn_bridge_boot(
-                                            self.project_root.clone(),
-                                            self.eager_cameras_for_boot(),
-                                            self.tx.clone(),
-                                        );
-                                    }
-                                    let text_w = ui.available_width().max(80.0);
-                                    ui.add_sized(
-                                        [text_w, 18.0],
-                                        egui::Label::new(
-                                            RichText::new(&err)
-                                                .color(Color32::from_rgb(254, 205, 211))
-                                                .size(12.0),
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&err);
-                                });
-                            });
+    pub(super) fn ui_central_obs_stage(&mut self, ui: &mut egui::Ui) {
+        let panel_w = ui.available_width();
+        if let Some(err) = self.error_banner.clone() {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(46, 18, 24))
+                .stroke(Stroke::new(1.0_f32, STATE_RED))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.set_width((panel_w - 22.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Dismiss").clicked() {
+                                self.error_banner = None;
+                            }
+                            if self.bridge.is_none()
+                                && !self.engine_download_inflight
+                                && self.busy_label.is_none()
+                                && ui.small_button("Retry Engine").clicked()
+                            {
+                                self.error_banner = None;
+                                self.busy_label = Some("Reconnecting streaming engine...".into());
+                                Self::spawn_bridge_boot(self.project_root.clone(), self.tx.clone());
+                            }
+                            let text_w = ui.available_width().max(80.0);
+                            ui.add_sized(
+                                [text_w, 18.0],
+                                egui::Label::new(
+                                    RichText::new(&err)
+                                        .color(Color32::from_rgb(254, 205, 211))
+                                        .size(12.0),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&err);
                         });
-                    ui.add_space(6.0);
-                }
+                    });
+                });
+            ui.add_space(6.0);
+        }
 
-                if self.mediasdk_ready && let Some(window) = self.waiting_windows.first() {
-                    let name = window["name"].as_str().unwrap_or("window");
-                    ui.add(egui::Label::new(RichText::new(format!(
+        if self.mediasdk_ready
+            && let Some(window) = self.waiting_windows.first()
+        {
+            let name = window["name"].as_str().unwrap_or("window");
+            ui.add(egui::Label::new(RichText::new(format!(
                         "Waiting for {name} — open the game or app to reconnect, or select a window in Properties."
                     )).color(STATE_AMBER).size(12.0)).truncate());
-                    ui.add_space(4.0);
-                }
+            ui.add_space(4.0);
+        }
 
-                let total_avail = ui.available_rect_before_wrap();
-                let zoom_bar_h = 24.0_f32;
-                let context_bar_h = 38.0_f32;
-                let viewport_rect = Rect::from_min_max(
-                    total_avail.min,
-                    Pos2::new(
-                        total_avail.min.x + panel_w,
-                        (total_avail.max.y - zoom_bar_h - context_bar_h - 14.0)
-                            .max(total_avail.min.y + 80.0),
-                    ),
+        let total_avail = ui.available_rect_before_wrap();
+        let zoom_bar_h = 24.0_f32;
+        let context_bar_h = 38.0_f32;
+        let viewport_rect = Rect::from_min_max(
+            total_avail.min,
+            Pos2::new(
+                total_avail.min.x + panel_w,
+                (total_avail.max.y - zoom_bar_h - context_bar_h - 14.0)
+                    .max(total_avail.min.y + 80.0),
+            ),
+        );
+
+        let cw = self.profile.width as f32;
+        let ch = self.profile.height as f32;
+        let ppp = ui.ctx().pixels_per_point();
+
+        let (preview_vp_rect, program_vp_rect, transition_col_rect) = if self.studio_mode {
+            let mid_w = 104.0_f32;
+            let gap = 8.0_f32;
+            let half_w = ((viewport_rect.width() - mid_w - gap * 2.0) * 0.5)
+                .floor()
+                .max(120.0);
+            let left = Rect::from_min_max(
+                viewport_rect.min,
+                Pos2::new(viewport_rect.min.x + half_w, viewport_rect.max.y),
+            );
+            let mid = Rect::from_min_max(
+                Pos2::new(left.max.x + gap, viewport_rect.min.y),
+                Pos2::new(left.max.x + gap + mid_w, viewport_rect.max.y),
+            );
+            let right = Rect::from_min_max(
+                Pos2::new(mid.max.x + gap, viewport_rect.min.y),
+                viewport_rect.max,
+            );
+            (left, Some(right), Some(mid))
+        } else {
+            (viewport_rect, None, None)
+        };
+
+        let stage_empty = self.active_scene().layers.is_empty();
+        let sense = if stage_empty {
+            Sense::hover()
+        } else {
+            Sense::click_and_drag()
+        };
+        let (vp_resp, painter) = ui.allocate_painter(viewport_rect.size(), sense);
+        painter.rect(
+            preview_vp_rect,
+            CornerRadius::same(5),
+            BG_STAGE,
+            Stroke::new(1.0_f32, BORDER_DOCK),
+            StrokeKind::Inside,
+        );
+
+        let preview_inner = if self.studio_mode {
+            painter.text(
+                Pos2::new(preview_vp_rect.center().x, preview_vp_rect.min.y + 11.0),
+                egui::Align2::CENTER_CENTER,
+                format!("Preview: {}", self.active_scene().name),
+                FontId::proportional(11.5),
+                TEXT_SECONDARY,
+            );
+            Rect::from_min_max(
+                Pos2::new(preview_vp_rect.min.x, preview_vp_rect.min.y + 20.0),
+                preview_vp_rect.max,
+            )
+        } else {
+            preview_vp_rect
+        };
+
+        // Middle-mouse drag pans manual zoomed canvas
+        if matches!(self.canvas_zoom, CanvasZoomMode::Manual(_))
+            && vp_resp.hovered()
+            && ui.input(|i| i.pointer.middle_down())
+        {
+            let d = ui.input(|i| i.pointer.delta());
+            self.canvas_pan += d;
+        }
+
+        let (stage_rect, stage_phys_size, eff_scale) = compute_zoomed_stage_rect(
+            preview_inner,
+            cw,
+            ch,
+            self.canvas_zoom,
+            self.canvas_pan,
+            ppp,
+        );
+        self.last_stage_phys_size = Some(stage_phys_size);
+        self.last_canvas_scale = eff_scale;
+
+        let stage_painter = painter.with_clip_rect(preview_inner.shrink(2.0));
+        stage_painter.rect_filled(stage_rect, CornerRadius::ZERO, BG_CANVAS);
+
+        let mut normal_transition_drawn = false;
+        let mut clear_normal_transition = false;
+        if self.profile.preview_enabled
+            && !self.preview_paused_by_eco
+            && !self.studio_mode
+            && let Some(tr) = &self.active_transition
+            && !tr.target_program
+        {
+            let raw_t = tr.progress(Instant::now());
+            if raw_t < 1.0 {
+                let comp = compute_transition_composite(
+                    stage_rect,
+                    tr.kind,
+                    tr.direction,
+                    tr.color,
+                    raw_t,
                 );
-
-                let cw = self.profile.width as f32;
-                let ch = self.profile.height as f32;
-                let ppp = ui.ctx().pixels_per_point();
-
-                let (preview_vp_rect, program_vp_rect, transition_col_rect) = if self.studio_mode {
-                    let mid_w = 104.0_f32;
-                    let gap = 8.0_f32;
-                    let half_w = ((viewport_rect.width() - mid_w - gap * 2.0) * 0.5)
-                        .floor()
-                        .max(120.0);
-                    let left = Rect::from_min_max(
-                        viewport_rect.min,
-                        Pos2::new(viewport_rect.min.x + half_w, viewport_rect.max.y),
-                    );
-                    let mid = Rect::from_min_max(
-                        Pos2::new(left.max.x + gap, viewport_rect.min.y),
-                        Pos2::new(left.max.x + gap + mid_w, viewport_rect.max.y),
-                    );
-                    let right = Rect::from_min_max(
-                        Pos2::new(mid.max.x + gap, viewport_rect.min.y),
-                        viewport_rect.max,
-                    );
-                    (left, Some(right), Some(mid))
+                let to_tex = if stage_empty {
+                    None
                 } else {
-                    (viewport_rect, None, None)
+                    self.preview_texture.as_ref()
                 };
-
-                let stage_empty = self.active_scene().layers.is_empty();
-                let sense = if stage_empty {
-                    Sense::hover()
-                } else {
-                    Sense::click_and_drag()
-                };
-                let (vp_resp, painter) = ui.allocate_painter(viewport_rect.size(), sense);
-                painter.rect(
-                    preview_vp_rect,
-                    CornerRadius::same(5),
-                    BG_STAGE,
-                    Stroke::new(1.0_f32, BORDER_DOCK),
-                    StrokeKind::Inside,
+                paint_stage_with_transition(
+                    &stage_painter,
+                    stage_rect,
+                    tr.from_texture.as_ref(),
+                    to_tex,
+                    comp,
                 );
+                tr.request_next_frame(ui.ctx());
+                normal_transition_drawn = true;
+            } else {
+                clear_normal_transition = true;
+            }
+        }
+        if clear_normal_transition {
+            self.active_transition = None;
+        }
 
-                let preview_inner = if self.studio_mode {
-                    painter.text(
-                        Pos2::new(preview_vp_rect.center().x, preview_vp_rect.min.y + 11.0),
-                        egui::Align2::CENTER_CENTER,
-                        format!("Preview: {}", self.active_scene().name),
-                        FontId::proportional(11.5),
-                        TEXT_SECONDARY,
-                    );
-                    Rect::from_min_max(
-                        Pos2::new(preview_vp_rect.min.x, preview_vp_rect.min.y + 20.0),
-                        preview_vp_rect.max,
-                    )
-                } else {
-                    preview_vp_rect
-                };
-
-                // Middle-mouse drag pans manual zoomed canvas
-                if matches!(self.canvas_zoom, CanvasZoomMode::Manual(_))
-                    && vp_resp.hovered()
-                    && ui.input(|i| i.pointer.middle_down())
-                {
-                    let d = ui.input(|i| i.pointer.delta());
-                    self.canvas_pan += d;
+        if normal_transition_drawn {
+            // Transition frame already composited cleanly across stage_rect
+        } else if self.profile.preview_enabled
+            && !self.preview_paused_by_eco
+            && !stage_empty
+            && let Some(tex) = &self.preview_texture
+        {
+            stage_painter.image(
+                tex.id(),
+                stage_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else if self.preview_paused_by_eco && !stage_empty {
+            let banner = Rect::from_center_size(stage_rect.center(), Vec2::new(260.0, 56.0));
+            stage_painter.text(
+                Pos2::new(banner.center().x, banner.min.y + 12.0),
+                egui::Align2::CENTER_CENTER,
+                "Eco mode: preview paused while live",
+                FontId::proportional(12.0),
+                TEXT_SECONDARY,
+            );
+            let mut resume_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_center_size(
+                        Pos2::new(banner.center().x, banner.max.y - 14.0),
+                        Vec2::new(112.0, 26.0),
+                    ))
+                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            );
+            if resume_ui.button("Show Preview").clicked() {
+                self.profile.eco_mode = false;
+                self.save_profile();
+            }
+        } else {
+            for layer in &self.active_scene().layers {
+                if !layer.visible || !layer.kind.is_visual_renderable() {
+                    continue;
                 }
-
-                let (stage_rect, stage_phys_size, eff_scale) = compute_zoomed_stage_rect(
-                    preview_inner,
+                let lr = canvas_to_screen_rect(
+                    stage_rect,
                     cw,
                     ch,
-                    self.canvas_zoom,
-                    self.canvas_pan,
-                    ppp,
-                );
-                if self.last_stage_phys_size != Some(stage_phys_size) {
-                    self.last_stage_phys_size = Some(stage_phys_size);
-                    self.preview_frames_after_sync = 0;
-                }
-                self.last_canvas_scale = eff_scale;
-
-                let stage_painter = painter.with_clip_rect(preview_inner.shrink(2.0));
-                stage_painter.rect_filled(stage_rect, CornerRadius::ZERO, BG_CANVAS);
-
-                let mut normal_transition_drawn = false;
-                let mut clear_normal_transition = false;
-                if self.profile.preview_enabled
-                    && !self.preview_paused_by_eco
-                    && !self.studio_mode
-                    && let Some(tr) = &self.active_transition
-                    && !tr.target_program
-                {
-                    let raw_t = tr.progress(Instant::now());
-                    if raw_t < 1.0 {
-                        let comp = compute_transition_composite(
-                            stage_rect,
-                            tr.kind,
-                            tr.direction,
-                            tr.color,
-                            raw_t,
-                        );
-                        let to_tex = if stage_empty {
-                            None
-                        } else {
-                            self.preview_texture.as_ref()
-                        };
-                        paint_stage_with_transition(
-                            &stage_painter,
-                            stage_rect,
-                            tr.from_texture.as_ref(),
-                            to_tex,
-                            comp,
-                        );
-                        tr.request_next_frame(ui.ctx());
-                        normal_transition_drawn = true;
-                    } else {
-                        clear_normal_transition = true;
-                    }
-                }
-                if clear_normal_transition {
-                    self.active_transition = None;
-                }
-
-                if normal_transition_drawn {
-                    // Transition frame already composited cleanly across stage_rect
-                } else if self.profile.preview_enabled
-                    && !self.preview_paused_by_eco
-                    && !stage_empty
-                    && let Some(tex) = &self.preview_texture
-                {
-                    stage_painter.image(
-                        tex.id(),
-                        stage_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                } else if self.idle_probe.is_some_and(|(_,idle)|idle) && self.profile.preview_enabled && !stage_empty {
-                    stage_painter.text(stage_rect.center(),egui::Align2::CENTER_CENTER,
-                        "Preview idle • Move the mouse to resume",FontId::proportional(12.0),TEXT_SECONDARY);
-                } else if self.preview_paused_by_eco && !stage_empty {
-                    let banner =
-                        Rect::from_center_size(stage_rect.center(), Vec2::new(260.0, 56.0));
+                    layer.x,
+                    layer.y,
+                    layer.width,
+                    layer.height,
+                )
+                .intersect(stage_rect);
+                if lr.width() > 2.0 && lr.height() > 2.0 {
+                    stage_painter.rect_filled(lr, CornerRadius::ZERO, BG_DOCK);
                     stage_painter.text(
-                        Pos2::new(banner.center().x, banner.min.y + 12.0),
+                        lr.center(),
                         egui::Align2::CENTER_CENTER,
-                        "Eco mode: preview paused while live",
-                        FontId::proportional(12.0),
-                        TEXT_SECONDARY,
-                    );
-                    let mut resume_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(Rect::from_center_size(
-                                Pos2::new(banner.center().x, banner.max.y - 14.0),
-                                Vec2::new(112.0, 26.0),
-                            ))
-                            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-                    );
-                    if resume_ui.button("Show Preview").clicked() {
-                        self.profile.eco_mode = false;
-                        self.save_profile();
-                    }
-                } else {
-                    for layer in &self.active_scene().layers {
-                        if !layer.visible || !layer.kind.is_visual_renderable() {
-                            continue;
-                        }
-                        let lr = canvas_to_screen_rect(
-                            stage_rect,
-                            cw,
-                            ch,
-                            layer.x,
-                            layer.y,
-                            layer.width,
-                            layer.height,
-                        )
-                        .intersect(stage_rect);
-                        if lr.width() > 2.0 && lr.height() > 2.0 {
-                            stage_painter.rect_filled(lr, CornerRadius::ZERO, BG_DOCK);
-                            stage_painter.text(
-                                lr.center(),
-                                egui::Align2::CENTER_CENTER,
-                                layer_display_name(&layer.name),
-                                FontId::proportional(12.5),
-                                TEXT_SECONDARY,
-                            );
-                        }
-                    }
-                }
-
-                let mut overlay_card_btn_interacted = false;
-                if self.profile.preview_enabled && !self.preview_paused_by_eco && !stage_empty {
-                    let fw_needs_repair = self
-                        .mobile_cast_firewall
-                        .as_ref()
-                        .is_some_and(MobileCastFirewallStatus::needs_repair);
-                    let fw_has_block = self
-                        .mobile_cast_firewall
-                        .as_ref()
-                        .is_some_and(|f| f.has_block_rule);
-                    let mut trigger_firewall_repair = false;
-                    let mut trigger_firewall_recheck = false;
-                    let mut reconnect_layer_id: Option<String> = None;
-                    for layer in &self.active_scene().layers {
-                        if !layer.visible || layer.kind != LayerKind::MobileCast {
-                            continue;
-                        }
-                        let st = self.mobile_cast_states.get(&layer.id);
-                        if st.is_some_and(|s| s.state == "streaming") {
-                            continue;
-                        }
-                        let lr = canvas_to_screen_rect(
-                            stage_rect,
-                            cw,
-                            ch,
-                            layer.x,
-                            layer.y,
-                            layer.width,
-                            layer.height,
-                        )
-                        .intersect(stage_rect);
-                        if lr.width() < 90.0 || lr.height() < 60.0 {
-                            continue;
-                        }
-                        let proto = layer
-                            .payload
-                            .get("protocol")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(1) as u8;
-                        let is_wireless = matches!(proto, 0 | 1);
-                        if is_wireless
-                            && (self.mobile_cast_firewall.is_none()
-                                || (fw_needs_repair
-                                    && !self.mobile_cast_firewall_inflight
-                                    && self.last_mobile_cast_firewall_check.elapsed()
-                                        >= Duration::from_secs(6)))
-                        {
-                            trigger_firewall_recheck = true;
-                        }
-                        let default_rcv = if proto == 0 || proto == 2 {
-                            "TTLiveStudioAndroid"
-                        } else {
-                            "TTLiveStudioIOS"
-                        };
-                        let rcv = layer
-                            .payload
-                            .get("castName")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(default_rcv);
-                        let dev_model = st
-                            .map(|s| s.device_model.trim())
-                            .filter(|m| !m.is_empty());
-                        let (title, hint) = match proto {
-                            1 => (
-                                format!("iOS Wireless ({rcv})"),
-                                "Screen Mirroring (same Wi-Fi)",
-                            ),
-                            3 => (
-                                dev_model.map_or_else(
-                                    || "iOS Wired (USB)".into(),
-                                    |m| format!("{m} (USB)"),
-                                ),
-                                "Unlock iPhone & connect USB",
-                            ),
-                            0 => (
-                                format!("Android Wireless ({rcv})"),
-                                "TikTok > LIVE Studio > Cast",
-                            ),
-                            _ => (
-                                dev_model.map_or_else(
-                                    || "Android Wired (USB)".into(),
-                                    |m| format!("{m} (USB)"),
-                                ),
-                                "Connect USB & allow in TikTok",
-                            ),
-                        };
-                        let needs_fw_action = is_wireless && fw_needs_repair;
-                        let needs_reconnect = !needs_fw_action
-                            && st.is_some_and(|s| {
-                                matches!(s.state.as_str(), "waiting_video" | "error")
-                            });
-                        let sub: &str = match st.map(|s| s.state.as_str()) {
-                            Some("connected") => "Connected, waiting for video...",
-                            Some("waiting_video" | "error") => st
-                                .map(|s| s.message.trim())
-                                .filter(|m| !m.is_empty())
-                                .unwrap_or("Reconnect phone to retry"),
-                            _ if needs_fw_action => {
-                                if self.mobile_cast_firewall_inflight {
-                                    "Allowing firewall..."
-                                } else if fw_has_block {
-                                    "Blocked by Windows Firewall"
-                                } else {
-                                    "Firewall access required"
-                                }
-                            }
-                            _ => "Waiting for phone...",
-                        };
-                        let sub_col = if needs_fw_action || needs_reconnect {
-                            Color32::from_rgb(245, 195, 105)
-                        } else {
-                            TEXT_SECONDARY
-                        };
-                        let show_action_btn = (needs_fw_action || needs_reconnect)
-                            && lr.height() >= 88.0
-                            && lr.width() >= 124.0;
-                        let p = stage_painter.with_clip_rect(lr);
-                        let card_w = (lr.width() - 12.0).clamp(96.0, 260.0);
-                        let target_card_h = if show_action_btn { 84.0_f32 } else { 66.0_f32 };
-                        let card_h = target_card_h.min(lr.height() - 8.0);
-                        let card = Rect::from_center_size(lr.center(), Vec2::new(card_w, card_h));
-                        p.rect(
-                            card,
-                            CornerRadius::same(6),
-                            Color32::from_rgba_unmultiplied(15, 18, 26, 220),
-                            Stroke::new(1.0_f32, BORDER_CONTROL),
-                            StrokeKind::Inside,
-                        );
-                        let inner_card = card.shrink2(Vec2::new(8.0, 6.0));
-                        let mut card_ui = ui.new_child(
-                            egui::UiBuilder::new()
-                                .max_rect(inner_card)
-                                .id_salt(("mc_wait_card", &layer.id))
-                                .layout(Layout::top_down(Align::Center)),
-                        );
-                        card_ui.set_clip_rect(inner_card);
-                        card_ui.spacing_mut().item_spacing.y = 3.0;
-                        card_ui.add(
-                            egui::Label::new(
-                                RichText::new(title).color(TEXT_PRIMARY).size(11.5).strong(),
-                            )
-                            .truncate(),
-                        );
-                        card_ui.add(
-                            egui::Label::new(RichText::new(sub).color(sub_col).size(10.5))
-                                .truncate(),
-                        );
-                        if show_action_btn {
-                            card_ui.add_space(2.0);
-                            if needs_fw_action {
-                                let btn_lbl = if self.mobile_cast_firewall_inflight {
-                                    "Allowing..."
-                                } else {
-                                    "Allow Firewall"
-                                };
-                                let btn_resp = card_ui.add_enabled(
-                                    !self.mobile_cast_firewall_inflight,
-                                    egui::Button::new(
-                                        RichText::new(btn_lbl).color(Color32::WHITE).size(10.5),
-                                    )
-                                    .fill(OBS_BLUE_SELECTED)
-                                    .min_size(Vec2::new(104.0, 22.0)),
-                                );
-                                if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
-                                    overlay_card_btn_interacted = true;
-                                }
-                                if btn_resp.clicked() {
-                                    overlay_card_btn_interacted = true;
-                                    trigger_firewall_repair = true;
-                                }
-                            } else {
-                                let btn_resp = card_ui.add(
-                                    egui::Button::new(
-                                        RichText::new("Reconnect").color(Color32::WHITE).size(10.5),
-                                    )
-                                    .fill(OBS_BLUE_SELECTED)
-                                    .min_size(Vec2::new(92.0, 22.0)),
-                                );
-                                if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
-                                    overlay_card_btn_interacted = true;
-                                }
-                                if btn_resp.clicked() {
-                                    overlay_card_btn_interacted = true;
-                                    reconnect_layer_id = Some(layer.id.clone());
-                                }
-                            }
-                        } else if card.height() >= 58.0 {
-                            card_ui.add(
-                                egui::Label::new(RichText::new(hint).color(TEXT_MUTED).size(9.5))
-                                    .truncate(),
-                            );
-                        }
-                    }
-                    if let Some(lid) = reconnect_layer_id {
-                        self.reconnect_mobile_cast_layer(&lid);
-                    } else if trigger_firewall_repair {
-                        self.spawn_mobile_cast_firewall_repair();
-                    } else if trigger_firewall_recheck {
-                        self.spawn_mobile_cast_firewall_check(self.mobile_cast_firewall.is_some());
-                    }
-                }
-
-                if self.profile.show_canvas_grid {
-                    let grid_stroke =
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
-                    let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
-                        ppp
-                    } else {
-                        1.0
-                    };
-                    for frac in [1.0_f32 / 3.0, 2.0 / 3.0] {
-                        let vx = ((stage_rect.min.x + stage_rect.width() * frac) * safe_ppp)
-                            .round()
-                            / safe_ppp;
-                        let hy = ((stage_rect.min.y + stage_rect.height() * frac) * safe_ppp)
-                            .round()
-                            / safe_ppp;
-                        stage_painter.line_segment(
-                            [
-                                Pos2::new(vx, stage_rect.min.y),
-                                Pos2::new(vx, stage_rect.max.y),
-                            ],
-                            grid_stroke,
-                        );
-                        stage_painter.line_segment(
-                            [
-                                Pos2::new(stage_rect.min.x, hy),
-                                Pos2::new(stage_rect.max.x, hy),
-                            ],
-                            grid_stroke,
-                        );
-                    }
-                }
-
-                stage_painter.rect_stroke(
-                    stage_rect,
-                    CornerRadius::ZERO,
-                    Stroke::new(1.0_f32, Color32::from_rgb(45, 54, 70)),
-                    StrokeKind::Outside,
-                );
-
-                // Studio Mode: Center Transition column + Right Program canvas
-                if let (Some(mid_rect), Some(prog_rect)) = (transition_col_rect, program_vp_rect) {
-                    painter.rect(
-                        prog_rect,
-                        CornerRadius::same(5),
-                        BG_STAGE,
-                        Stroke::new(1.0_f32, BORDER_DOCK),
-                        StrokeKind::Inside,
-                    );
-                    let prog_name = self
-                        .profile
-                        .scenes
-                        .get(self.program_scene_idx_safe())
-                        .map_or("Program", |s| s.name.as_str());
-                    painter.text(
-                        Pos2::new(prog_rect.center().x, prog_rect.min.y + 11.0),
-                        egui::Align2::CENTER_CENTER,
-                        format!("Program: {prog_name}"),
-                        FontId::proportional(11.5),
-                        if self.is_live {
-                            ACCENT_CRIMSON
-                        } else {
-                            TEXT_SECONDARY
-                        },
-                    );
-                    let prog_inner = Rect::from_min_max(
-                        Pos2::new(prog_rect.min.x, prog_rect.min.y + 20.0),
-                        prog_rect.max,
-                    );
-                    let (prog_stage, _, _) = compute_zoomed_stage_rect(
-                        prog_inner,
-                        cw,
-                        ch,
-                        CanvasZoomMode::ScaleToWindow,
-                        Vec2::ZERO,
-                        ppp,
-                    );
-                    painter.rect_filled(prog_stage, CornerRadius::ZERO, BG_CANVAS);
-                    let prog_stage_empty = self
-                        .available_layers(self.program_scene_idx_safe())
-                        .iter()
-                        .all(|l| !l.visible || !l.kind.is_visual_renderable());
-                    let mut prog_transition_drawn = false;
-                    let mut clear_prog_transition = false;
-                    if let Some(tr) = &self.active_transition
-                        && tr.target_program
-                    {
-                        let raw_t = tr.progress(Instant::now());
-                        if raw_t < 1.0 {
-                            let comp = compute_transition_composite(
-                                prog_stage,
-                                tr.kind,
-                                tr.direction,
-                                tr.color,
-                                raw_t,
-                            );
-                            let to_tex = if prog_stage_empty {
-                                None
-                            } else {
-                                self.program_preview_texture.as_ref()
-                            };
-                            paint_stage_with_transition(
-                                &painter,
-                                prog_stage,
-                                tr.from_texture.as_ref(),
-                                to_tex,
-                                comp,
-                            );
-                            tr.request_next_frame(ui.ctx());
-                            prog_transition_drawn = true;
-                        } else {
-                            clear_prog_transition = true;
-                        }
-                    }
-                    if clear_prog_transition {
-                        self.active_transition = None;
-                    }
-                    if !prog_transition_drawn
-                        && !prog_stage_empty
-                        && let Some(tex) = self.program_preview_texture.as_ref()
-                    {
-                        painter.image(
-                            tex.id(),
-                            prog_stage,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
-                    painter.rect_stroke(
-                        prog_stage,
-                        CornerRadius::ZERO,
-                        Stroke::new(
-                            1.0_f32,
-                            if self.is_live {
-                                ACCENT_CRIMSON
-                            } else {
-                                Color32::from_rgb(45, 54, 70)
-                            },
-                        ),
-                        StrokeKind::Outside,
-                    );
-
-                    // Center Transition button stack
-                    let mut mid_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(Rect::from_center_size(
-                                mid_rect.center(),
-                                Vec2::new(mid_rect.width(), 88.0),
-                            ))
-                            .layout(Layout::top_down(Align::Center)),
-                    );
-                    mid_ui.spacing_mut().item_spacing.y = 6.0;
-                    if mid_ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Transition")
-                                    .color(Color32::WHITE)
-                                    .strong()
-                                    .size(12.0),
-                            )
-                            .fill(OBS_BLUE_SELECTED)
-                            .min_size(Vec2::new(mid_rect.width() - 4.0, 28.0)),
-                        )
-                        .on_hover_text("Push Preview to live Program")
-                        .clicked()
-                    {
-                        self.execute_studio_transition();
-                    }
-                    mid_ui.label(
-                        RichText::new(format!(
-                            "{}\n{} ms",
-                            self.profile.transition.kind.label(),
-                            self.profile.transition.duration_ms
-                        ))
-                        .color(TEXT_MUTED)
-                        .size(10.5),
-                    );
-                }
-
-                let scale_x = stage_rect.width() / cw.max(1.0);
-                let scale_y = stage_rect.height() / ch.max(1.0);
-                let on_screen = |bounds: Rect| canvas_to_screen_rect(
-                    stage_rect, cw, ch, bounds.left(), bounds.top(), bounds.width(), bounds.height(),
-                );
-
-                if !stage_empty
-                    && !overlay_card_btn_interacted
-                    && (vp_resp.clicked() || vp_resp.secondary_clicked())
-                    && let Some(pos) = vp_resp.interact_pointer_pos()
-                {
-                    let mut picked = None;
-                    for layer in self.active_scene().layers.iter().rev() {
-                        if !layer.visible {
-                            continue;
-                        }
-                        let uv = self.selection_uv(layer);
- let lr = on_screen(selection_rect(layer, uv));
-                        if uv.is_positive() && lr.contains(pos) {
-                            picked = Some(layer.id.clone());
-                            break;
-                        }
-                    }
-                    self.selected_layer_id = picked;
-                }
-
-                if !stage_empty
-                    && !overlay_card_btn_interacted
-                    && vp_resp.drag_started()
-                    && let Some(pos) = ui.input(|i| i.pointer.press_origin()).or_else(|| vp_resp.interact_pointer_pos())
-                {
-                    let mut started_drag = None;
-                    if let Some(sel_id) = &self.selected_layer_id
-                        && let Some(sel_layer) = self
-                            .active_scene()
-                            .layers
-                            .iter()
-                            .find(|l| &l.id == sel_id && l.visible)
-                    {
-                        let uv = self.selected_transform_uv(sel_layer);
-                        let lr = on_screen(selection_rect(sel_layer, uv));
-                        if uv.is_positive() && let Some(handle) = hit_test_handles(lr, pos, 9.0)
-                            && sel_layer.allows_drag(handle)
-                        {
-                            started_drag = Some((sel_layer.id.clone(), handle, uv));
-                        }
-                    }
-
-                    if started_drag.is_none() {
-                        for layer in self.active_scene().layers.iter().rev() {
-                            if !layer.visible || layer.locked {
-                                continue;
-                            }
-                            let uv = self.selection_uv(layer);
- let lr = on_screen(selection_rect(layer, uv));
-                            if uv.is_positive() && let Some(handle) = hit_test_handles(lr, pos, 9.0) {
-                                started_drag = Some((layer.id.clone(), handle, uv));
-                                break;
-                            }
-                        }
-                    }
-
-                    if let Some((layer_id, handle, hit_uv)) = started_drag {
-                        let raw_layer = self
-                            .active_scene()
-                            .layers
-                            .iter()
-                            .find(|l| l.id == layer_id)
-                            .cloned();
-                        if let Some(raw_layer) = raw_layer {
-                            self.pending_auto_frame_layers.remove(&layer_id);
-                            self.selected_layer_id = Some(layer_id);
-                            let mut drag = ActiveCanvasDrag::start(raw_layer, handle, hit_uv);
-                            // Latch Alt until mouse-up so releasing Alt first cannot stretch the clip.
-                            drag.cropping = drag.raw_layer.kind.supports_crop()
-                                && !drag.raw_layer.locked
-                                && handle != DragHandle::MoveInside
-                                && ui.input(|i| i.modifiers.alt);
-                            self.active_drag = Some(drag);
-                        }
-                    }
-                }
-
-                if vp_resp.dragged()
-                    && let Some(drag_state) = &mut self.active_drag
-                {
-                    let delta_screen = vp_resp.drag_delta();
-                    if delta_screen.length_sq() > 0.0 {
-                        let delta_canvas = Vec2::new(
-                            delta_screen.x / scale_x.max(0.01),
-                            delta_screen.y / scale_y.max(0.01),
-                        );
-                        let target_id = drag_state.layer_id.clone();
-                        let handle = drag_state.handle;
-                        let should_push =
-                            drag_state.last_bridge_push.elapsed() >= Duration::from_millis(100);
-                        if should_push {
-                            drag_state.last_bridge_push = Instant::now();
-                        }
-
-                        let mut updated_clone = None;
-                        let mut guides = SnapGuides::default();
-                        if let Some(l) = self
-                            .profile
-                            .scenes
-                            .get_mut(self.profile.active_scene_idx)
-                            .and_then(|s| s.layers.iter_mut().find(|l| l.id == target_id))
-                            && l.allows_drag(handle)
-                        {
-                            guides = drag_selection(drag_state, l, delta_canvas, cw, ch, ui.input(|i| i.modifiers.shift));
-                            if should_push { updated_clone = Some(l.clone()); }
-                        }
-                        self.snap_guides = guides;
-                        ui.ctx().request_repaint();
-                        if let Some(layer_copy) = updated_clone {
-                            self.push_single_layer_transform(&layer_copy);
-                        }
-                    }
-                }
-
-                if vp_resp.drag_stopped()
-                    && let Some(done_drag) = self.active_drag.take()
-                {
-                    self.snap_guides = SnapGuides::default();
-                    let found = self
-                        .active_scene()
-                        .layers
-                        .iter()
-                        .find(|l| l.id == done_drag.layer_id)
-                        .cloned();
-                    if let Some(l) = found {
-                        self.push_single_layer_transform(&l);
-                        self.save_profile();
-                    }
-                }
-
-                for layer in &self.active_scene().layers {
-                    if !layer.visible {
-                        continue;
-                    }
-                    if self.selected_layer_id.as_deref() == Some(layer.id.as_str()) {
-                        let uv = self.selected_transform_uv(layer);
-                        if !uv.is_positive() { continue; }
-                        let bounds = selection_rect(layer, uv);
-                        let lr = on_screen(bounds);
-                        let cropping = self.active_drag.as_ref().is_some_and(|d| d.layer_id == layer.id && d.cropping);
-                        let box_col = if cropping {
-                            Color32::from_rgb(60, 216, 145)
-                        } else if layer.locked {
-                            STATE_AMBER
-                        } else {
-                            ACCENT_CRIMSON
-                        };
-                        painter.rect_stroke(
-                            lr,
-                            CornerRadius::ZERO,
-                            Stroke::new(1.5_f32, box_col),
-                            StrokeKind::Outside,
-                        );
-
-                        for (handle, hp) in handle_positions(lr) {
-                            if layer.allows_drag(handle) {
-                                let hrect = Rect::from_center_size(hp, Vec2::splat(8.0));
-                                painter.rect_filled(hrect, CornerRadius::same(1), Color32::WHITE);
-                                painter.rect_stroke(
-                                    hrect,
-                                    CornerRadius::same(1),
-                                    Stroke::new(1.5_f32, box_col),
-                                    StrokeKind::Outside,
-                                );
-                            }
-                        }
-
-                        if !overlay_card_btn_interacted
-                            && self.active_drag.is_none()
-                            && let Some(hover_pos) = vp_resp.hover_pos()
-                            && let Some(handle) = hit_test_handles(lr, hover_pos, 9.0)
-                            && handle != DragHandle::MoveInside
-                            && layer.allows_drag(handle)
-                        {
-                            let cursor = match handle {
-                                DragHandle::TopLeft | DragHandle::BottomRight => {
-                                    egui::CursorIcon::ResizeNwSe
-                                }
-                                DragHandle::TopRight | DragHandle::BottomLeft => {
-                                    egui::CursorIcon::ResizeNeSw
-                                }
-                                DragHandle::Left | DragHandle::Right => {
-                                    egui::CursorIcon::ResizeHorizontal
-                                }
-                                DragHandle::Top | DragHandle::Bottom => {
-                                    egui::CursorIcon::ResizeVertical
-                                }
-                                DragHandle::MoveInside => egui::CursorIcon::Default,
-                            };
-                            ui.ctx().set_cursor_icon(cursor);
-                            vp_resp.clone().on_hover_text(canvas_handle_hint(layer.kind));
-                        }
-
-                        let stretching = !cropping
-                            && !layer.locked
-                            && ui.input(|i| i.modifiers.shift)
-                            && self.active_drag.as_ref().is_none_or(|d| {
-                                d.layer_id == layer.id && d.handle != DragHandle::MoveInside
-                            });
-                        let tag = format!(
-                            "{}  {:.0}x{:.0}{}",
-                            layer_display_name(&layer.name),
-                            bounds.width(),
-                            bounds.height(),
-                            if cropping {
-                                "  · Crop"
-                            } else if stretching {
-                                "  · Stretch"
-                            } else if layer.ratio_locked {
-                                "  · Ratio locked"
-                            } else {
-                                ""
-                            }
-                        );
-                        let galley =
-                            painter.layout_no_wrap(tag, FontId::proportional(11.0), TEXT_PRIMARY);
-                        let tag_origin = Pos2::new(
-                            lr.min.x.max(stage_rect.min.x + 6.0),
-                            (lr.min.y - 22.0).max(stage_rect.min.y + 6.0),
-                        );
-                        let pill_rect = Rect::from_min_size(
-                            tag_origin,
-                            Vec2::new(galley.size().x + 12.0, galley.size().y + 4.0),
-                        );
-                        painter.rect_filled(
-                            pill_rect,
-                            CornerRadius::same(3),
-                            Color32::from_rgba_unmultiplied(15, 18, 24, 220),
-                        );
-                        painter.galley(
-                            Pos2::new(pill_rect.min.x + 6.0, pill_rect.min.y + 2.0),
-                            galley,
-                            TEXT_PRIMARY,
-                        );
-                    }
-                }
-
-                if self.active_drag.is_some() {
-                    let guide = Stroke::new(1.0_f32, ACCENT_CRIMSON);
-                    if let Some(gx) = self.snap_guides.x {
-                        let x = stage_rect.min.x + gx * scale_x;
-                        painter.line_segment(
-                            [
-                                Pos2::new(x, stage_rect.min.y),
-                                Pos2::new(x, stage_rect.max.y),
-                            ],
-                            guide,
-                        );
-                    }
-                    if let Some(gy) = self.snap_guides.y {
-                        let y = stage_rect.min.y + gy * scale_y;
-                        painter.line_segment(
-                            [
-                                Pos2::new(stage_rect.min.x, y),
-                                Pos2::new(stage_rect.max.x, y),
-                            ],
-                            guide,
-                        );
-                    }
-                }
-
-                if self.active_drag.is_none() {
-                    let mut source = None;
-                    let mut edit = None;
-                    vp_resp.context_menu(|ui| {
-                        let layers = &self.active_scene().layers;
-                        if let Some(id) = &self.selected_layer_id
-                            && let Some(pos) = layers.iter().position(|l| &l.id == id)
-                        {
-                            if let Some(action) = layer_menu_items(
-                                ui,
-                                layers,
-                                pos,
-                                !self.visual_filter_clipboard.is_empty(),
-                                &self.profile.hotkeys,
-                            ) {
-                                edit = Some((id.clone(), action));
-                            }
-                        } else {
-                            source = sources_add_popup_menu(ui, |k| self.source_available(k));
-                        }
-                    });
-                    if let Some((id, action)) = edit {
-                        self.apply_layer_action(&id, action);
-                    }
-                    if let Some(choice) = source {
-                        self.choose_source(choice);
-                    }
-                }
-
-                if stage_empty {
-                    let kinds = [
-                        LayerKind::Monitor,
-                        LayerKind::Window,
-                        LayerKind::Game,
-                        LayerKind::Camera,
-                        LayerKind::Image,
-                    ];
-                    let btn_w = 84.0_f32;
-                    let gap = 6.0_f32;
-                    let row_w = btn_w * kinds.len() as f32 + gap * (kinds.len() - 1) as f32;
-                    let area = Rect::from_center_size(stage_rect.center(), Vec2::new(row_w, 60.0));
-                    painter.text(
-                        Pos2::new(area.center().x, area.min.y + 8.0),
-                        egui::Align2::CENTER_CENTER,
-                        "Add a source",
+                        layer_display_name(&layer.name),
                         FontId::proportional(12.5),
                         TEXT_SECONDARY,
                     );
-                    let mut empty_ui = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(Rect::from_min_max(
-                                Pos2::new(area.min.x, area.min.y + 24.0),
-                                area.max,
-                            ))
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    empty_ui.spacing_mut().item_spacing.x = gap;
-                    for kind in kinds {
-                        let btn = egui::Button::new(
-                            RichText::new(kind.badge())
-                                .color(TEXT_PRIMARY)
-                                .strong()
-                                .size(12.5),
-                        )
-                        .fill(BG_DOCK)
-                        .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
-                        .corner_radius(CornerRadius::same(5))
-                        .min_size(Vec2::new(btn_w, 32.0));
-                        if empty_ui.add(btn).clicked() {
-                            self.quick_add_source(kind);
+                }
+            }
+        }
+
+        let mut overlay_card_btn_interacted = false;
+        if self.profile.preview_enabled && !self.preview_paused_by_eco && !stage_empty {
+            let fw_needs_repair = self
+                .mobile_cast_firewall
+                .as_ref()
+                .is_some_and(MobileCastFirewallStatus::needs_repair);
+            let fw_has_block = self
+                .mobile_cast_firewall
+                .as_ref()
+                .is_some_and(|f| f.has_block_rule);
+            let mut trigger_firewall_repair = false;
+            let mut trigger_firewall_recheck = false;
+            let mut reconnect_layer_id: Option<String> = None;
+            for layer in &self.active_scene().layers {
+                if !layer.visible || layer.kind != LayerKind::MobileCast {
+                    continue;
+                }
+                let st = self.mobile_cast_states.get(&layer.id);
+                if st.is_some_and(|s| s.state == "streaming") {
+                    continue;
+                }
+                let lr = canvas_to_screen_rect(
+                    stage_rect,
+                    cw,
+                    ch,
+                    layer.x,
+                    layer.y,
+                    layer.width,
+                    layer.height,
+                )
+                .intersect(stage_rect);
+                if lr.width() < 90.0 || lr.height() < 60.0 {
+                    continue;
+                }
+                let proto = layer
+                    .payload
+                    .get("protocol")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as u8;
+                let is_wireless = matches!(proto, 0 | 1);
+                if is_wireless
+                    && (self.mobile_cast_firewall.is_none()
+                        || (fw_needs_repair
+                            && !self.mobile_cast_firewall_inflight
+                            && self.last_mobile_cast_firewall_check.elapsed()
+                                >= Duration::from_secs(6)))
+                {
+                    trigger_firewall_recheck = true;
+                }
+                let default_rcv = if proto == 0 || proto == 2 {
+                    "TTLiveStudioAndroid"
+                } else {
+                    "TTLiveStudioIOS"
+                };
+                let rcv = layer
+                    .payload
+                    .get("castName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(default_rcv);
+                let dev_model = st.map(|s| s.device_model.trim()).filter(|m| !m.is_empty());
+                let (title, hint) = match proto {
+                    1 => (
+                        format!("iOS Wireless ({rcv})"),
+                        "Screen Mirroring (same Wi-Fi)",
+                    ),
+                    3 => (
+                        dev_model
+                            .map_or_else(|| "iOS Wired (USB)".into(), |m| format!("{m} (USB)")),
+                        "Unlock iPhone & connect USB",
+                    ),
+                    0 => (
+                        format!("Android Wireless ({rcv})"),
+                        "TikTok > LIVE Studio > Cast",
+                    ),
+                    _ => (
+                        dev_model
+                            .map_or_else(|| "Android Wired (USB)".into(), |m| format!("{m} (USB)")),
+                        "Connect USB & allow in TikTok",
+                    ),
+                };
+                let needs_fw_action = is_wireless && fw_needs_repair;
+                let needs_reconnect = !needs_fw_action
+                    && st.is_some_and(|s| matches!(s.state.as_str(), "waiting_video" | "error"));
+                let sub: &str = match st.map(|s| s.state.as_str()) {
+                    Some("connected") => "Connected, waiting for video...",
+                    Some("waiting_video" | "error") => st
+                        .map(|s| s.message.trim())
+                        .filter(|m| !m.is_empty())
+                        .unwrap_or("Reconnect phone to retry"),
+                    _ if needs_fw_action => {
+                        if self.mobile_cast_firewall_inflight {
+                            "Allowing firewall..."
+                        } else if fw_has_block {
+                            "Blocked by Windows Firewall"
+                        } else {
+                            "Firewall access required"
                         }
+                    }
+                    _ => "Waiting for phone...",
+                };
+                let sub_col = if needs_fw_action || needs_reconnect {
+                    Color32::from_rgb(245, 195, 105)
+                } else {
+                    TEXT_SECONDARY
+                };
+                let show_action_btn = (needs_fw_action || needs_reconnect)
+                    && lr.height() >= 88.0
+                    && lr.width() >= 124.0;
+                let p = stage_painter.with_clip_rect(lr);
+                let card_w = (lr.width() - 12.0).clamp(96.0, 260.0);
+                let target_card_h = if show_action_btn { 84.0_f32 } else { 66.0_f32 };
+                let card_h = target_card_h.min(lr.height() - 8.0);
+                let card = Rect::from_center_size(lr.center(), Vec2::new(card_w, card_h));
+                p.rect(
+                    card,
+                    CornerRadius::same(6),
+                    Color32::from_rgba_unmultiplied(15, 18, 26, 220),
+                    Stroke::new(1.0_f32, BORDER_CONTROL),
+                    StrokeKind::Inside,
+                );
+                let inner_card = card.shrink2(Vec2::new(8.0, 6.0));
+                let mut card_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner_card)
+                        .id_salt(("mc_wait_card", &layer.id))
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                card_ui.set_clip_rect(inner_card);
+                card_ui.spacing_mut().item_spacing.y = 3.0;
+                card_ui.add(
+                    egui::Label::new(RichText::new(title).color(TEXT_PRIMARY).size(11.5).strong())
+                        .truncate(),
+                );
+                card_ui
+                    .add(egui::Label::new(RichText::new(sub).color(sub_col).size(10.5)).truncate());
+                if show_action_btn {
+                    card_ui.add_space(2.0);
+                    if needs_fw_action {
+                        let btn_lbl = if self.mobile_cast_firewall_inflight {
+                            "Allowing..."
+                        } else {
+                            "Allow Firewall"
+                        };
+                        let btn_resp = card_ui.add_enabled(
+                            !self.mobile_cast_firewall_inflight,
+                            egui::Button::new(
+                                RichText::new(btn_lbl).color(Color32::WHITE).size(10.5),
+                            )
+                            .fill(OBS_BLUE_SELECTED)
+                            .min_size(Vec2::new(104.0, 22.0)),
+                        );
+                        if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
+                            overlay_card_btn_interacted = true;
+                        }
+                        if btn_resp.clicked() {
+                            overlay_card_btn_interacted = true;
+                            trigger_firewall_repair = true;
+                        }
+                    } else {
+                        let btn_resp = card_ui.add(
+                            egui::Button::new(
+                                RichText::new("Reconnect").color(Color32::WHITE).size(10.5),
+                            )
+                            .fill(OBS_BLUE_SELECTED)
+                            .min_size(Vec2::new(92.0, 22.0)),
+                        );
+                        if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
+                            overlay_card_btn_interacted = true;
+                        }
+                        if btn_resp.clicked() {
+                            overlay_card_btn_interacted = true;
+                            reconnect_layer_id = Some(layer.id.clone());
+                        }
+                    }
+                } else if card.height() >= 58.0 {
+                    card_ui.add(
+                        egui::Label::new(RichText::new(hint).color(TEXT_MUTED).size(9.5))
+                            .truncate(),
+                    );
+                }
+            }
+            if let Some(lid) = reconnect_layer_id {
+                self.reconnect_mobile_cast_layer(&lid);
+            } else if trigger_firewall_repair {
+                self.spawn_mobile_cast_firewall_repair();
+            } else if trigger_firewall_recheck {
+                self.spawn_mobile_cast_firewall_check(self.mobile_cast_firewall.is_some());
+            }
+        }
+
+        if self.profile.show_canvas_grid {
+            let grid_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
+            let safe_ppp = if ppp.is_finite() && ppp > 0.0 {
+                ppp
+            } else {
+                1.0
+            };
+            for frac in [1.0_f32 / 3.0, 2.0 / 3.0] {
+                let vx =
+                    ((stage_rect.min.x + stage_rect.width() * frac) * safe_ppp).round() / safe_ppp;
+                let hy =
+                    ((stage_rect.min.y + stage_rect.height() * frac) * safe_ppp).round() / safe_ppp;
+                stage_painter.line_segment(
+                    [
+                        Pos2::new(vx, stage_rect.min.y),
+                        Pos2::new(vx, stage_rect.max.y),
+                    ],
+                    grid_stroke,
+                );
+                stage_painter.line_segment(
+                    [
+                        Pos2::new(stage_rect.min.x, hy),
+                        Pos2::new(stage_rect.max.x, hy),
+                    ],
+                    grid_stroke,
+                );
+            }
+        }
+
+        stage_painter.rect_stroke(
+            stage_rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, Color32::from_rgb(45, 54, 70)),
+            StrokeKind::Outside,
+        );
+
+        // Studio Mode: Center Transition column + Right Program canvas
+        if let (Some(mid_rect), Some(prog_rect)) = (transition_col_rect, program_vp_rect) {
+            painter.rect(
+                prog_rect,
+                CornerRadius::same(5),
+                BG_STAGE,
+                Stroke::new(1.0_f32, BORDER_DOCK),
+                StrokeKind::Inside,
+            );
+            let prog_name = self
+                .profile
+                .scenes
+                .get(self.program_scene_idx_safe())
+                .map_or("Program", |s| s.name.as_str());
+            painter.text(
+                Pos2::new(prog_rect.center().x, prog_rect.min.y + 11.0),
+                egui::Align2::CENTER_CENTER,
+                format!("Program: {prog_name}"),
+                FontId::proportional(11.5),
+                if self.is_live {
+                    ACCENT_CRIMSON
+                } else {
+                    TEXT_SECONDARY
+                },
+            );
+            let prog_inner = Rect::from_min_max(
+                Pos2::new(prog_rect.min.x, prog_rect.min.y + 20.0),
+                prog_rect.max,
+            );
+            let (prog_stage, _, _) = compute_zoomed_stage_rect(
+                prog_inner,
+                cw,
+                ch,
+                CanvasZoomMode::ScaleToWindow,
+                Vec2::ZERO,
+                ppp,
+            );
+            painter.rect_filled(prog_stage, CornerRadius::ZERO, BG_CANVAS);
+            let prog_stage_empty = self
+                .available_layers(self.program_scene_idx_safe())
+                .iter()
+                .all(|l| !l.visible || !l.kind.is_visual_renderable());
+            let mut prog_transition_drawn = false;
+            let mut clear_prog_transition = false;
+            if let Some(tr) = &self.active_transition
+                && tr.target_program
+            {
+                let raw_t = tr.progress(Instant::now());
+                if raw_t < 1.0 {
+                    let comp = compute_transition_composite(
+                        prog_stage,
+                        tr.kind,
+                        tr.direction,
+                        tr.color,
+                        raw_t,
+                    );
+                    let to_tex = if prog_stage_empty {
+                        None
+                    } else {
+                        self.program_preview_texture.as_ref()
+                    };
+                    paint_stage_with_transition(
+                        &painter,
+                        prog_stage,
+                        tr.from_texture.as_ref(),
+                        to_tex,
+                        comp,
+                    );
+                    tr.request_next_frame(ui.ctx());
+                    prog_transition_drawn = true;
+                } else {
+                    clear_prog_transition = true;
+                }
+            }
+            if clear_prog_transition {
+                self.active_transition = None;
+            }
+            if !prog_transition_drawn
+                && !prog_stage_empty
+                && let Some(tex) = self.program_preview_texture.as_ref()
+            {
+                painter.image(
+                    tex.id(),
+                    prog_stage,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            painter.rect_stroke(
+                prog_stage,
+                CornerRadius::ZERO,
+                Stroke::new(
+                    1.0_f32,
+                    if self.is_live {
+                        ACCENT_CRIMSON
+                    } else {
+                        Color32::from_rgb(45, 54, 70)
+                    },
+                ),
+                StrokeKind::Outside,
+            );
+
+            // Center Transition button stack
+            let mut mid_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_center_size(
+                        mid_rect.center(),
+                        Vec2::new(mid_rect.width(), 88.0),
+                    ))
+                    .layout(Layout::top_down(Align::Center)),
+            );
+            mid_ui.spacing_mut().item_spacing.y = 6.0;
+            if mid_ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Transition")
+                            .color(Color32::WHITE)
+                            .strong()
+                            .size(12.0),
+                    )
+                    .fill(OBS_BLUE_SELECTED)
+                    .min_size(Vec2::new(mid_rect.width() - 4.0, 28.0)),
+                )
+                .on_hover_text("Push Preview to live Program")
+                .clicked()
+            {
+                self.execute_studio_transition();
+            }
+            mid_ui.label(
+                RichText::new(format!(
+                    "{}\n{} ms",
+                    self.profile.transition.kind.label(),
+                    self.profile.transition.duration_ms
+                ))
+                .color(TEXT_MUTED)
+                .size(10.5),
+            );
+        }
+
+        let scale_x = stage_rect.width() / cw.max(1.0);
+        let scale_y = stage_rect.height() / ch.max(1.0);
+        let on_screen = |bounds: Rect| {
+            canvas_to_screen_rect(
+                stage_rect,
+                cw,
+                ch,
+                bounds.left(),
+                bounds.top(),
+                bounds.width(),
+                bounds.height(),
+            )
+        };
+
+        if !stage_empty
+            && !overlay_card_btn_interacted
+            && (vp_resp.clicked() || vp_resp.secondary_clicked())
+            && let Some(pos) = vp_resp.interact_pointer_pos()
+        {
+            let mut picked = None;
+            for layer in self.active_scene().layers.iter().rev() {
+                if !layer.visible {
+                    continue;
+                }
+                let uv = self.selection_uv(layer);
+                let lr = on_screen(selection_rect(layer, uv));
+                if uv.is_positive() && lr.contains(pos) {
+                    picked = Some(layer.id.clone());
+                    break;
+                }
+            }
+            self.selected_layer_id = picked;
+        }
+
+        if !stage_empty
+            && !overlay_card_btn_interacted
+            && vp_resp.drag_started()
+            && let Some(pos) = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| vp_resp.interact_pointer_pos())
+        {
+            let mut started_drag = None;
+            if let Some(sel_id) = &self.selected_layer_id
+                && let Some(sel_layer) = self
+                    .active_scene()
+                    .layers
+                    .iter()
+                    .find(|l| &l.id == sel_id && l.visible)
+            {
+                let uv = selected_frame_uv(sel_layer, self.selection_uv(sel_layer));
+                let lr = on_screen(selection_rect(sel_layer, uv));
+                if uv.is_positive()
+                    && let Some(handle) = hit_test_handles(lr, pos, 9.0)
+                    && sel_layer.allows_drag(handle)
+                {
+                    started_drag = Some((sel_layer.id.clone(), handle, uv));
+                }
+            }
+
+            if started_drag.is_none() {
+                for layer in self.active_scene().layers.iter().rev() {
+                    if !layer.visible || layer.locked {
+                        continue;
+                    }
+                    let uv = self.selection_uv(layer);
+                    let lr = on_screen(selection_rect(layer, uv));
+                    if uv.is_positive()
+                        && let Some(handle) = hit_test_handles(lr, pos, 9.0)
+                    {
+                        started_drag = Some((layer.id.clone(), handle, uv));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((layer_id, handle, hit_uv)) = started_drag {
+                let raw_layer = self
+                    .active_scene()
+                    .layers
+                    .iter()
+                    .find(|l| l.id == layer_id)
+                    .cloned();
+                if let Some(raw_layer) = raw_layer {
+                    self.pending_auto_frame_layers.remove(&layer_id);
+                    self.selected_layer_id = Some(layer_id);
+                    let mut drag = ActiveCanvasDrag::start(raw_layer, handle, hit_uv);
+                    // Latch Alt until mouse-up so releasing Alt first cannot stretch the clip.
+                    drag.cropping = drag.raw_layer.kind.supports_crop()
+                        && !drag.raw_layer.locked
+                        && handle != DragHandle::MoveInside
+                        && ui.input(|i| i.modifiers.alt);
+                    self.active_drag = Some(drag);
+                }
+            }
+        }
+
+        if vp_resp.dragged()
+            && let Some(drag_state) = &mut self.active_drag
+        {
+            let delta_screen = vp_resp.drag_delta();
+            if delta_screen.length_sq() > 0.0 {
+                let delta_canvas = Vec2::new(
+                    delta_screen.x / scale_x.max(0.01),
+                    delta_screen.y / scale_y.max(0.01),
+                );
+                let target_id = drag_state.layer_id.clone();
+                let handle = drag_state.handle;
+                let should_push =
+                    drag_state.last_bridge_push.elapsed() >= Duration::from_millis(100);
+                if should_push {
+                    drag_state.last_bridge_push = Instant::now();
+                }
+
+                let mut updated_clone = None;
+                let mut guides = SnapGuides::default();
+                let snap_threshold = if self.profile.show_canvas_magnet {
+                    12.0
+                } else {
+                    0.0
+                };
+                if let Some(l) = self
+                    .profile
+                    .scenes
+                    .get_mut(self.profile.active_scene_idx)
+                    .and_then(|s| s.layers.iter_mut().find(|l| l.id == target_id))
+                    && l.allows_drag(handle)
+                {
+                    guides = drag_selection_with_threshold(
+                        drag_state,
+                        l,
+                        delta_canvas,
+                        cw,
+                        ch,
+                        ui.input(|i| i.modifiers.shift),
+                        snap_threshold,
+                    );
+                    if should_push {
+                        updated_clone = Some(l.clone());
+                    }
+                }
+                self.snap_guides = guides;
+                ui.ctx().request_repaint();
+                if let Some(layer_copy) = updated_clone {
+                    self.push_single_layer_transform(&layer_copy);
+                }
+            }
+        }
+
+        if vp_resp.drag_stopped()
+            && let Some(done_drag) = self.active_drag.take()
+        {
+            self.snap_guides = SnapGuides::default();
+            let found = self
+                .active_scene()
+                .layers
+                .iter()
+                .find(|l| l.id == done_drag.layer_id)
+                .cloned();
+            if let Some(l) = found {
+                self.push_single_layer_transform(&l);
+                self.save_profile();
+            }
+        }
+
+        for layer in &self.active_scene().layers {
+            if !layer.visible {
+                continue;
+            }
+            if self.selected_layer_id.as_deref() == Some(layer.id.as_str()) {
+                let uv = selected_frame_uv(layer, self.selection_uv(layer));
+                if !uv.is_positive() {
+                    continue;
+                }
+                let bounds = selection_rect(layer, uv);
+                let lr = on_screen(bounds);
+                let cropping = self
+                    .active_drag
+                    .as_ref()
+                    .is_some_and(|d| d.layer_id == layer.id && d.cropping);
+                let box_col = if cropping {
+                    Color32::from_rgb(60, 216, 145)
+                } else if layer.locked {
+                    STATE_AMBER
+                } else {
+                    ACCENT_CRIMSON
+                };
+                painter.rect_stroke(
+                    lr,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.5_f32, box_col),
+                    StrokeKind::Outside,
+                );
+
+                for (handle, hp) in handle_positions(lr) {
+                    if layer.allows_drag(handle) {
+                        let hrect = Rect::from_center_size(hp, Vec2::splat(8.0));
+                        painter.rect_filled(hrect, CornerRadius::same(1), Color32::WHITE);
+                        painter.rect_stroke(
+                            hrect,
+                            CornerRadius::same(1),
+                            Stroke::new(1.5_f32, box_col),
+                            StrokeKind::Outside,
+                        );
                     }
                 }
 
-                ui.add_space(4.0);
-                self.ui_canvas_zoom_bar(ui, panel_w);
-                ui.add_space(4.0);
-                self.ui_transform_quick_bar(ui, panel_w);
+                if !overlay_card_btn_interacted
+                    && self.active_drag.is_none()
+                    && let Some(hover_pos) = vp_resp.hover_pos()
+                    && let Some(handle) = hit_test_handles(lr, hover_pos, 9.0)
+                    && handle != DragHandle::MoveInside
+                    && layer.allows_drag(handle)
+                {
+                    let cursor = match handle {
+                        DragHandle::TopLeft | DragHandle::BottomRight => {
+                            egui::CursorIcon::ResizeNwSe
+                        }
+                        DragHandle::TopRight | DragHandle::BottomLeft => {
+                            egui::CursorIcon::ResizeNeSw
+                        }
+                        DragHandle::Left | DragHandle::Right => egui::CursorIcon::ResizeHorizontal,
+                        DragHandle::Top | DragHandle::Bottom => egui::CursorIcon::ResizeVertical,
+                        DragHandle::MoveInside => egui::CursorIcon::Default,
+                    };
+                    ui.ctx().set_cursor_icon(cursor);
+                    vp_resp
+                        .clone()
+                        .on_hover_text(canvas_handle_hint(layer.kind));
+                }
+
+                let stretching = !cropping
+                    && !layer.locked
+                    && ui.input(|i| i.modifiers.shift)
+                    && self.active_drag.as_ref().is_none_or(|d| {
+                        d.layer_id == layer.id && d.handle != DragHandle::MoveInside
+                    });
+                let tag = format!(
+                    "{}  {:.0}x{:.0}{}",
+                    layer_display_name(&layer.name),
+                    bounds.width(),
+                    bounds.height(),
+                    if cropping {
+                        "  · Crop"
+                    } else if stretching {
+                        "  · Stretch"
+                    } else if layer.ratio_locked {
+                        "  · Ratio locked"
+                    } else {
+                        ""
+                    }
+                );
+                let galley = painter.layout_no_wrap(tag, FontId::proportional(11.0), TEXT_PRIMARY);
+                let tag_origin = Pos2::new(
+                    lr.min.x.max(stage_rect.min.x + 6.0),
+                    (lr.min.y - 22.0).max(stage_rect.min.y + 6.0),
+                );
+                let pill_rect = Rect::from_min_size(
+                    tag_origin,
+                    Vec2::new(galley.size().x + 12.0, galley.size().y + 4.0),
+                );
+                painter.rect_filled(
+                    pill_rect,
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(15, 18, 24, 220),
+                );
+                painter.galley(
+                    Pos2::new(pill_rect.min.x + 6.0, pill_rect.min.y + 2.0),
+                    galley,
+                    TEXT_PRIMARY,
+                );
+            }
+        }
+
+        if self.active_drag.is_some() {
+            let guide = Stroke::new(1.0_f32, ACCENT_CRIMSON);
+            if let Some(gx) = self.snap_guides.x {
+                let x = stage_rect.min.x + gx * scale_x;
+                painter.line_segment(
+                    [
+                        Pos2::new(x, stage_rect.min.y),
+                        Pos2::new(x, stage_rect.max.y),
+                    ],
+                    guide,
+                );
+            }
+            if let Some(gy) = self.snap_guides.y {
+                let y = stage_rect.min.y + gy * scale_y;
+                painter.line_segment(
+                    [
+                        Pos2::new(stage_rect.min.x, y),
+                        Pos2::new(stage_rect.max.x, y),
+                    ],
+                    guide,
+                );
+            }
+        }
+
+        if self.active_drag.is_none() {
+            let mut source = None;
+            let mut edit = None;
+            vp_resp.context_menu(|ui| {
+                let layers = &self.active_scene().layers;
+                if let Some(id) = &self.selected_layer_id
+                    && let Some(pos) = layers.iter().position(|l| &l.id == id)
+                {
+                    if let Some(action) = layer_menu_items(
+                        ui,
+                        layers,
+                        pos,
+                        !self.visual_filter_clipboard.is_empty(),
+                        &self.profile.hotkeys,
+                    ) {
+                        edit = Some((id.clone(), action));
+                    }
+                } else {
+                    source = sources_add_popup_menu(ui, |k| self.source_available(k));
+                }
             });
+            if let Some((id, action)) = edit {
+                self.apply_layer_action(&id, action);
+            }
+            if let Some(choice) = source {
+                self.choose_source(choice);
+            }
+        }
+
+        if stage_empty {
+            let kinds = [
+                LayerKind::Monitor,
+                LayerKind::Window,
+                LayerKind::Game,
+                LayerKind::Camera,
+                LayerKind::Image,
+            ];
+            let btn_w = 84.0_f32;
+            let gap = 6.0_f32;
+            let row_w = btn_w * kinds.len() as f32 + gap * (kinds.len() - 1) as f32;
+            let area = Rect::from_center_size(stage_rect.center(), Vec2::new(row_w, 60.0));
+            painter.text(
+                Pos2::new(area.center().x, area.min.y + 8.0),
+                egui::Align2::CENTER_CENTER,
+                "Add a source",
+                FontId::proportional(12.5),
+                TEXT_SECONDARY,
+            );
+            let mut empty_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_max(
+                        Pos2::new(area.min.x, area.min.y + 24.0),
+                        area.max,
+                    ))
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
+            empty_ui.spacing_mut().item_spacing.x = gap;
+            for kind in kinds {
+                let btn = egui::Button::new(
+                    RichText::new(kind.badge())
+                        .color(TEXT_PRIMARY)
+                        .strong()
+                        .size(12.5),
+                )
+                .fill(BG_DOCK)
+                .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
+                .corner_radius(CornerRadius::same(5))
+                .min_size(Vec2::new(btn_w, 32.0));
+                if empty_ui.add(btn).clicked() {
+                    self.quick_add_source(kind);
+                }
+            }
+        }
+
+        ui.add_space(4.0);
+        self.ui_canvas_zoom_bar(ui, panel_w);
+        ui.add_space(4.0);
+        self.ui_transform_quick_bar(ui, panel_w);
     }
 
     pub(super) fn ui_canvas_zoom_bar(&mut self, ui: &mut egui::Ui, bar_w: f32) {
@@ -3722,9 +3478,6 @@ impl StudioLiteApp {
                 };
                 let mut changed_layer = None;
                 let mut bar_action = None;
-                let is_portrait = self.profile.is_portrait;
-                let cw = self.profile.width as f32;
-                let ch = self.profile.height as f32;
 
                 if let Some(layer) = self
                     .active_scene_mut()
@@ -3826,67 +3579,6 @@ impl StudioLiteApp {
                                         bar_action = Some(action);
                                     }
                                 }
-                                if is_portrait && !layer.locked {
-                                    ui.separator();
-                                    for (lbl, tip, slot) in [
-                                        (
-                                            "Auto Portrait",
-                                            "Fit width cleanly and center for 9:16 portrait",
-                                            3u8,
-                                        ),
-                                        (
-                                            "Bot",
-                                            "Snap layer to bottom of 9:16 portrait canvas",
-                                            2u8,
-                                        ),
-                                        (
-                                            "Mid",
-                                            "Center layer vertically on 9:16 portrait canvas",
-                                            1u8,
-                                        ),
-                                        ("Top", "Snap layer to top of 9:16 portrait canvas", 0u8),
-                                    ] {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(RichText::new(lbl).size(11.0))
-                                                    .min_size(Vec2::new(0.0, DOCK_BUTTON_H)),
-                                            )
-                                            .on_hover_text(tip)
-                                            .clicked()
-                                        {
-                                            let aspect = if layer.source_width > 1.0
-                                                && layer.source_height > 1.0
-                                            {
-                                                layer.source_width / layer.source_height
-                                            } else if layer.width > 1.0 && layer.height > 1.0 {
-                                                layer.width / layer.height
-                                            } else {
-                                                16.0 / 9.0
-                                            };
-                                            if slot == 3 {
-                                                // Auto Portrait: full width, preserve aspect, center vertically
-                                                let w = cw;
-                                                let h = (w / aspect).min(ch).max(64.0);
-                                                layer.width = w;
-                                                layer.height = h;
-                                                layer.x = (cw - w) * 0.5;
-                                                layer.y = (ch - h) * 0.5;
-                                            } else {
-                                                let w = cw;
-                                                let h = (w / aspect).min(ch * 0.5).max(64.0);
-                                                layer.width = w;
-                                                layer.height = h;
-                                                layer.x = (cw - w) * 0.5;
-                                                layer.y = match slot {
-                                                    0 => 0.0,
-                                                    1 => (ch - h) * 0.5,
-                                                    _ => (ch - h).max(0.0),
-                                                };
-                                            }
-                                            modified = true;
-                                        }
-                                    }
-                                }
                             });
                         }
 
@@ -3911,33 +3603,6 @@ impl StudioLiteApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn live_adaptation_keeps_canvas_and_never_raises_fps_or_bitrate() {
-        for (w, h) in [(1080, 1920), (1920, 1080)] {
-            let metrics = LiveHealthMetrics {
-                cpu_usage: 1.0,
-                memory_usage: 0.5,
-                gpu3d_usage: 0.5,
-                render_no_stutter_ratio: 1.0,
-                encode_no_stutter_ratio: 1.0,
-                push_no_stutter_ratio: 1.0,
-                current_width: w,
-                current_height: h,
-                current_fps: 30,
-                current_bitrate_kbps: 6000,
-                is_portrait: h > w,
-            };
-            let proposal = evaluate_auto_adapt(&metrics).unwrap();
-            let safe = constrain_live_adaptation(proposal.clone(), (w, h, 30, 6000)).unwrap();
-            assert_eq!(
-                (safe.width, safe.height, safe.fps, safe.bitrate_kbps),
-                (w, h, 30, 4000)
-            );
-            assert!(constrain_live_adaptation(proposal.clone(), (w, h, 30, 4000)).is_none());
-            assert!(constrain_live_adaptation(proposal, (w, h, 30, 2500)).is_none());
-        }
-    }
 
     #[test]
     fn default_canvas_drag_preserves_ratio_and_shift_drag_stretches_freely() {
@@ -3985,6 +3650,47 @@ mod tests {
         );
         assert_eq!((l.width, l.height), (1100., 700.));
         assert!(l.ratio_locked);
+    }
+
+    #[test]
+    fn canvas_magnet_toggle_controls_edge_snapping() {
+        let mut layer = ObsLayer {
+            kind: LayerKind::Text,
+            x: 20.0,
+            y: 40.0,
+            width: 200.0,
+            height: 80.0,
+            ..Default::default()
+        };
+        let mut drag =
+            ActiveCanvasDrag::start(layer.clone(), DragHandle::MoveInside, FULL_VIEWPORT);
+        drag_selection_with_threshold(
+            &mut drag,
+            &mut layer,
+            Vec2::new(-15.0, 0.0),
+            1920.0,
+            1080.0,
+            false,
+            0.0,
+        );
+        assert_eq!(layer.x, 5.0);
+
+        let mut snap_layer = ObsLayer {
+            x: 20.0,
+            ..layer.clone()
+        };
+        let mut snapped =
+            ActiveCanvasDrag::start(snap_layer.clone(), DragHandle::MoveInside, FULL_VIEWPORT);
+        drag_selection_with_threshold(
+            &mut snapped,
+            &mut snap_layer,
+            Vec2::new(-15.0, 0.0),
+            1920.0,
+            1080.0,
+            false,
+            12.0,
+        );
+        assert_eq!(snap_layer.x, 0.0);
     }
 
     #[test]
@@ -4072,79 +3778,6 @@ mod tests {
     }
 
     #[test]
-    fn alert_frame_survives_idle_and_only_grows() {
-        let layer = ObsLayer {
-            kind: LayerKind::Browser,
-            source_width: 1000.,
-            source_height: 1000.,
-            ..Default::default()
-        };
-        let mut memo = HashMap::new();
-        let a = Rect::from_min_max(Pos2::new(0.1, 0.2), Pos2::new(0.5, 0.6));
-        let b = Rect::from_min_max(Pos2::new(0.3, 0.4), Pos2::new(0.7, 0.5));
-        remember_browser_frame(&mut memo, &layer, a);
-        let idle = browser_hit_uv(&layer, Rect::ZERO);
-        assert!(!idle.is_positive());
-        assert_eq!(
-            selected_frame_uv(&layer, idle, memo.get(&layer.id).copied()),
-            a
-        );
-        remember_browser_frame(&mut memo, &layer, b);
-        remember_browser_frame(&mut memo, &layer, Rect::ZERO);
-        let union = memo[&layer.id];
-        assert_eq!(union, a.union(b));
-        assert_eq!(selected_frame_uv(&layer, b, Some(union)), union);
-        assert_eq!(selected_frame_uv(&layer, idle, Some(union)), union);
-    }
-
-    #[test]
-    fn browser_frame_ignores_glints_and_full_overlays() {
-        let layer = ObsLayer {
-            kind: LayerKind::Browser,
-            source_width: 1000.,
-            source_height: 1000.,
-            ..Default::default()
-        };
-        let mut memo = HashMap::new();
-        for end in [
-            Pos2::new(0.9, 1.),
-            Pos2::new(1., 1.),
-            Pos2::new(0.023, 0.7),
-            Pos2::new(0.7, 0.023),
-        ] {
-            remember_browser_frame(&mut memo, &layer, Rect::from_min_max(Pos2::ZERO, end));
-        }
-        assert!(memo.is_empty());
-    }
-
-    #[test]
-    fn browser_frame_maps_crop_and_both_flips() {
-        let layer = ObsLayer {
-            kind: LayerKind::Browser,
-            source_width: 800.,
-            source_height: 800.,
-            crop_left: 200.,
-            crop_top: 200.,
-            crop_bottom: 200.,
-            crop_right: 200.,
-            flip_h: true,
-            flip_v: true,
-            ..Default::default()
-        };
-        let raw = Rect::from_min_max(Pos2::new(0.25, 0.375), Pos2::new(0.5, 0.5));
-        let mapped = browser_hit_uv(&layer, raw);
-        assert_eq!(
-            selected_frame_uv(&layer, Rect::ZERO, Some(mapped)),
-            Rect::from_min_max(Pos2::new(0.5, 0.5), Pos2::new(1., 0.75))
-        );
-        let outside = Rect::from_min_max(Pos2::ZERO, Pos2::new(0.125, 0.125));
-        assert_eq!(
-            selected_frame_uv(&layer, Rect::ZERO, Some(browser_hit_uv(&layer, outside))),
-            DEFAULT_IDLE_FRAME
-        );
-    }
-
-    #[test]
     fn idle_browser_is_click_through_but_has_a_selected_transform_frame() {
         for (width, height) in [(1080.0, 1920.0), (1920.0, 1080.0)] {
             let layer = ObsLayer {
@@ -4157,10 +3790,10 @@ mod tests {
             };
             let idle = browser_hit_uv(&layer, Rect::from_min_max(Pos2::ZERO, Pos2::ZERO));
             assert!(!idle.is_positive());
-            let frame = selected_frame_uv(&layer, idle, None);
-            assert_eq!(frame, DEFAULT_IDLE_FRAME);
+            let frame = selected_frame_uv(&layer, idle);
+            assert_eq!(frame, FULL_VIEWPORT);
             let bounds = selection_rect(&layer, frame);
-            assert!((bounds.size() - Vec2::new(width, height) * 0.3).length() < 0.001);
+            assert_eq!(bounds.size(), Vec2::new(width, height));
             assert_eq!(
                 hit_test_handles(bounds, bounds.center(), 9.0),
                 Some(DragHandle::MoveInside)
@@ -4170,7 +3803,7 @@ mod tests {
             }
             let alert = Rect::from_min_max(Pos2::ZERO, Pos2::new(0.5, 0.25));
             assert_eq!(
-                selected_frame_uv(&layer, browser_hit_uv(&layer, alert), None),
+                selected_frame_uv(&layer, browser_hit_uv(&layer, alert)),
                 alert
             );
         }
@@ -4418,46 +4051,5 @@ mod reconnect_and_frame_tests {
         drop(image);
         assert_eq!(frames.len(), 1);
         assert!(Arc::into_inner(frames.pop().unwrap()).is_some());
-    }
-
-    #[test]
-    fn avatar_lru_eviction_keeps_budget_at_128_and_pins_host_and_recent_rows() {
-        assert_eq!(crate::obs_model::MAX_AVATAR_TEXTURES, 128);
-        let mut textures = HashMap::new();
-        let mut raw_images = HashMap::new();
-        let mut lru = VecDeque::new();
-        for key in [
-            "https://cdn/host.png",
-            "https://cdn/old.png",
-            "https://cdn/recent.png",
-        ] {
-            textures.insert(key.to_string(), ());
-            raw_images.insert(key.to_string(), ());
-            lru.push_back(key.to_string());
-        }
-        // All three are still in the 300-item feed, but only host + recent are pinned.
-        let active: HashSet<&str> = [
-            "https://cdn/host.png",
-            "https://cdn/old.png",
-            "https://cdn/recent.png",
-        ]
-        .into_iter()
-        .collect();
-        let pinned: HashSet<&str> = ["https://cdn/host.png", "https://cdn/recent.png"]
-            .into_iter()
-            .collect();
-        evict_avatar_cache(
-            &mut textures,
-            &mut raw_images,
-            &mut lru,
-            3,
-            &active,
-            &pinned,
-        );
-        assert_eq!(textures.len(), 2);
-        assert_eq!(raw_images.len(), 2);
-        assert!(textures.contains_key("https://cdn/host.png"));
-        assert!(textures.contains_key("https://cdn/recent.png"));
-        assert!(!textures.contains_key("https://cdn/old.png"));
     }
 }

@@ -212,7 +212,7 @@ module.exports = function createAuthRpcHandlers(ctx) {
       const win = new BrowserWindow({
         width: 480,
         height: 680,
-        title: 'TikTok Account Login - TikTok Studio Lite',
+        title: 'TikTok Account Login - TikTok Rust Lite',
         autoHideMenuBar: true,
         webPreferences: {
           nodeIntegration: false,

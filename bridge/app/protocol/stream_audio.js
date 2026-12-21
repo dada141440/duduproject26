@@ -674,6 +674,7 @@ const SELF_AUDIO_EXCLUSION_EXES = new Set([
   'tiktok live studio.exe',
   'mediasdk_server.exe',
   'electron.exe',
+  'tiktok-rust-lite.exe',
   'tiktok-studio-lite.exe',
 ]);
 
@@ -716,7 +717,9 @@ function isSelfStudioWindow(item) {
   const exeBase = normalizeExeBasename(item.executeName || item.exePath || item.exe);
   return Boolean(
     exeBase &&
-      (exeBase === 'tiktok-studio-lite.exe' ||
+      (exeBase === 'tiktok-rust-lite.exe' ||
+        exeBase.startsWith('tiktok-rust-lite.') ||
+        exeBase === 'tiktok-studio-lite.exe' ||
         exeBase.startsWith('tiktok-studio-lite.') ||
         exeBase === 'mediasdk_server.exe' ||
         exeBase === 'tiktok live studio.exe')

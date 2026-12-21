@@ -1,5 +1,7 @@
 # Proposal: Migrating `.userdata` to `%LOCALAPPDATA%`
 
+This proposal predates the TikTok Rust Lite rebrand. The legacy names and paths below are retained to document existing installations and upgrade compatibility.
+
 ## 1. Current State (Measured in Codebase)
 
 Right now, runtime user data lives under `<project_root>/.userdata` unless overridden by `TTL_USERDATA_DIR`:

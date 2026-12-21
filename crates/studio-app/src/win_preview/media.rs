@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(Debug, Clone)]
-pub struct OfficialBrandIcon {
+pub struct BrandIcon {
     pub ico_path: PathBuf,
     pub rgba: Vec<u8>,
     pub width: u32,
@@ -58,44 +58,20 @@ pub fn decode_ico_best_rgba(ico_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba.into_raw(), w, h))
 }
 
-pub fn resolve_official_tiktok_icon_path(project_root: &Path) -> Option<PathBuf> {
-    let rel = Path::new("resources")
-        .join("app")
-        .join("assets")
-        .join("icon.ico");
-    let mut candidates = Vec::new();
-    candidates.push(project_root.join(".runtime").join(&rel));
-    if let Ok(install_dir) = resolve_tiktok_install_dir() {
-        candidates.push(install_dir.join(&rel));
-    }
-
-    for base in DEFAULT_TIKTOK_BASE_DIRS {
-        if let Ok(entries) = std::fs::read_dir(base) {
-            let mut versions: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            versions.sort();
-            versions.reverse();
-            for dir in versions {
-                candidates.push(dir.join(&rel));
-            }
-        }
-    }
-
-    candidates.into_iter().find(|p| p.is_file())
+pub fn resolve_app_brand_icon_path(project_root: &Path) -> Option<PathBuf> {
+    let path = project_root.join("assets").join("tiktok-rust-lite.ico");
+    path.is_file().then_some(path)
 }
 
-pub fn load_official_tiktok_icon(project_root: &Path) -> Option<OfficialBrandIcon> {
-    let ico_path = resolve_official_tiktok_icon_path(project_root)?;
+pub fn load_app_brand_icon(project_root: &Path) -> Option<BrandIcon> {
+    let ico_path = resolve_app_brand_icon_path(project_root)?;
     let meta = std::fs::metadata(&ico_path).ok()?;
     if meta.len() == 0 || meta.len() > MAX_ICO_BYTES {
         return None;
     }
     let bytes = std::fs::read(&ico_path).ok()?;
     let (rgba, width, height) = decode_ico_best_rgba(&bytes)?;
-    Some(OfficialBrandIcon {
+    Some(BrandIcon {
         ico_path,
         rgba,
         width,

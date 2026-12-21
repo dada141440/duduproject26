@@ -2885,7 +2885,7 @@ fn build_summary_markdown(rep: &CompletedLiveReport) -> String {
     };
     let _ = writeln!(
         s,
-        "TikTok LIVE Studio Lite v{} — LIVE Summary",
+        "TikTok Rust Lite v{} — LIVE Summary",
         env!("CARGO_PKG_VERSION")
     );
     if rep.category.is_empty() {

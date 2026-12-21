@@ -249,7 +249,7 @@ foreach ($sub in @("rpc", "protocol", "runtime")) {
     }
 }
 
-$IconSrc = Join-Path $SourceDir "resources\app\assets\icon.ico"
+$IconSrc = Join-Path $ProjectRoot "assets\tiktok-rust-lite.ico"
 $AssetsDst = Join-Path $AppDst "assets"
 if (Test-Path $IconSrc) {
     New-Item -ItemType Directory -Force -Path $AssetsDst | Out-Null
@@ -364,18 +364,26 @@ $MarkerObj = [ordered]@{
 
 # Create a console-free Windows launcher shortcut using the local standalone icon
 try {
-    $TargetExe = Join-Path $ProjectRoot "tiktok-studio-lite.exe"
+    $TargetExe = Join-Path $ProjectRoot "tiktok-rust-lite.exe"
     if (-not (Test-Path $TargetExe)) {
-        $TargetExe = Join-Path $ProjectRoot "target\release\tiktok-studio-lite.exe"
+        $TargetExe = Join-Path $ProjectRoot "target\release\tiktok-rust-lite.exe"
     }
     if (Test-Path $TargetExe) {
-        $OldLnk = Join-Path $ProjectRoot "TikTok Studio Lite.lnk"
-        if (Test-Path $OldLnk) { Remove-Item -LiteralPath $OldLnk -Force -ErrorAction SilentlyContinue }
         $Wsh = New-Object -ComObject WScript.Shell
-        $Lnk = $Wsh.CreateShortcut((Join-Path $ProjectRoot "TikTok LIVE Studio Lite.lnk"))
+        $LegacyTarget = Join-Path $ProjectRoot "tiktok-studio-lite.exe"
+        foreach ($LegacyName in @("TikTok Studio Lite.lnk", "TikTok LIVE Studio Lite.lnk")) {
+            $LegacyPath = Join-Path $ProjectRoot $LegacyName
+            if (Test-Path -LiteralPath $LegacyPath) {
+                $LegacyLink = $Wsh.CreateShortcut($LegacyPath)
+                if ($LegacyLink.TargetPath -eq $LegacyTarget -or $LegacyLink.TargetPath -eq $TargetExe) {
+                    Remove-Item -LiteralPath $LegacyPath -Force
+                }
+            }
+        }
+        $Lnk = $Wsh.CreateShortcut((Join-Path $ProjectRoot "TikTok Rust Lite.lnk"))
         $Lnk.TargetPath = $TargetExe
         $Lnk.WorkingDirectory = $ProjectRoot
-        $LocalIcon = Join-Path $AssetsDst "icon.ico"
+        $LocalIcon = Join-Path $ProjectRoot "assets\tiktok-rust-lite.ico"
         if (Test-Path $LocalIcon) {
             $Lnk.IconLocation = "$LocalIcon,0"
         } elseif (Test-Path $IconSrc) {

@@ -20,10 +20,12 @@ pub struct BoostCard {
     pub card_source: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockLayout {
     pub weights: [f32; 5],
     pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
 }
 
 impl Default for DockLayout {
@@ -31,7 +33,25 @@ impl Default for DockLayout {
         Self {
             weights: [0.145, 0.195, 0.285, 0.155, 0.220],
             height: 254.0,
+            state: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod dock_layout_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_dock_layout_loads_without_serialized_workspace() {
+        let legacy = json!({
+            "weights": [0.145, 0.195, 0.285, 0.155, 0.220],
+            "height": 254.0
+        });
+        let layout: DockLayout = serde_json::from_value(legacy).unwrap();
+
+        assert_eq!(layout.height, 254.0);
+        assert!(layout.state.is_none());
     }
 }
 
@@ -66,8 +86,6 @@ pub struct ObsProfile {
     pub mobile_cast_monitor_migrated: bool,
     #[serde(default)]
     pub universal_tier_migrated: bool,
-    #[serde(default)]
-    pub low_power_preview_v2_migrated: bool,
     #[serde(default)]
     pub monitor_device_id: String,
     pub room_title: String,
@@ -105,8 +123,8 @@ pub struct ObsProfile {
     pub eco_mode: bool,
     #[serde(default = "default_true")]
     pub low_power_preview: bool,
-    #[serde(default)]
-    pub compatibility_preview: bool,
+    #[serde(default = "default_true")]
+    pub show_preview_panel: bool,
     #[serde(default = "default_true")]
     pub show_live_feed: bool,
     #[serde(default)]
@@ -117,6 +135,8 @@ pub struct ObsProfile {
     pub download_gift_images: bool,
     #[serde(default)]
     pub show_canvas_grid: bool,
+    #[serde(default = "default_true")]
+    pub show_canvas_magnet: bool,
     /// Protects against orientation changes outside the explicit Scenes tabs.
     #[serde(default = "default_true")]
     pub lock_orientation: bool,
@@ -127,17 +147,6 @@ pub struct ObsProfile {
 }
 
 impl ObsProfile {
-    /// Keep the SDK display and mixer in the same coordinate space when
-    /// SwitchScene may create a new canvas. The editor can still downsample.
-    pub(crate) fn compact_display(&self) -> bool {
-        self.low_power_preview
-            && (self.scenes.len() <= 1 || self.transition.kind == SceneTransitionKind::Cut)
-    }
-
-    pub fn select_video_encoder(&mut self, name: &str) {
-        name.clone_into(&mut self.video_codec_name);
-    }
-
     pub(crate) fn normalize_video_settings(&mut self) {
         if self.width <= 0 || self.height <= 0 {
             (self.width, self.height) = if self.is_portrait {
@@ -289,7 +298,6 @@ impl Default for ObsProfile {
             mic_ans_default_migrated: false,
             mobile_cast_monitor_migrated: false,
             universal_tier_migrated: false,
-            low_power_preview_v2_migrated: false,
             monitor_device_id: String::new(),
             room_title: "Live Stream".into(),
             is_game_topic: true,
@@ -314,13 +322,14 @@ impl Default for ObsProfile {
             record_format: default_record_format(),
             record_bitrate_kbps: 0,
             eco_mode: false,
-            low_power_preview: true,
-            compatibility_preview: false,
+            low_power_preview: false,
+            show_preview_panel: true,
             show_live_feed: true,
             hidden_docks: [false; 5],
             dock_layout: DockLayout::default(),
             download_gift_images: true,
             show_canvas_grid: false,
+            show_canvas_magnet: true,
             lock_orientation: true,
             live_feed_settings: LiveFeedSettings::default(),
             hotkeys: HotkeyMap::default(),
@@ -334,7 +343,7 @@ pub enum HardwareTier {
     /// 1080p60 @ 8000 kbps video, 256 kbps AAC-LC audio, native 60 FPS preview.
     High,
     /// Hardware GPU encoder on < 8 CPU threads or < ~7 GB RAM (entry laptop / iGPU):
-    /// 720p60 @ 4500 kbps video, 192 kbps AAC-LC audio, Low Power Preview enabled by default.
+    /// 720p60 @ 4500 kbps video, 192 kbps AAC-LC audio, native 60 FPS preview offline & adaptive live.
     Balanced,
     /// Software CPU-only encoder (`ByteVC0`, no hardware GPU encoder):
     /// 720p30 @ 3200 kbps video, 160 kbps AAC-LC audio, Low Power Preview enabled by default.
@@ -368,11 +377,10 @@ impl ObsProfile {
             return false;
         }
         self.universal_tier_migrated = true;
-        self.low_power_preview_v2_migrated = true;
         if is_fresh_install {
             let (long_side, short_side, fps, v_kbps, a_kbps, low_power) = match tier {
                 HardwareTier::High => (1920, 1080, 60, 8000, 256, false),
-                HardwareTier::Balanced => (1280, 720, 60, 4500, 192, true),
+                HardwareTier::Balanced => (1280, 720, 60, 4500, 192, false),
                 HardwareTier::LowSpec => (1280, 720, 30, 3200, 160, true),
             };
             let (target_w, target_h) = if self.is_portrait {
@@ -400,7 +408,7 @@ impl ObsProfile {
                     }
                 }
                 HardwareTier::Balanced => {
-                    self.low_power_preview = true;
+                    self.low_power_preview = false;
                     if self.audio_bitrate_kbps == 160 {
                         self.audio_bitrate_kbps = 192;
                     }
@@ -409,20 +417,6 @@ impl ObsProfile {
                     self.low_power_preview = true;
                 }
             }
-        }
-        true
-    }
-
-    /// One-time migration for profiles saved on v1.6.3 (where `universal_tier_migrated` was
-    /// already `true` with `low_power_preview: false` on Balanced machines). Enables Low Power
-    /// Preview once on non-High tiers without overriding High-tier or later manual opt-outs.
-    pub fn migrate_low_power_preview_v2(&mut self, tier: HardwareTier) -> bool {
-        if self.low_power_preview_v2_migrated {
-            return false;
-        }
-        self.low_power_preview_v2_migrated = true;
-        if tier != HardwareTier::High && !self.low_power_preview {
-            self.low_power_preview = true;
         }
         true
     }
@@ -462,19 +456,6 @@ pub struct RuntimeCadence {
     pub max_preview_dim: u32,
 }
 
-impl RuntimeCadence {
-    // Yield CPU time to capture, the game and Windows. Never restart a paused preview.
-    pub fn limit_preview_cpu(&mut self, cpu: f64, focused: bool) {
-        if cpu >= 93.0
-            && let Some(period) = &mut self.preview_interval_ms
-        {
-            *period = (*period).max(if focused { 50 } else { 100 });
-            self.max_preview_dim = self.max_preview_dim.min(640);
-            self.fast_preview_scale = true;
-        }
-    }
-}
-
 pub const MAX_PREVIEW_DIM: u32 = 1920;
 
 /// Focus is independent of visibility: a second monitor can show the live stage.
@@ -489,29 +470,17 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     // A fullscreen game owns the GPU while Lite is unfocused. When Eco mode is ON (or preview is
     // disabled), offline mode pauses preview snapshots and drops buffers entirely (with a 1s
     // repaint to recover on alt-tab). When Eco mode is OFF and preview is enabled, keep the
-    // canvas texture alive at a 50ms refresh so tab-switching or dual-monitor setup
+    // canvas texture alive at a gentle 500ms refresh so tab-switching or dual-monitor setup
     // never blanks the stage into empty wireframes. While LIVE or recording, only the editor
     // preview copy is throttled while the encoder keeps its own cadence.
     if fullscreen_game_unfocused {
-        let popout_cap = if input.live_feed_popped_out {
-            150
-        } else {
-            u64::MAX
-        };
         if input.is_live || input.is_recording || input.busy_or_polling {
             let snapshot_active = input.has_visible_layers && !drop_preview_buffers;
-            // Limit only editor readbacks while a fullscreen game owns focus.
-            // The encoder and the independent chat popout keep their cadence.
-            let game_ms = match (input.low_power_preview, input.under_load) {
-                (true, true) => 100,
-                (true, false) | (false, true) => 50,
-                (false, false) => 33,
-            };
-            let base_repaint = if snapshot_active { game_ms } else { 500 };
+            let game_ms = if input.under_load { 250 } else { 100 };
             return RuntimeCadence {
                 preview_interval_ms: snapshot_active.then_some(game_ms),
                 peaks_interval_ms: input.has_audio_channels.then_some(500),
-                repaint_interval_ms: Some(base_repaint.min(popout_cap)),
+                repaint_interval_ms: Some(if snapshot_active { game_ms } else { 500 }),
                 drop_preview_buffers,
                 preview_paused_by_eco,
                 allow_mediasdk_snapshot: snapshot_active,
@@ -523,7 +492,7 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
             return RuntimeCadence {
                 preview_interval_ms: None,
                 peaks_interval_ms: None,
-                repaint_interval_ms: Some(1000.min(popout_cap)),
+                repaint_interval_ms: Some(1000),
                 drop_preview_buffers: true,
                 preview_paused_by_eco,
                 allow_mediasdk_snapshot: false,
@@ -533,9 +502,9 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         }
         let snapshot_active = input.has_visible_layers;
         return RuntimeCadence {
-            preview_interval_ms: snapshot_active.then_some(50),
+            preview_interval_ms: snapshot_active.then_some(500),
             peaks_interval_ms: input.has_audio_channels.then_some(500),
-            repaint_interval_ms: Some((if snapshot_active { 50u64 } else { 500 }).min(popout_cap)),
+            repaint_interval_ms: Some(500),
             drop_preview_buffers: false,
             preview_paused_by_eco: false,
             allow_mediasdk_snapshot: snapshot_active,
@@ -567,7 +536,7 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     }
 
     let preview_active = input.has_visible_layers && !drop_preview_buffers;
-    let active_ui = input.focused;
+    let active_ui = input.focused || input.live_feed_popped_out;
 
     let saving = input.low_power_preview && (input.is_live || input.is_recording);
     let preview_interval_ms = if !preview_active {
@@ -578,15 +547,25 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         // Keep time between frames consistent across orientations. Cut pixels
         // before sacrificing motion, leaving the SDK encoder on its own clock.
         Some(match (active_ui, input.under_load) {
-            (true, false) | (true, true) | (false, false) => 33,
-            (false, true) => 50,
+            (true, false) => 33,
+            (true, true) => 50,
+            (false, false) => 67,
+            (false, true) => 100,
+        })
+    } else if input.is_live || input.is_recording {
+        // The on-air encoder keeps its configured cadence; the editor's duplicate
+        // Preview and Program canvases only need 30 FPS while output is active.
+        Some(if active_ui {
+            if input.under_load { 50 } else { 33 }
+        } else if input.under_load {
+            100
+        } else {
+            33
         })
     } else if !active_ui {
-        Some(if input.under_load { 50 } else { 33 })
-    } else if input.under_load {
-        Some(33)
+        Some(if input.under_load { 100 } else { 33 })
     } else {
-        Some(16)
+        Some(33)
     };
 
     let peaks_interval_ms = if !input.has_audio_channels {
@@ -605,11 +584,6 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     for candidate in [
         preview_interval_ms,
         peaks_interval_ms,
-        if input.live_feed_popped_out {
-            Some(150)
-        } else {
-            None
-        },
         if input.busy_or_polling {
             Some(150)
         } else {
@@ -630,8 +604,7 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
     // Preserve detail for editing. Off-focus copies only need monitor-size previews.
     let max_preview_dim = match (input.eco_mode, active_ui, input.under_load) {
         (true, _, _) | (_, false, true) => 640,
-        (_, false, false) | (_, true, true) => 1280,
-        _ => MAX_PREVIEW_DIM,
+        _ => 1280,
     };
     let max_preview_dim = if saving && input.portrait {
         max_preview_dim.min(if active_ui && !input.under_load {
@@ -661,6 +634,32 @@ pub fn compute_runtime_cadence(input: RuntimePowerInput) -> RuntimeCadence {
         fast_preview_scale: input.eco_mode || !active_ui,
         max_preview_dim,
     }
+}
+
+pub fn limit_capture_preview_load(
+    cadence: &mut RuntimeCadence,
+    capture_source_visible: bool,
+    under_load: bool,
+) {
+    let Some(interval_ms) = cadence.preview_interval_ms else {
+        return;
+    };
+    if !capture_source_visible {
+        return;
+    }
+
+    let minimum_interval_ms = if under_load { 50 } else { 33 };
+    let interval_ms = interval_ms.max(minimum_interval_ms);
+    cadence.preview_interval_ms = Some(interval_ms);
+    cadence.repaint_interval_ms = Some(
+        cadence
+            .repaint_interval_ms
+            .map_or(interval_ms, |current| current.max(interval_ms)),
+    );
+    cadence.max_preview_dim = cadence
+        .max_preview_dim
+        .min(if under_load { 960 } else { 1280 });
+    cadence.fast_preview_scale = true;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -872,12 +871,6 @@ pub struct HardwareCatalog {
 }
 
 impl HardwareCatalog {
-    pub fn cpu_h264(&self) -> Option<&EncoderCandidate> {
-        ["ByteVC0", "H264_SW"]
-            .into_iter()
-            .find_map(|name| self.video_encoder(name))
-    }
-
     pub fn video_encoder(&self, name: &str) -> Option<&EncoderCandidate> {
         let name = name.trim();
         self.encoders
@@ -1045,32 +1038,6 @@ impl<T> UndoHistory<T> {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
-}
-
-pub fn encode_base64_bytes(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    if input.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as usize;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
-        out.push(TABLE[b0 >> 2] as char);
-        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((b1 & 0x0F) << 2) | (b2 >> 6)] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[b2 & 0x3F] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 pub fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
@@ -1412,91 +1379,18 @@ pub fn match_game_tag<'a>(
     best.map(|(_, tag)| tag)
 }
 
-pub const ROOM_TITLE_MAX_CHARS: usize = 32;
-
-/// Strips control/newline characters, collapses whitespace runs, trims, and truncates
-/// to max 32 Unicode code points (`ROOM_TITLE_MAX_CHARS`), falling back to `"Live Stream"`.
-pub fn sanitize_room_title(raw: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len());
-    let mut prev_space = true;
-    for ch in raw.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-        } else if !ch.is_control() {
-            cleaned.push(ch);
-            prev_space = false;
-        }
-    }
-    let truncated: String = cleaned.trim().chars().take(ROOM_TITLE_MAX_CHARS).collect();
-    let final_title = truncated.trim_end();
-    if final_title.is_empty() {
-        "Live Stream".to_string()
-    } else {
-        final_title.to_string()
-    }
-}
-
-/// Live UI input clamping for Stream Title fields: converts newlines/tabs to spaces,
-/// strips control characters, and clamps to `ROOM_TITLE_MAX_CHARS` Unicode `.chars()`
-/// without eating an interactive trailing space while the user is typing words.
-pub fn clamp_room_title_input(buf: &mut String) {
-    let mut filtered = String::with_capacity(buf.len());
-    let mut prev_space = false;
-    let mut count = 0_usize;
-    for ch in buf.chars() {
-        if count >= ROOM_TITLE_MAX_CHARS {
-            break;
-        }
-        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
-            if !prev_space && !filtered.is_empty() {
-                filtered.push(' ');
-                prev_space = true;
-                count += 1;
-            }
-        } else if !ch.is_control() {
-            filtered.push(ch);
-            prev_space = false;
-            count += 1;
-        }
-    }
-    if *buf != filtered {
-        *buf = filtered;
-    }
-}
-
-pub fn format_create_room_rejection(status_code: i64, raw_prompt: Option<&str>) -> String {
-    if status_code == 10011 {
-        return "Live room rejected (10011): Check Title (max 32 chars) and Category/Game Tag in Manage Broadcast.".to_string();
-    }
-    let prompt = raw_prompt
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Live access required on this account.");
-    format!("Live room rejected ({status_code}): {prompt}")
-}
-
 pub fn build_create_room_params(title: &str, is_game_topic: bool, game_tag_id: &str) -> Value {
-    let clean_title = sanitize_room_title(title);
     let trimmed_tag = game_tag_id.trim();
-    let valid_game_tag = (!trimmed_tag.is_empty() && trimmed_tag != "0")
-        .then(|| trimmed_tag.parse::<i64>().ok())
-        .flatten()
-        .filter(|&id| id > 0 || id == -1)
-        .map(|id| Value::String(id.to_string()))
-        .unwrap_or(Value::Null);
     if is_game_topic {
         json!({
-            "title": clean_title,
+            "title": title,
             "isGameTopic": true,
             "hashtagId": GAMING_HASHTAG_ID,
-            "gameTagId": valid_game_tag,
+            "gameTagId": if trimmed_tag.is_empty() { Value::Null } else { Value::String(trimmed_tag.to_string()) },
         })
     } else {
         json!({
-            "title": clean_title,
+            "title": title,
             "isGameTopic": false,
             "hashtagId": Value::Null,
             "gameTagId": Value::Null,
@@ -1506,7 +1400,10 @@ pub fn build_create_room_params(title: &str, is_game_topic: bool, game_tag_id: &
 
 pub fn is_self_studio_window(title: &str, execute_name: &str) -> bool {
     let t = title.trim().to_ascii_lowercase();
-    if t.contains("tiktok studio lite") || t.contains("tiktok live studio lite") {
+    if t.contains("tiktok rust lite")
+        || t.contains("tiktok studio lite")
+        || t.contains("tiktok live studio lite")
+    {
         return true;
     }
     let base = execute_name
@@ -1515,7 +1412,9 @@ pub fn is_self_studio_window(title: &str, execute_name: &str) -> bool {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    base == "tiktok-studio-lite.exe"
+    base == "tiktok-rust-lite.exe"
+        || base.starts_with("tiktok-rust-lite.")
+        || base == "tiktok-studio-lite.exe"
         || base.starts_with("tiktok-studio-lite.")
         || base == "mediasdk_server.exe"
         || base == "tiktok live studio.exe"
@@ -1808,44 +1707,6 @@ mod encoder_tests {
     use super::*;
 
     #[test]
-    fn changing_encoder_only_changes_codec_in_both_orientations() {
-        for (width, height) in [(1080, 1920), (1920, 1080), (720, 1280), (1280, 720)] {
-            let mut profile = ObsProfile {
-                width,
-                height,
-                is_portrait: height > width,
-                fps: 60,
-                ..Default::default()
-            };
-            profile.scenes[0].layers.push(ObsLayer {
-                x: 150.0,
-                y: 99.0,
-                width: 300.0,
-                height: 210.0,
-                locked: true,
-                ..Default::default()
-            });
-            let mut expected = serde_json::to_value(&profile).unwrap();
-            for name in ["H264_NVENC_EX", "ByteVC0", "H264_SW", "h264"] {
-                profile.select_video_encoder(name);
-                expected["video_codec_name"] = json!(name);
-                assert_eq!(serde_json::to_value(&profile).unwrap(), expected);
-            }
-        }
-    }
-
-    #[test]
-    fn cpu_shortcut_never_selects_hardware() {
-        for name in ["ByteVC0", "H264_SW", "H264_NVENC", "HEVC_AMF"] {
-            let cat = parse_hardware_catalog(&json!({"videoEncoders":[{"name":name}]}));
-            assert_eq!(
-                cat.cpu_h264().is_some(),
-                matches!(name, "ByteVC0" | "H264_SW")
-            );
-        }
-    }
-
-    #[test]
     fn same_codec_encoders_have_distinct_saved_selections() {
         let catalog = parse_hardware_catalog(&json!({
             "videoEncoders": [
@@ -1905,31 +1766,20 @@ mod tests {
 
         // Tab-switch / Win+Shift+S / second monitor with Eco mode OFF: keeps preview buffers alive.
         let tab_switch = compute_runtime_cadence(base);
-        let mut loaded = tab_switch;
-        loaded.limit_preview_cpu(80.0, false);
-        assert_eq!(loaded, tab_switch);
-        loaded.limit_preview_cpu(99.0, true);
-        assert_eq!(loaded.preview_interval_ms, Some(50));
-        assert_eq!(loaded.max_preview_dim, 640);
-        loaded.limit_preview_cpu(100.0, false);
-        assert_eq!(loaded.preview_interval_ms, Some(100));
-        loaded.preview_interval_ms = None;
-        loaded.limit_preview_cpu(100.0, true);
-        assert_eq!(loaded.preview_interval_ms, None);
         assert!(!tab_switch.drop_preview_buffers);
         assert!(!tab_switch.preview_paused_by_eco);
         assert!(tab_switch.preview_interval_ms.is_some());
         assert!(tab_switch.allow_mediasdk_snapshot);
 
-        // Fullscreen game in foreground offline with Eco mode OFF: keeps ~20 FPS without dropping buffers.
+        // Fullscreen game in foreground offline with Eco mode OFF: throttles to 500ms without dropping buffers.
         let fullscreen_no_eco = compute_runtime_cadence(RuntimePowerInput {
             fullscreen_game_foreground: true,
             ..base
         });
         assert!(!fullscreen_no_eco.drop_preview_buffers);
         assert!(!fullscreen_no_eco.preview_paused_by_eco);
-        assert_eq!(fullscreen_no_eco.preview_interval_ms, Some(50));
-        assert_eq!(fullscreen_no_eco.repaint_interval_ms, Some(50));
+        assert_eq!(fullscreen_no_eco.preview_interval_ms, Some(500));
+        assert_eq!(fullscreen_no_eco.repaint_interval_ms, Some(500));
         assert!(fullscreen_no_eco.allow_mediasdk_snapshot);
 
         // Even with zero visible layers and Eco mode OFF, buffers are not marked dropped/paused.
@@ -1955,104 +1805,54 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_room_title_strips_controls_clamps_32_unicode_chars_and_falls_back() {
-        assert_eq!(sanitize_room_title(""), "Live Stream");
-        assert_eq!(sanitize_room_title("   \r\n\t   "), "Live Stream");
-        assert_eq!(sanitize_room_title("\x00\x07\x1b"), "Live Stream");
-        assert_eq!(
-            sanitize_room_title("  Minecraft\r\nSurvival\t\x07LIVE  "),
-            "Minecraft Survival LIVE"
-        );
+    fn visible_capture_limits_only_the_editor_preview_budget() {
+        let input = RuntimePowerInput {
+            portrait: false,
+            minimized: false,
+            focused: true,
+            preview_enabled: true,
+            has_visible_layers: true,
+            has_audio_channels: false,
+            is_live: false,
+            is_recording: false,
+            eco_mode: false,
+            busy_or_polling: false,
+            fullscreen_game_foreground: false,
+            under_load: false,
+            low_power_preview: false,
+            live_feed_popped_out: false,
+        };
+        let mut cadence = compute_runtime_cadence(input);
+        limit_capture_preview_load(&mut cadence, true, false);
+        assert_eq!(cadence.preview_interval_ms, Some(33));
+        assert_eq!(cadence.max_preview_dim, 1280);
+        assert!(cadence.fast_preview_scale);
 
-        let long_ascii = "12345678901234567890123456789012_EXTRA_REJECTED";
-        let clean_ascii = sanitize_room_title(long_ascii);
-        assert_eq!(clean_ascii, "12345678901234567890123456789012");
-        assert_eq!(clean_ascii.chars().count(), ROOM_TITLE_MAX_CHARS);
+        let mut cadence = compute_runtime_cadence(input);
+        limit_capture_preview_load(&mut cadence, true, true);
+        assert_eq!(cadence.preview_interval_ms, Some(50));
+        assert_eq!(cadence.max_preview_dim, 960);
 
-        let long_unicode = "🔥🎮配信テスト Minecraft Survival 1080p60 LIVE Stream Extra!!!";
-        let clean_unicode = sanitize_room_title(long_unicode);
-        assert!(clean_unicode.chars().count() <= ROOM_TITLE_MAX_CHARS);
-        assert!(clean_unicode.starts_with("🔥🎮配信テスト Minecraft"));
-
-        let mut live_input = "Hello\r\nWorld ".to_string();
-        clamp_room_title_input(&mut live_input);
-        assert_eq!(
-            live_input, "Hello World ",
-            "interactive typing preserves single trailing space while stripping newlines"
-        );
-        let mut pasted_long = "A".repeat(60);
-        clamp_room_title_input(&mut pasted_long);
-        assert_eq!(pasted_long.chars().count(), ROOM_TITLE_MAX_CHARS);
+        let mut cadence = compute_runtime_cadence(input);
+        limit_capture_preview_load(&mut cadence, false, false);
+        assert_eq!(cadence.preview_interval_ms, Some(33));
+        assert_eq!(cadence.max_preview_dim, 1280);
     }
 
     #[test]
-    fn build_create_room_params_sanitizes_title_and_rejects_corrupt_or_zero_game_tags() {
-        let p_valid = build_create_room_params(
-            "Minecraft\nSurvival LIVE - 1080p60 Ultra HD Stream",
-            true,
-            " 70101 ",
-        );
-        assert_eq!(
-            p_valid["title"]
-                .as_str()
-                .unwrap()
-                .chars()
-                .count()
-                .min(ROOM_TITLE_MAX_CHARS),
-            p_valid["title"].as_str().unwrap().chars().count()
-        );
-        assert!(p_valid["title"].as_str().unwrap().chars().count() <= ROOM_TITLE_MAX_CHARS);
-        assert_eq!(p_valid["isGameTopic"], true);
-        assert_eq!(p_valid["hashtagId"], GAMING_HASHTAG_ID);
-        assert_eq!(p_valid["gameTagId"], "70101");
-
-        let p_other_tag = build_create_room_params("", true, "-1");
-        assert_eq!(p_other_tag["title"], "Live Stream");
-        assert_eq!(p_other_tag["gameTagId"], "-1");
-
-        for bad_tag in ["", "   ", "0", "00", "Minecraft", "71abc", "12.5", "-99"] {
-            let p_bad = build_create_room_params("Ranked", true, bad_tag);
-            assert_eq!(
-                p_bad["gameTagId"],
-                Value::Null,
-                "expected null gameTagId for {bad_tag:?}"
-            );
-        }
-
-        let p_non_game = build_create_room_params("Just Chatting", false, "70101");
-        assert_eq!(p_non_game["isGameTopic"], false);
-        assert_eq!(p_non_game["hashtagId"], Value::Null);
-        assert_eq!(p_non_game["gameTagId"], Value::Null);
-    }
-
-    #[test]
-    fn format_create_room_rejection_explains_10011_params_error_clearly() {
-        let msg_10011 = format_create_room_rejection(10011, Some("Request params error"));
-        assert!(msg_10011.contains("10011"));
-        assert!(msg_10011.contains("32"));
-        assert!(msg_10011.contains("Manage Broadcast"));
-
-        let msg_other = format_create_room_rejection(4003018, Some("Live permission restricted"));
-        assert_eq!(
-            msg_other,
-            "Live room rejected (4003018): Live permission restricted"
-        );
-        let msg_fallback = format_create_room_rejection(-1, Some("   "));
-        assert_eq!(
-            msg_fallback,
-            "Live room rejected (-1): Live access required on this account."
-        );
-    }
-
-    #[test]
-    fn base64_encode_decode_roundtrips_all_padding_alignments() {
-        assert_eq!(encode_base64_bytes(b""), "");
-        assert_eq!(encode_base64_bytes(b"Hello!"), "SGVsbG8h");
-        for len in [1_usize, 2, 3, 4, 5, 17, 31, 64] {
-            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
-            let enc = encode_base64_bytes(&data);
-            let dec = decode_base64_bytes(&enc).expect("decode roundtrip");
-            assert_eq!(dec, data);
-        }
+    fn capture_preview_limit_does_not_restart_a_paused_preview() {
+        let mut cadence = RuntimeCadence {
+            preview_interval_ms: None,
+            peaks_interval_ms: None,
+            repaint_interval_ms: None,
+            drop_preview_buffers: true,
+            preview_paused_by_eco: true,
+            allow_mediasdk_snapshot: false,
+            fast_preview_scale: true,
+            max_preview_dim: 0,
+        };
+        limit_capture_preview_load(&mut cadence, true, true);
+        assert_eq!(cadence.preview_interval_ms, None);
+        assert_eq!(cadence.max_preview_dim, 0);
     }
 }

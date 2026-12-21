@@ -110,7 +110,7 @@ async function createMobileCast(callMediaSdk, visualUniAttr, payload = {}, lastD
     throw new Error('Select an iOS or Android screen casting mode in Properties.');
   }
   if (protocol === 1 && !await checkBonjour(callMediaSdk)) {
-    throw new Error('AirPlay requires Bonjour. Open Mobile Cast Properties for the Apple download, then restart Studio Lite.');
+    throw new Error('AirPlay requires Bonjour. Open Mobile Cast Properties for the Apple download, then restart TikTok Rust Lite.');
   }
   // When a wired USB CastMate receiver (protocol 2 or 3) was just stopped, wait ~950ms for iOS/Android
   // USB MuxConfiguration restore (5 -> 4) to settle before opening a new session; starting sooner

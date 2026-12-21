@@ -1,6 +1,14 @@
 'use strict';
 
-// Headless official runtime bridge for TikTok Studio Lite.
+if (process.env.TTL_BRIDGE_DEBUG === '1') {
+  try {
+    process.stderr.write(`[bridge:startup] ${Date.now()} module-entry\n`);
+  } catch {
+    // Startup diagnostics must never prevent the bridge from launching.
+  }
+}
+
+// Headless official runtime bridge for TikTok Rust Lite.
 // Runs inside staged TikTok LIVE Studio 1.41.2 runtime with 0 persistent BrowserWindows,
 // No Lynx views or AISDK. MediaSDK requires the universal visual filter for camera layers.
 
@@ -15,6 +23,18 @@ const crypto = require('node:crypto');
 const { execFile } = require('node:child_process');
 const electron = require('electron');
 const { app, session, BrowserWindow, nativeImage, webFrameMain } = electron;
+// TikTok's launcher rejects Chromium switches as process arguments; apply them after Electron starts.
+for (const rawSwitch of String(process.env.TTL_ELECTRON_SWITCHES || '').split('\n')) {
+  const entry = rawSwitch.trim().replace(/^--/, '');
+  if (!entry) continue;
+  const separator = entry.indexOf('=');
+  if (separator === -1) {
+    app.commandLine.appendSwitch(entry);
+  } else {
+    app.commandLine.appendSwitch(entry.slice(0, separator), entry.slice(separator + 1));
+  }
+}
+delete process.env.TTL_ELECTRON_SWITCHES;
 const {
   createMediaSdkInitializer,
   createProtoCodec,
@@ -38,7 +58,6 @@ const {
   buildBrowserVisibilityOverrideScript,
   ST_SURFACE_RETRY_COOLDOWN_MS,
   shouldSkipStSurfaceRetry,
-  createAlertCardRenderer,
   orderVisualIdsTopToBottom,
   parseCastMateEventPayload,
   DEFAULT_AUDIO_DEVICE_ID,
@@ -90,6 +109,7 @@ const {
   buildRecordStreamConfig,
   buildCanvasTransitionFilterPayload,
   shouldUseMediaSdkSceneTransition,
+  shouldPreserveOutgoingCanvas,
   analyzeBitmapPixels,
   createWebcastImCodec,
   selectPreferredImageUrl,
@@ -102,23 +122,27 @@ const {
 } = require('./protocol_core.js');
 
 const GAME_HOOK_FALLBACK_TIMEOUT_MS = 3000;
-const MAX_VISUAL_RUNTIME_STATE_ENTRIES = 256;
-const MAX_RAW_AUDIO_PEAKS_ENTRIES = 128;
-const RAW_AUDIO_PEAK_STALE_MS = 30000;
-const BRIDGE_DEBUG_ENABLED = process.env.TTL_BRIDGE_DEBUG === '1';
 
-const lastDebugAt = new Map();
+function bridgeDebugEnabled() {
+  return process.env.TTL_BRIDGE_DEBUG === '1';
+}
+
 function debugBridgeCatch(context, err) {
-  if (!BRIDGE_DEBUG_ENABLED) return;
-  if (Date.now() - (lastDebugAt.get(context) ?? -Infinity) < 5000) return;
-  if (lastDebugAt.size >= 256) lastDebugAt.clear();
-  lastDebugAt.set(context, Date.now());
+  if (!bridgeDebugEnabled()) return;
   const raw = err && err.message ? err.message : String(err || 'unknown');
   const safe = redactInlineUrls(raw).slice(0, 400);
   try {
     process.stderr.write(`[bridge:debug] ${context}: ${safe}\n`);
   } catch {
     // Best-effort stderr output; parent process may have closed stdio pipes.
+  }
+}
+
+function debugBridgeStartup(context) {
+  try {
+    process.stderr.write(`[bridge:startup] ${Date.now()} ${context}\n`);
+  } catch {
+    // Startup diagnostics must never prevent the bridge from launching.
   }
 }
 const BROWSER_SOURCE_PARTITION = 'persist:browser-sources';
@@ -171,11 +195,8 @@ const AUTH_COOKIE_NAMES = new Set([
 const userDataDir =
   process.env.TTL_USERDATA_DIR || path.resolve(__dirname, '..', '..', '..', '.userdata');
 fs.mkdirSync(userDataDir, { recursive: true });
-// Keep canvas assets in the shared root. Each login owns its Electron storage.
-const accountDir = process.env.TTL_ACCOUNT_DIR || userDataDir;
-fs.mkdirSync(accountDir, {recursive:true});
-app.setPath('userData', accountDir);
-if (accountDir !== userDataDir) app.setPath('sessionData', accountDir);
+app.setPath('userData', userDataDir);
+debugBridgeStartup('module-loaded');
 
 // The broadcaster's video clock must not follow the editor's window visibility.
 // Same background switches as LIVE Studio 1.41.2 main-bundle.js. Leave GPU
@@ -194,25 +215,16 @@ for (const [flag, val] of [
   ['autoplay-policy', 'no-user-gesture-required'],
   [
     'disable-features',
-    'MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,DIPS,CalculateNativeWinOcclusion,Prerender2,PaintHolding',
+    'MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,DIPS',
   ],
-  // Low-RAM budget: cap V8 heaps of the bridge and Browser Source renderers.
-  ['js-flags', '--max-old-space-size=256 --max-semi-space-size=1 --optimize-for-size'],
-  ['disable-gpu-shader-disk-cache', null],
-  // Use a consistent overlay color space across displays.
-  ['force-color-profile', 'srgb'],
-  ['font-render-hinting', 'none'],
-  ['disable-lcd-text', null],
-  ['disable-breakpad', null],
-  ['no-pings', null],
-  // Keep bounded disk/media caches and renderer process count without overriding tighter CLI limits.
-  ['disk-cache-size', '4194304'],
-  ['media-cache-size', '2097152'],
-  ['renderer-process-limit', '2'],
+  // Keep enough disk cache for Browser Source overlay CDN scripts/fonts/GIFs across cold starts.
+  ['disk-cache-size', '16777216'],
+  ['media-cache-size', '8388608'],
+  ['renderer-process-limit', '4'],
 ]) {
   if (val === null) {
     app.commandLine.appendSwitch(flag);
-  } else if (!app.commandLine.hasSwitch(flag)) {
+  } else {
     app.commandLine.appendSwitch(flag, val);
   }
 }
@@ -319,47 +331,6 @@ const state = {
   resSocket: null,
   shuttingDown: false,
 };
-
-function setRawAudioPeak(audioId, peak, nowMs) {
-  const key = String(audioId);
-  state.rawAudioPeaks.delete(key);
-  state.rawAudioPeaks.set(key, peak);
-  if (state.rawAudioPeaks.size > MAX_RAW_AUDIO_PEAKS_ENTRIES) {
-    for (const [k, v] of state.rawAudioPeaks.entries()) {
-      if (!v || nowMs - (v.updatedAt || 0) > RAW_AUDIO_PEAK_STALE_MS) {
-        state.rawAudioPeaks.delete(k);
-      }
-    }
-    while (state.rawAudioPeaks.size > MAX_RAW_AUDIO_PEAKS_ENTRIES) {
-      const oldest = state.rawAudioPeaks.keys().next().value;
-      if (oldest === undefined) break;
-      state.rawAudioPeaks.delete(oldest);
-    }
-  }
-}
-
-function setVisualRuntimeState(vid, nextState) {
-  const key = String(vid);
-  state.visualRuntimeState.delete(key);
-  state.visualRuntimeState.set(key, nextState);
-  if (state.visualRuntimeState.size > MAX_VISUAL_RUNTIME_STATE_ENTRIES) {
-    const activeIds = new Set();
-    for (const entry of state.visualLayerMap.values()) {
-      if (!entry) continue;
-      if (entry.visualId) activeIds.add(String(entry.visualId));
-      if (entry.sourceId) activeIds.add(String(entry.sourceId));
-    }
-    for (const k of state.visualRuntimeState.keys()) {
-      if (state.visualRuntimeState.size <= MAX_VISUAL_RUNTIME_STATE_ENTRIES) break;
-      if (!activeIds.has(k)) state.visualRuntimeState.delete(k);
-    }
-    while (state.visualRuntimeState.size > MAX_VISUAL_RUNTIME_STATE_ENTRIES) {
-      const oldest = state.visualRuntimeState.keys().next().value;
-      if (oldest === undefined) break;
-      state.visualRuntimeState.delete(oldest);
-    }
-  }
-}
 
 function sendEvent(eventName, data) {
   if (state.resSocket && !state.resSocket.destroyed) {
@@ -574,7 +545,7 @@ function loadMediaSdkAddon() {
             const { errorCode, errorMessage } = evt.response;
             const code = errorCode ? ` (code ${errorCode})` : '';
             const detail = errorMessage ? `: ${redactInlineUrls(errorMessage)}` : '';
-            entry.reject(new Error(`MediaSDK ${entry.method} failed${code}${detail}`), errorCode);
+            entry.reject(new Error(`MediaSDK ${entry.method} failed${code}${detail}`));
           }
         } else if (evt.name) {
           if (evt.name === 'ls_state.Callback.Audio.OnAudioPeakEvent') {
@@ -589,15 +560,11 @@ function loadMediaSdkAddon() {
                     : item.devicePeak || [0, 0];
                 const left = peakToDbNormalized(src[0] || 0);
                 const right = peakToDbNormalized(src[1] !== undefined ? src[1] : src[0] || 0);
-                setRawAudioPeak(
-                  item.audioId,
-                  {
-                    left,
-                    right,
-                    updatedAt: now,
-                  },
-                  now
-                );
+                state.rawAudioPeaks.set(String(item.audioId), {
+                  left,
+                  right,
+                  updatedAt: now,
+                });
               }
             }
           } else if (
@@ -668,7 +635,6 @@ function loadMediaSdkAddon() {
             });
           } else if (evt.name === 'ls_state.Callback.RTMP.OnStreamEncodeEvent') {
             const encodeEvt = codec.decodeEventPayload(evt.name, payload.serializedData);
-            if (String(encodeEvt.streamId || '').startsWith('yt_')) return;
             sendEvent('mediasdk.streamEncodeEvent', encodeEvt);
           } else if (evt.name === 'ls_state.Callback.Snapshot.OnSnapshotCompleted') {
             const snapEvt = codec.decodeEventPayload(evt.name, payload.serializedData);
@@ -730,7 +696,7 @@ function loadMediaSdkAddon() {
             const vid = readyEvt && readyEvt.visualId ? String(readyEvt.visualId) : '';
             if (vid) {
               const prev = state.visualRuntimeState.get(vid) || {};
-              setVisualRuntimeState(vid, {
+              state.visualRuntimeState.set(vid, {
                 ...prev,
                 ready: true,
                 size: readyEvt.size || prev.size || null,
@@ -741,7 +707,7 @@ function loadMediaSdkAddon() {
                 const targetVid = String(matched[1].visualId || vid);
                 if (targetVid !== vid && readyEvt.size) {
                   const tPrev = state.visualRuntimeState.get(targetVid) || {};
-                  setVisualRuntimeState(targetVid, {
+                  state.visualRuntimeState.set(targetVid, {
                     ...tPrev,
                     ready: true,
                     size: readyEvt.size,
@@ -760,7 +726,7 @@ function loadMediaSdkAddon() {
               const prev = state.visualRuntimeState.get(vid) || {};
               const prevSize = prev.visualSize || null;
               const nextSize = txEvt.visualSize || prevSize || null;
-              setVisualRuntimeState(vid, {
+              state.visualRuntimeState.set(vid, {
                 ...prev,
                 visualSize: nextSize,
                 transform: txEvt.transform || prev.transform || null,
@@ -772,7 +738,7 @@ function loadMediaSdkAddon() {
                 const targetVid = String(entry.visualId || vid);
                 if (targetVid !== vid && nextSize) {
                   const tPrev = state.visualRuntimeState.get(targetVid) || {};
-                  setVisualRuntimeState(targetVid, {
+                  state.visualRuntimeState.set(targetVid, {
                     ...tPrev,
                     visualSize: nextSize,
                     updatedAt: Date.now(),
@@ -804,7 +770,7 @@ function loadMediaSdkAddon() {
             const vid = capEvt && capEvt.visualId ? String(capEvt.visualId) : '';
             if (vid) {
               const prev = state.visualRuntimeState.get(vid) || {};
-              setVisualRuntimeState(vid, {
+              state.visualRuntimeState.set(vid, {
                 ...prev,
                 captureType: capEvt.type,
                 capturePid: capEvt.capturePid,
@@ -887,11 +853,10 @@ function loadMediaSdkAddon() {
       }
       clearAllGameFallbackTimers();
       clearAllVisualResyncTimers();
-      win32ClientCropCache.clear();
-      state.visualLayerMap.clear();
-      state.visualRuntimeState.clear();
+    state.visualLayerMap.clear();
+    syncPlaybackPower();
+    state.visualRuntimeState.clear();
       state.audioChannelMap.clear();
-      syncPlaybackPower();
       for (const listener of Array.from(streamEventListeners)) {
         try {
           listener(
@@ -952,6 +917,27 @@ function callMediaSdk(methodName, paramsObj = {}, timeoutMs = 20000) {
       reject(new Error(`MediaSDK dispatch failed for ${methodName}`));
     }
   });
+}
+
+function elevateMediaProcessPriorities() {
+  const prio =
+    os.constants &&
+    os.constants.priority &&
+    typeof os.constants.priority.PRIORITY_ABOVE_NORMAL === 'number'
+      ? os.constants.priority.PRIORITY_ABOVE_NORMAL
+      : -7;
+  try {
+    os.setPriority(process.pid, prio);
+  } catch {
+    // Best-effort OS priority elevation; may be denied under restricted tokens.
+  }
+  if (state.mediaServerPid && Number(state.mediaServerPid) > 0) {
+    try {
+      os.setPriority(Number(state.mediaServerPid), prio);
+    } catch {
+      // Best-effort OS priority elevation for MediaSDK_Server child process.
+    }
+  }
 }
 
 async function applyMonitorDeviceToVisualAudio(audioId, deviceId) {
@@ -1060,7 +1046,7 @@ async function resolveAndSyncMonitorDevice(preferredId, { force = false } = {}) 
   }
   let targetId = state.preferredRenderDeviceId;
   if (!targetId) {
-    const defOut = await callMediaSdk('ls_audio.GetDefaultOutput', {}, 3000).catch(err => { debugBridgeCatch('ls_audio.GetDefaultOutput', err); return null; });
+    const defOut = await callMediaSdk('ls_audio.GetDefaultOutput', {}, 3000).catch(() => null);
     targetId = defOut?.audioDevice?.id ? String(defOut.audioDevice.id).trim() : '';
   }
   if (targetId) {
@@ -1238,6 +1224,7 @@ async function startMediaSdk(params = {}) {
   state.mediaSdkInitAt = Date.now();
   state.mediaServerPid = initResp.pid || null;
   state.lastRenderDeviceId = '';
+  elevateMediaProcessPriorities();
   resolveAndSyncMonitorDevice(state.preferredRenderDeviceId, { force: true })
     .catch((err) => debugBridgeCatch('initMediaSdk.syncRenderDevice', err));
   state.dxFeatureLevel = initResp.dxFeatureLevel || null;
@@ -1301,7 +1288,7 @@ async function enumerateMediaEncoders() {
     Date.now() - state.mediaSdkInitAt < 1200
   ) {
     await new Promise((r) => setTimeout(r, 420));
-    const retryVideo = await callMediaSdk('ls_layout.EnumVideoENC', {}).catch(err => { debugBridgeCatch('ls_layout.EnumVideoENC', err); return null; });
+    const retryVideo = await callMediaSdk('ls_layout.EnumVideoENC', {}).catch(() => null);
     if (
       retryVideo &&
       Array.isArray(retryVideo.videoEncoders) &&
@@ -1774,17 +1761,7 @@ $obj | ConvertTo-Json -Compress
             ? computeWindowClientCrop(data.win, data.client, Boolean(data.isRtl))
             : null;
           const chosen = selectWindowClientCropForCapturedSize(dwmCrop, winCrop, capW, capH);
-          const nowTs = Date.now();
-          if (win32ClientCropCache.size >= 32) {
-            for (const [k, v] of win32ClientCropCache.entries()) {
-              if (!v || nowTs - v.ts >= 2000) win32ClientCropCache.delete(k);
-            }
-            if (win32ClientCropCache.size >= 32) {
-              const oldestKey = win32ClientCropCache.keys().next().value;
-              if (oldestKey !== undefined) win32ClientCropCache.delete(oldestKey);
-            }
-          }
-          win32ClientCropCache.set(cacheKey, { ts: nowTs, value: chosen });
+          win32ClientCropCache.set(cacheKey, { ts: Date.now(), value: chosen });
           resolve(chosen);
         } catch {
           resolve(null);
@@ -2069,7 +2046,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     const v2 = path.join(__dirname, 'electron', 'sdk', 'lib', 'MediaSDK_V2');
     if (!fs.existsSync(path.join(v2, 'plugins', 'effect_universal_visual_filter.dll')) ||
         !fs.existsSync(path.join(v2, 'libeffect', 'effect.dll'))) {
-      throw new Error('Camera support is still being prepared. Restart Studio Lite while online to finish setup.');
+      throw new Error('Camera support is still being prepared. Restart TikTok Rust Lite while online to finish setup.');
     }
     let liveCameras = Array.isArray(liveSources?.cameras) ? liveSources.cameras : null;
     if (!liveCameras || (liveCameras.length === 0 && (!payload?.id || !String(payload.id).trim()))) {
@@ -2100,7 +2077,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
     let sourceWidth = Math.abs(Number(createParam.videoCapFormat?.size?.x) || 1280);
     let sourceHeight = Math.abs(Number(createParam.videoCapFormat?.size?.y) || 720);
     let uniAttr = buildVisualUniAttrFromLayer({ ...layer, sourceWidth, sourceHeight }, canvasW, canvasH, fps, 6);
-    let res = await callMediaSdk('ls_camera.Create', { visualUniAttr: uniAttr, createParam }).catch(err => { debugBridgeCatch('ls_camera.Create', err); return null; });
+    let res = await callMediaSdk('ls_camera.Create', { visualUniAttr: uniAttr, createParam }).catch(() => null);
     // When EnumFormats was empty (e.g. GetStreamCaps omitted), try YUY2 (6) once before falling back
     // to Chromium MediaFoundation / FORMAT_VideoInfo2 capture.
     if ((!res?.visualId || res.visualId === '0') && !hadEnumeratedFormats) {
@@ -2130,7 +2107,7 @@ async function createVisualForLayer(layer, canvasW, canvasH, fps, liveSources = 
       }
     }
     if (!hadEnumeratedFormats) {
-      const info = await callMediaSdk('ls_camera.GetCameraInfo', { visualId: res.visualId }, 2500).catch(err => { debugBridgeCatch('ls_camera.GetCameraInfo', err); return null; });
+      const info = await callMediaSdk('ls_camera.GetCameraInfo', { visualId: res.visualId }, 2500).catch(() => null);
       const actualW = Math.abs(Number(info?.sourceInfo?.videoCapFormat?.size?.x) || 0);
       const actualH = Math.abs(Number(info?.sourceInfo?.videoCapFormat?.size?.y) || 0);
       if (actualW >= 16 && actualH >= 16 && (actualW !== sourceWidth || actualH !== sourceHeight)) {
@@ -2313,7 +2290,7 @@ async function refreshVisualClientCrop(entry, { waitForFrameMs = 0 } = {}) {
   const deadline = Date.now() + Math.max(0, Number(waitForFrameMs) || 0);
   do {
     const [readyRes, attrRes] = await Promise.all([
-      callMediaSdk('ls_visual.VisualIsReady', { visualId: entry.visualId }, 1200).catch(err => { debugBridgeCatch('ls_visual.VisualIsReady', err); return null; }),
+      callMediaSdk('ls_visual.VisualIsReady', { visualId: entry.visualId }, 1200).catch(() => null),
       callMediaSdk('ls_visual.GetVisualUniAttr', { visualId: entry.visualId }, 1200).catch(
         () => null
       ),
@@ -2490,7 +2467,7 @@ async function negotiateDisplay(width, height) {
   return false;
 }
 
-async function applyLayoutCanvasViewport(width, height, { bindDisplay = true } = {}) {
+async function applyLayoutCanvasViewport(width, height) {
   if (!state.activeCanvasId || !state.usingLayoutScene) return;
   const layoutCanvasInfo = {
     sceneInfo: { layoutMode: state.activeLayoutMode, sceneId: state.activeSceneId },
@@ -2502,7 +2479,7 @@ async function applyLayoutCanvasViewport(width, height, { bindDisplay = true } =
     layoutViewRect: { left: 0, top: 0, width, height },
     outputSize: { x: width, y: height },
   });
-  if (bindDisplay) await ensureHeadlessSharedTextureSurface(width, height);
+  await ensureHeadlessSharedTextureSurface(width, height);
   state.lastLayoutWidth = width;
   state.lastLayoutHeight = height;
 }
@@ -2531,9 +2508,14 @@ async function ensureCanvasReady(width, height, fps, layoutMode) {
       visualEntries: new Map(state.visualLayerMap),
       filterId: state.activeCanvasTransitionFilterId,
     });
-    if (hasLiveClonable) {
-      // Keep the outgoing layout canvas alive briefly until syncObsScene clones active
-      // Bytelink / Media visuals onto the new orientation canvas, preserving session refcount.
+    if (shouldPreserveOutgoingCanvas({
+      isStreaming: state.isStreaming,
+      activeStreamId: state.activeStreamId,
+      isRecording: state.isRecording,
+      activeRecordStreamId: state.activeRecordStreamId,
+      hasLiveClonable,
+    })) {
+      // Keep the outgoing canvas alive until the replacement orientation is ready.
       state.deferredModeSwitchCanvasId = oldCanvas;
     } else {
       state.deferredModeSwitchCanvasId = null;
@@ -2761,13 +2743,15 @@ async function flushAllDeferredTransitionScenes() {
 async function ensureCanvasTransitionFilter(transitionParams, canvasIds = []) {
   const payload = buildCanvasTransitionFilterPayload(transitionParams || {});
   if (!payload) {
+    const kind = String(transitionParams?.kind || 'cut').trim().toLowerCase();
+    if (kind !== 'cut' && kind !== 'none') {
+      throw new Error(`Unsupported scene transition: ${kind || '(empty)'}`);
+    }
     if (state.activeCanvasTransitionFilterId) {
       for (const cid of canvasIds.filter(Boolean)) {
         await callMediaSdk('ls_canvas.RemoveFilter', {
           canvasId: cid,
           filterId: state.activeCanvasTransitionFilterId,
-        }).catch(() => {
-          // Best-effort transition filter detach from canvas.
         });
       }
       await callMediaSdk('ls_canvasfilter.Remove', {
@@ -2791,7 +2775,7 @@ async function ensureCanvasTransitionFilter(transitionParams, canvasIds = []) {
       await callMediaSdk('ls_canvasfilter.SetCanvasFilter', {
         filterId,
         canvasFilter: payload.canvasFilter,
-      }).catch((err) => debugBridgeCatch('ensureCanvasTransitionFilter.setFilter', err));
+      });
       state.activeCanvasTransitionKey = nextKey;
     }
   } else {
@@ -2800,8 +2784,6 @@ async function ensureCanvasTransitionFilter(transitionParams, canvasIds = []) {
         await callMediaSdk('ls_canvas.RemoveFilter', {
           canvasId: state.activeCanvasId,
           filterId,
-        }).catch(() => {
-          // Best-effort detach before replacing transition filter.
         });
       }
       await callMediaSdk('ls_canvasfilter.Remove', { filterId }).catch(() => {
@@ -2809,22 +2791,21 @@ async function ensureCanvasTransitionFilter(transitionParams, canvasIds = []) {
       });
       state.activeCanvasTransitionFilterId = null;
     }
-    const created = await callMediaSdk('ls_canvasfilter.Create', payload).catch(err => { debugBridgeCatch('ls_canvasfilter.Create', err); return null; });
-    if (created && created.filterId) {
-      filterId = String(created.filterId);
-      state.activeCanvasTransitionFilterId = filterId;
-      state.activeCanvasTransitionType = nextType;
-      state.activeCanvasTransitionKey = nextKey;
-    } else {
-      return null;
+    const created = await callMediaSdk('ls_canvasfilter.Create', payload);
+    if (!created?.filterId) {
+      throw new Error('MediaSDK did not create the configured scene transition filter.');
     }
+    filterId = String(created.filterId);
+    state.activeCanvasTransitionFilterId = filterId;
+    state.activeCanvasTransitionType = nextType;
+    state.activeCanvasTransitionKey = nextKey;
   }
 
   for (const cid of canvasIds.filter(Boolean)) {
     await callMediaSdk('ls_canvas.AddFilter', {
       canvasId: cid,
       filterId,
-    }).catch((err) => debugBridgeCatch('ensureCanvasTransitionFilter.addFilter', err));
+    });
   }
   return filterId;
 }
@@ -3190,7 +3171,7 @@ async function waitForActiveVisualTextures(minWaitMs = 450, maxWaitMs = 900) {
   while (Date.now() < deadline) {
     const checks = await Promise.all(
       state.activeVisualIds.map((visualId) =>
-        callMediaSdk('ls_visual.CheckVisualTexture', { visualId }, 1000).catch(err => { debugBridgeCatch('ls_visual.CheckVisualTexture', err); return null; })
+        callMediaSdk('ls_visual.CheckVisualTexture', { visualId }, 1000).catch(() => null)
       )
     );
     if (checks.some((c) => c && c.textureReady)) {
@@ -3215,19 +3196,8 @@ const createSceneRpcHandlers = require('./rpc/scene.js');
 const createBoostRpcHandlers = require('./rpc/boost.js');
 const createFeedRpcHandlers = require('./rpc/feed.js');
 
-const { renderAlertCard, destroyAlertCardWindow } = createAlertCardRenderer({
-  BrowserWindow,
-  session,
-  fs,
-  path,
-  partition: BROWSER_SOURCE_PARTITION,
-  state,
-  isShuttingDown: () => state.shuttingDown,
-});
-
 let rpcHandlers = {};
 const rpcCtx = {
-  debugBridgeCatch,
   captureGuard,
   BrowserWindow,
   QR_ASSURANCE_DOMAINS,
@@ -3255,6 +3225,7 @@ const rpcCtx = {
   destroyEntryVisualFilters,
   detectAvatarImageMime,
   electron,
+  elevateMediaProcessPriorities,
   ensureCanvasReady,
   ensureCanvasTransitionFilter,
   ensureHeadlessSharedTextureSurface,
@@ -3297,7 +3268,6 @@ const rpcCtx = {
   recordAppliedVisualUniAttr,
   redactUrl,
   refreshVisualClientCrop,
-  renderAlertCard,
   resolveAppAudioTarget,
   resolveAndSyncMonitorDevice,
   resolveAudioDeviceForChannel,
@@ -3313,7 +3283,6 @@ const rpcCtx = {
   syncSessionCookiesAcrossDomains,
   syncVisualFiltersForEntry,
   takeMediaSdkSnapshot,
-  ttFetchBinary,
   ttFetchJson,
   ttFetchWithMeta,
   userDataDir,
@@ -3329,132 +3298,6 @@ rpcHandlers = {
   ...createBoostRpcHandlers(rpcCtx),
   ...createFeedRpcHandlers(rpcCtx),
 };
-
-
-let dynamicVisualWatchTimer = null;
-let defaultAudioWatchTimer = null;
-let defaultAudioCheckInflight = false;
-
-async function runDefaultAudioHotSwapCheck() {
-  if (defaultAudioCheckInflight || !state.mediaSdkReady || state.shuttingDown) {
-    return;
-  }
-  if (state.editorSampleMs === 0 && !state.isStreaming && !state.isRecording) {
-    return;
-  }
-  let hasDefaultChannel = false;
-  for (const entry of state.audioChannelMap.values()) {
-    if (entry && entry.usesDefault) {
-      hasDefaultChannel = true;
-      break;
-    }
-  }
-  if (!hasDefaultChannel && state.visualLayerMap.size === 0) return;
-  defaultAudioCheckInflight = true;
-  try {
-    const [defIn, defOut] = await Promise.all([
-      hasDefaultChannel ? callMediaSdk('ls_audio.GetDefaultInput', {}).catch(err => { debugBridgeCatch('ls_audio.GetDefaultInput', err); return null; }) : null,
-      callMediaSdk('ls_audio.GetDefaultOutput', {}).catch(err => { debugBridgeCatch('ls_audio.GetDefaultOutput', err); return null; }),
-    ]);
-    const defaultMicDevice =
-      (defIn && defIn.audioDevice && defIn.audioDevice.id && defIn.audioDevice) || null;
-    const defaultSpeakerDevice =
-      (defOut && defOut.audioDevice && defOut.audioDevice.id && defOut.audioDevice) || null;
-    if (!state.preferredRenderDeviceId && defaultSpeakerDevice && defaultSpeakerDevice.id) {
-      await syncMediaSdkRenderDevice(defaultSpeakerDevice.id);
-    }
-    if (!hasDefaultChannel) return;
-    const changes = detectDefaultAudioChanges(
-      state.audioChannelMap,
-      defaultMicDevice,
-      defaultSpeakerDevice
-    );
-    if (changes.length === 0) return;
-
-    // Serialize replacement with scene sync and fast mixer updates. An update
-    // must either reach the old cache before creation, or target the new ID.
-    for (const chg of changes) await captureGuard.serialize(async () => {
-      const existing = state.audioChannelMap.get(chg.clientAid);
-      if (!existing?.usesDefault || existing.kind !== chg.kind ||
-          existing.deviceId === chg.newDeviceId || !existing.lastChannel) return;
-      // Open the replacement before releasing the working device. A USB
-      // endpoint can be announced before Windows will accept a capture.
-      const next = await audioCapture.openCapture(callMediaSdk, state, {
-        ch: existing.lastChannel, normKind: chg.kind, usesDefault: true,
-        deviceId: chg.newDeviceId, device: chg.newDevice,
-      }, existing.requestedLyrax);
-      state.audioChannelMap.set(chg.clientAid, next);
-      await audioCapture.releaseCapture(callMediaSdk, state, existing);
-    });
-    state.activeAudioIds = Array.from(state.audioChannelMap.values()).map((v) => v.audioId);
-    sendEvent('audio.defaultDeviceChanged', {
-      defaultMicId: defaultMicDevice ? String(defaultMicDevice.id) : '',
-      defaultMicName: defaultMicDevice ? String(defaultMicDevice.name || '') : '',
-      defaultSpeakerId: defaultSpeakerDevice ? String(defaultSpeakerDevice.id) : '',
-      defaultSpeakerName: defaultSpeakerDevice ? String(defaultSpeakerDevice.name || '') : '',
-    });
-  } catch {
-    // Non-fatal; retry on next poll tick
-  } finally {
-    defaultAudioCheckInflight = false;
-  }
-}
-
-function syncBackgroundWatchers() {
-  const samplingActive =
-    state.mediaSdkReady &&
-    !state.shuttingDown &&
-    !(state.editorSampleMs === 0 && !state.isStreaming && !state.isRecording);
-
-  let needsDynamicVisualWatcher = false;
-  if (samplingActive) {
-    for (const entry of state.visualLayerMap.values()) {
-      if (isDynamicResizeVisualEntry(entry)) {
-        needsDynamicVisualWatcher = true;
-        break;
-      }
-    }
-  }
-  if (needsDynamicVisualWatcher && !dynamicVisualWatchTimer) {
-    // Lightweight 1s dynamic visual size watcher active ONLY while dynamic-resize layers exist
-    // (games/windows/mobile_cast) and sampling/streaming/recording is active.
-    dynamicVisualWatchTimer = setInterval(() => {
-      checkAllDynamicVisualsForSizeChanges({ forceRefresh: false }).catch((err) =>
-        debugBridgeCatch('dynamicVisualWatcher', err)
-      );
-    }, 1000);
-    if (typeof dynamicVisualWatchTimer.unref === 'function') {
-      dynamicVisualWatchTimer.unref();
-    }
-  } else if (!needsDynamicVisualWatcher && dynamicVisualWatchTimer) {
-    clearInterval(dynamicVisualWatchTimer);
-    dynamicVisualWatchTimer = null;
-  }
-
-  let needsDefaultAudioWatcher = false;
-  if (samplingActive) {
-    for (const entry of state.audioChannelMap.values()) {
-      if (entry && entry.usesDefault) {
-        needsDefaultAudioWatcher = true;
-        break;
-      }
-    }
-    if (state.visualLayerMap.size > 0) needsDefaultAudioWatcher = true;
-  }
-  if (needsDefaultAudioWatcher && !defaultAudioWatchTimer) {
-    // Auto-detect Windows default input/output audio hot-swaps ONLY while default channels
-    // or visual layers are active.
-    defaultAudioWatchTimer = setInterval(() => {
-      void runDefaultAudioHotSwapCheck();
-    }, 8000);
-    if (typeof defaultAudioWatchTimer.unref === 'function') {
-      defaultAudioWatchTimer.unref();
-    }
-  } else if (!needsDefaultAudioWatcher && defaultAudioWatchTimer) {
-    clearInterval(defaultAudioWatchTimer);
-    defaultAudioWatchTimer = null;
-  }
-}
 
 // Derive power requests from the committed scene, including rollback on a failed
 // switch. Keep playback running without preventing the monitor from sleeping.
@@ -3474,7 +3317,6 @@ function syncPlaybackPower() {
     electron.powerSaveBlocker.stop(state.playbackBlocker);
     state.playbackBlocker = null;
   }
-  syncBackgroundWatchers();
 }
 
 // Independent RPC lines can overlap: never swap captures while another scene is attaching.
@@ -3485,34 +3327,14 @@ for (const name of ['mediasdk.syncObsScene', 'mediasdk.setImageFile', 'mediasdk.
   );
 }
 
-for (const name of [
-  'mediasdk.setEditorSampling',
-  'mediasdk.setMonitorDevice',
-  'mediasdk.startStream',
-  'mediasdk.stopStream',
-  'mediasdk.startRecording',
-  'mediasdk.stopRecording',
-]) {
-  const handler = rpcHandlers[name];
-  if (typeof handler === 'function') {
-    rpcHandlers[name] = params => Promise.resolve(handler(params)).finally(syncBackgroundWatchers);
-  }
-}
-
-// TikTok enforces account eligibility and live authorization server-side via webcast APIs.
-
 async function gracefulShutdown() {
   if (state.shuttingDown) return;
   state.shuttingDown = true;
-  for (const rec of state.browserWindows.values()) rec.flushDebug?.();
-  await session.defaultSession.cookies.flushStore().catch(() => {});
-  win32ClientCropCache.clear();
   syncPlaybackPower();
   const finishRoom = rpcHandlers['webcast.finishRoom']().catch(err =>
     debugBridgeCatch('shutdown.finishRoom', err)
   );
   destroyAllBrowserSources();
-  destroyAlertCardWindow();
   if (state.appealWindows instanceof Set) {
     for (const win of Array.from(state.appealWindows)) {
       try {
@@ -3587,26 +3409,40 @@ async function gracefulShutdown() {
       }
     }
   } finally {
-    setTimeout(() => app.exit(hadFatalError() ? 1 : 0), 100);
+    setTimeout(() => app.exit(0), 100);
   }
 }
 
-const hadFatalError = require('./runtime/process_errors.js')(
-  process, debugBridgeCatch, gracefulShutdown, code => app.exit(code)
-);
-
 initTtnetBeforeReady();
 
-const startup = app.whenReady().then(async () => {
+app.whenReady().then(async () => {
+  debugBridgeStartup('app-ready');
   session.defaultSession.clearCache().catch(() => {
     // Best-effort startup HTTP cache trim on defaultSession.
   });
-  // BROWSER_SOURCE_PARTITION ('persist:browser-sources') is hardened and cache-trimmed lazily
-  // on first Browser Source / Alert Card use so cold boot with zero web overlays avoids
-  // initializing a second Chromium StoragePartition on disk.
-  // Sweep stale (>7 days) orphan frame/log artifacts inside browser_frames only when present.
+  const browserSourceSession = session.fromPartition(BROWSER_SOURCE_PARTITION);
+  // Deny all sensitive browser permissions (camera, mic, geolocation, clipboard, notifications, etc.)
+  // for Browser Source overlays; audio/video playback does not use permission prompts.
+  browserSourceSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
+  if (typeof browserSourceSession.setPermissionCheckHandler === 'function') {
+    browserSourceSession.setPermissionCheckHandler(() => false);
+  }
+  // Clear HTTP cache only for the isolated browser-source partition; keep overlay cookies intact.
+  browserSourceSession.clearCache().catch(() => {
+    // Best-effort startup cache trim for isolated browser sources.
+  });
+  // Sweep stale (>7 days) orphan frame/log artifacts inside browser_frames only.
   cleanupStaleBrowserFrameFiles(path.join(userDataDir, 'browser_frames'));
-  await initTtnetAndMetaSec();
+  // Keep the local bridge available while native network/security initialization completes.
+  debugBridgeStartup('network-init-started');
+  initTtnetAndMetaSec()
+    .then(() => debugBridgeStartup('network-init-complete'))
+    .catch((err) => {
+      debugBridgeStartup('network-init-failed');
+      debugBridgeCatch('startup.initTtnetAndMetaSec', err);
+    });
 
   // One-shot read-only Webcast precheck diagnostic mode (verifies 1.41.2 version_code/sdk headers without going live)
   if (process.argv.includes('--ttl-webcast-precheck')) {
@@ -3695,6 +3531,15 @@ const startup = app.whenReady().then(async () => {
     }, 2000).unref();
   }
 
+  // Lightweight 1s dynamic visual size watcher so games/windows that resize after launch
+  // (e.g. Minecraft 854x480 -> 1920x1009 maximize or F11 fullscreen) immediately recalculate
+  // MediaSDK SetVisualUniAttr scale & client clip instead of zooming into the top-left corner.
+  setInterval(() => {
+    checkAllDynamicVisualsForSizeChanges({ forceRefresh: false }).catch((err) =>
+      debugBridgeCatch('dynamicVisualWatcher', err)
+    );
+  }, 1000).unref();
+
   // Unregister leftover web Service Workers from prior TikTok browser sign-in sessions without
   // touching cookies, preventing background V8 wakeups and ScriptCache/Code Cache disk churn.
   session.defaultSession.clearStorageData({ storages: ['serviceworkers'] }).catch(() => {});
@@ -3741,6 +3586,74 @@ const startup = app.whenReady().then(async () => {
     debugBridgeCatch('startup.pruneLogs', err);
   }
 
+  // Lightweight auto-detection for Windows default input/output audio hot-swaps (headsets/mics)
+  let defaultAudioCheckInflight = false;
+  setInterval(async () => {
+    if (defaultAudioCheckInflight || !state.mediaSdkReady || state.shuttingDown) {
+      return;
+    }
+    if (state.editorSampleMs === 0 && !state.isStreaming && !state.isRecording) {
+      return;
+    }
+    let hasDefaultChannel = false;
+    for (const entry of state.audioChannelMap.values()) {
+      if (entry && entry.usesDefault) {
+        hasDefaultChannel = true;
+        break;
+      }
+    }
+    if (!hasDefaultChannel && state.visualLayerMap.size === 0) return;
+    defaultAudioCheckInflight = true;
+    try {
+      const [defIn, defOut] = await Promise.all([
+        hasDefaultChannel ? callMediaSdk('ls_audio.GetDefaultInput', {}).catch(() => null) : null,
+        callMediaSdk('ls_audio.GetDefaultOutput', {}).catch(() => null),
+      ]);
+      const defaultMicDevice =
+        (defIn && defIn.audioDevice && defIn.audioDevice.id && defIn.audioDevice) || null;
+      const defaultSpeakerDevice =
+        (defOut && defOut.audioDevice && defOut.audioDevice.id && defOut.audioDevice) || null;
+      if (!state.preferredRenderDeviceId && defaultSpeakerDevice && defaultSpeakerDevice.id) {
+        await syncMediaSdkRenderDevice(defaultSpeakerDevice.id);
+      }
+      if (!hasDefaultChannel) return;
+      const changes = detectDefaultAudioChanges(
+        state.audioChannelMap,
+        defaultMicDevice,
+        defaultSpeakerDevice
+      );
+      if (changes.length === 0) return;
+
+      // Serialize replacement with scene sync and fast mixer updates. An update
+      // must either reach the old cache before creation, or target the new ID.
+      for (const chg of changes) await captureGuard.serialize(async () => {
+        const existing = state.audioChannelMap.get(chg.clientAid);
+        if (!existing?.usesDefault || existing.kind !== chg.kind ||
+            existing.deviceId === chg.newDeviceId || !existing.lastChannel) return;
+        // Open the replacement before releasing the working device. A USB
+        // endpoint can be announced before Windows will accept a capture.
+        const next = await audioCapture.openCapture(callMediaSdk, state, {
+          ch: existing.lastChannel, normKind: chg.kind, usesDefault: true,
+          deviceId: chg.newDeviceId, device: chg.newDevice,
+        }, existing.requestedLyrax);
+        state.audioChannelMap.set(chg.clientAid, next);
+        await audioCapture.releaseCapture(callMediaSdk, state, existing);
+      });
+      state.activeAudioIds = Array.from(state.audioChannelMap.values()).map((v) => v.audioId);
+      sendEvent('audio.defaultDeviceChanged', {
+        defaultMicId: defaultMicDevice ? String(defaultMicDevice.id) : '',
+        defaultMicName: defaultMicDevice ? String(defaultMicDevice.name || '') : '',
+        defaultSpeakerId: defaultSpeakerDevice ? String(defaultSpeakerDevice.id) : '',
+        defaultSpeakerName: defaultSpeakerDevice ? String(defaultSpeakerDevice.name || '') : '',
+      });
+    } catch {
+      // Non-fatal; retry on next poll tick
+    } finally {
+      defaultAudioCheckInflight = false;
+    }
+  }, 8000).unref();
+
+  debugBridgeStartup('pipes-listen-starting');
   createAuthenticatedPipeServers({
     reqPipe,
     resPipe,
@@ -3748,6 +3661,7 @@ const startup = app.whenReady().then(async () => {
     handshakeTimeoutMs: 5000,
     onBothReady: (authedResSocket) => {
       state.resSocket = authedResSocket;
+      debugBridgeStartup('pipes-connected');
       let pkgVersion = '';
       try {
         const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
@@ -3762,6 +3676,7 @@ const startup = app.whenReady().then(async () => {
         ttnetReady: state.ttnetReady,
         metaSecReady: state.metaSecReady,
       });
+      process.env.TTL_BRIDGE_DEBUG = '0';
     },
     onRpcLine: (line) => {
       dispatchRpcLine(line, rpcHandlers).then((respLine) => {
@@ -3774,10 +3689,4 @@ const startup = app.whenReady().then(async () => {
       gracefulShutdown();
     },
   });
-});
-
-// Startup failure is fatal: there is no functioning RPC bridge to keep alive.
-startup.catch(err => {
-  debugBridgeCatch('startup', err);
-  app.exit(2);
 });

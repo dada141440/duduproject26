@@ -10,7 +10,7 @@ mod win_preview;
 use crate::app::{APP_WINDOW_TITLE, StudioLiteApp, resolve_project_root, run_headless_self_check};
 use crate::win_preview::{
     attach_parent_console_if_needed, enable_per_monitor_dpi_awareness,
-    focus_existing_window_titled, load_official_tiktok_icon,
+    focus_existing_window_titled, load_app_brand_icon,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let brand_icon = load_official_tiktok_icon(&project_root);
+    let brand_icon = load_app_brand_icon(&project_root);
     let auto_shot = std::env::var("TTL_AUTO_SCREENSHOT_PATH")
         .ok()
         .filter(|s| !s.trim().is_empty())

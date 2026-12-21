@@ -1,5 +1,6 @@
 param(
     [string]$OutExe = "",
+    [string]$InstallerTargetDir = "",
     [switch]$SkipNpmCi
 )
 
@@ -20,23 +21,26 @@ if (-not $SkipNpmCi) {
     if ($npmEc -ne 0) { exit $npmEc }
 }
 
-Write-Host "[1/3] Building tiktok-studio-lite.exe (release)..."
+Write-Host "[1/3] Building tiktok-rust-lite.exe (release)..."
 cargo build --release -p tiktok-studio-lite
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[2/3] Packing embedded TTLB installer payload..."
-$AppExe = Join-Path $ProjectRoot "target\release\tiktok-studio-lite.exe"
+$AppExe = Join-Path $ProjectRoot "target\release\tiktok-rust-lite.exe"
 $PayloadPath = Join-Path $ProjectRoot "target\installer_payload.bin"
 
 $Files = New-Object System.Collections.Generic.List[object]
 function Add-PayloadFile([string]$AbsPath, [string]$RelPath) {
-    if ($RelPath -match '\.(dll|node|ico|asar|pak)$|mediasdk_proto\.json|^\.runtime/|^\.userdata/|__pycache__') {
+    if ($RelPath -match '\.(dll|node|asar|pak)$|mediasdk_proto\.json|^\.runtime/|^\.userdata/|__pycache__' -or
+        ($RelPath -match '\.ico$' -and $RelPath -ne "assets/tiktok-rust-lite.ico")) {
         throw "Refused forbidden proprietary file in installer payload: $RelPath"
     }
     $Files.Add([pscustomobject]@{ Abs = $AbsPath; Rel = ($RelPath -replace '\\', '/') })
 }
 
-Add-PayloadFile $AppExe "tiktok-studio-lite.exe"
+Add-PayloadFile $AppExe "tiktok-rust-lite.exe"
+Add-PayloadFile (Join-Path $ProjectRoot "assets\tiktok-rust-lite-logo.png") "assets/tiktok-rust-lite-logo.png"
+Add-PayloadFile (Join-Path $ProjectRoot "assets\tiktok-rust-lite.ico") "assets/tiktok-rust-lite.ico"
 foreach ($rootFile in @("README.md", "LICENSE", "NOTICE")) {
     $p = Join-Path $ProjectRoot $rootFile
     if (Test-Path $p) { Add-PayloadFile $p $rootFile }
@@ -94,14 +98,20 @@ $deflate.Dispose()
 
 Write-Host ("      Packed {0} files ({1:N2} MB raw -> {2:N2} MB compressed)" -f $Files.Count, ($rawBytes.Length / 1MB), ((Get-Item $PayloadPath).Length / 1MB))
 
-Write-Host "[3/3] Building single-file TikTok-LIVE-Studio-Lite-Setup.exe..."
+Write-Host "[3/3] Building single-file TikTok-Rust-Lite-Setup-v1.6.11.exe..."
 $env:TTL_INSTALLER_PAYLOAD = $PayloadPath
-cargo build --release -p studio-installer
+$InstallerBuildArgs = @("build", "--release", "-p", "studio-installer")
+$BuiltSetup = Join-Path $ProjectRoot "target\release\tiktok-rust-lite-setup.exe"
+if (-not [string]::IsNullOrWhiteSpace($InstallerTargetDir)) {
+    $InstallerTargetDir = [System.IO.Path]::GetFullPath((Join-Path $ProjectRoot $InstallerTargetDir))
+    $InstallerBuildArgs += @("--target-dir", $InstallerTargetDir)
+    $BuiltSetup = Join-Path $InstallerTargetDir "release\tiktok-rust-lite-setup.exe"
+}
+& cargo @InstallerBuildArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$BuiltSetup = Join-Path $ProjectRoot "target\release\tiktok-studio-lite-setup.exe"
 $FinalSetup = if ([string]::IsNullOrWhiteSpace($OutExe)) {
-    Join-Path $ProjectRoot "target\release\TikTok-LIVE-Studio-Lite-Setup.exe"
+    Join-Path $ProjectRoot "target\release\TikTok-Rust-Lite-Setup-v1.6.11.exe"
 } else {
     $OutExe
 }

@@ -1,4 +1,6 @@
-use image::{Rgba, RgbaImage};
+use crate::obs_model::{MAX_TEXT_SCROLL_SPEED, MIN_TEXT_SCROLL_SPEED, TextMotion};
+use image::codecs::gif::{GifEncoder, Repeat};
+use image::{Delay, Frame, Rgba, RgbaImage};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +38,9 @@ pub struct TextRenderSpec {
     pub bg_color: [u8; 4],
     pub outline: bool,
     pub outline_color: [u8; 4],
+    pub motion: TextMotion,
+    pub scroll_speed: f32,
+    pub canvas_width: u32,
 }
 
 fn sanitize_id(raw: &str) -> String {
@@ -82,8 +87,8 @@ pub fn render_color_source_png(
     Ok((out, w, h))
 }
 
-/// Renders crisp transparent multi-line Text (GDI+) PNG via Windows GDI DrawTextW.
-pub fn render_text_gdi_png(
+/// Renders text as a transparent PNG or a looping GIF animation for MediaSDK image sources.
+pub fn render_text_source(
     gen_dir: &Path,
     layer_id: &str,
     spec: &TextRenderSpec,
@@ -103,10 +108,142 @@ pub fn render_text_gdi_png(
         fallback_text_box(spec.bg_color)
     };
 
-    let out = gen_dir.join(format!("text_{}.png", sanitize_id(layer_id)));
-    img.save(&out)
-        .map_err(|e| format!("Failed to save Text (GDI+) PNG: {e}"))?;
-    Ok((out, w, h))
+    if spec.motion == TextMotion::Static {
+        let out = gen_dir.join(format!("text_{}.png", sanitize_id(layer_id)));
+        img.save(&out)
+            .map_err(|e| format!("Failed to save Text (GDI+) PNG: {e}"))?;
+        return Ok((out, w, h));
+    }
+
+    let (frames, frame_width, frame_height) =
+        text_animation_frames(&img, spec.motion, spec.scroll_speed, spec.canvas_width);
+    let out = gen_dir.join(format!("text_{}.gif", sanitize_id(layer_id)));
+    let file = std::fs::File::create(&out)
+        .map_err(|e| format!("Failed to create animated text GIF: {e}"))?;
+    let mut encoder = GifEncoder::new(file);
+    encoder
+        .set_repeat(Repeat::Infinite)
+        .map_err(|e| format!("Failed to loop animated text GIF: {e}"))?;
+    encoder
+        .encode_frames(frames)
+        .map_err(|e| format!("Failed to encode animated text GIF: {e}"))?;
+    Ok((out, frame_width, frame_height))
+}
+
+fn text_animation_frames(
+    source: &RgbaImage,
+    motion: TextMotion,
+    scroll_speed: f32,
+    canvas_width: u32,
+) -> (Vec<Frame>, u32, u32) {
+    let width = match motion {
+        TextMotion::ScrollLeft | TextMotion::ScrollRight => {
+            canvas_width.clamp(source.width().max(320), 1920)
+        }
+        _ => source.width(),
+    };
+    let height = if motion == TextMotion::Bounce {
+        source.height().saturating_add(32).min(1080)
+    } else {
+        source.height()
+    };
+    let (count, scroll_delay_ms) =
+        if matches!(motion, TextMotion::ScrollLeft | TextMotion::ScrollRight) {
+            let period = source.width().saturating_add(96);
+            scroll_animation_timing(period, scroll_speed)
+        } else {
+            (32, 90)
+        };
+    let frames = (0..count)
+        .map(|index| {
+            let phase = index as f32 / count as f32;
+            let mut canvas = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
+            match motion {
+                TextMotion::ScrollLeft | TextMotion::ScrollRight => {
+                    let gap = 96_i64;
+                    let period = i64::from(source.width()) + gap;
+                    let movement = (phase * period as f32) as i64;
+                    let x = if motion == TextMotion::ScrollLeft {
+                        -movement
+                    } else {
+                        movement - period
+                    };
+                    blend_at(&mut canvas, source, x, 0, 1.0);
+                    blend_at(&mut canvas, source, x + period, 0, 1.0);
+                }
+                TextMotion::Fade => {
+                    let opacity = 0.15 + 0.85 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
+                    blend_at(&mut canvas, source, 0, 0, opacity);
+                }
+                TextMotion::Pulse => {
+                    let scale = 0.82 + 0.18 * (0.5 - 0.5 * (phase * std::f32::consts::TAU).cos());
+                    let scaled = image::imageops::resize(
+                        source,
+                        (source.width() as f32 * scale).round().max(1.0) as u32,
+                        (source.height() as f32 * scale).round().max(1.0) as u32,
+                        image::imageops::FilterType::Lanczos3,
+                    );
+                    let x = i64::from(width.saturating_sub(scaled.width()) / 2);
+                    let y = i64::from(height.saturating_sub(scaled.height()) / 2);
+                    blend_at(&mut canvas, &scaled, x, y, 1.0);
+                }
+                TextMotion::Blink => {
+                    let opacity = if index % 8 < 6 { 1.0 } else { 0.12 };
+                    blend_at(&mut canvas, source, 0, 0, opacity);
+                }
+                TextMotion::Bounce => {
+                    let travel = height.saturating_sub(source.height());
+                    let y = ((phase * std::f32::consts::TAU).sin() * 0.5 + 0.5) * travel as f32;
+                    blend_at(&mut canvas, source, 0, y.round() as i64, 1.0);
+                }
+                TextMotion::Static => blend_at(&mut canvas, source, 0, 0, 1.0),
+            }
+            let delay_ms = if matches!(motion, TextMotion::ScrollLeft | TextMotion::ScrollRight) {
+                scroll_delay_ms
+            } else {
+                90
+            };
+            Frame::from_parts(canvas, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1))
+        })
+        .collect();
+    (frames, width, height)
+}
+
+fn scroll_animation_timing(period: u32, speed: f32) -> (u32, u32) {
+    let speed = speed.clamp(MIN_TEXT_SCROLL_SPEED, MAX_TEXT_SCROLL_SPEED);
+    let duration_ms = period as f32 * 1000.0 / speed;
+    let frame_count = (duration_ms / 40.0).round().clamp(8.0, 192.0) as u32;
+    let frame_delay_ms = (duration_ms / frame_count as f32 / 10.0).round().max(2.0) as u32 * 10;
+    (frame_count, frame_delay_ms)
+}
+
+fn blend_at(target: &mut RgbaImage, source: &RgbaImage, left: i64, top: i64, opacity: f32) {
+    for (x, y, pixel) in source.enumerate_pixels() {
+        let target_x = left + i64::from(x);
+        let target_y = top + i64::from(y);
+        if target_x < 0
+            || target_y < 0
+            || target_x >= i64::from(target.width())
+            || target_y >= i64::from(target.height())
+        {
+            continue;
+        }
+        let target_pixel = target.get_pixel_mut(target_x as u32, target_y as u32);
+        let source_alpha = (f32::from(pixel.0[3]) * opacity).round() as u8;
+        if source_alpha == 0 {
+            continue;
+        }
+        let alpha = f32::from(source_alpha) / 255.0;
+        let dest_alpha = f32::from(target_pixel.0[3]) / 255.0;
+        let out_alpha = alpha + dest_alpha * (1.0 - alpha);
+        for channel in 0..3 {
+            target_pixel.0[channel] = ((f32::from(pixel.0[channel]) * alpha
+                + f32::from(target_pixel.0[channel]) * dest_alpha * (1.0 - alpha))
+                / out_alpha)
+                .round() as u8;
+        }
+        target_pixel.0[3] = (out_alpha * 255.0).round() as u8;
+    }
 }
 
 fn fallback_text_box(bg: [u8; 4]) -> (RgbaImage, u32, u32) {
@@ -2156,6 +2293,8 @@ mod win32_text {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs_model::DEFAULT_TEXT_SCROLL_SPEED;
+    use image::AnimationDecoder;
 
     #[test]
     fn wish_style_reads_valid_payload_fields_and_ignores_invalid_ones() {
@@ -2244,7 +2383,7 @@ mod tests {
         );
         assert_eq!(decoded_color.get_pixel(0, 0).0, [225, 29, 72, 255]);
 
-        let (text_path, tw, th) = render_text_gdi_png(
+        let (text_path, tw, th) = render_text_source(
             &tmp,
             "txt_1",
             &TextRenderSpec {
@@ -2257,6 +2396,9 @@ mod tests {
                 bg_color: [0, 0, 0, 0],
                 outline: true,
                 outline_color: [0, 0, 0, 220],
+                motion: TextMotion::Static,
+                scroll_speed: DEFAULT_TEXT_SCROLL_SPEED,
+                canvas_width: 640,
             },
         )
         .expect("render gdi text");
@@ -2265,6 +2407,42 @@ mod tests {
         let decoded_text = image::open(&text_path).expect("open text").to_rgba8();
         let opaque_pixels = decoded_text.pixels().filter(|p| p.0[3] > 200).count();
         assert!(opaque_pixels > 50, "expected crisp rasterized text pixels");
+
+        let (animated_path, _, _) = render_text_source(
+            &tmp,
+            "txt_scroll",
+            &TextRenderSpec {
+                text: "LIVE NOW".into(),
+                font_family: "Segoe UI".into(),
+                font_size: 48,
+                bold: true,
+                italic: false,
+                color: [255, 255, 255, 255],
+                bg_color: [0, 0, 0, 0],
+                outline: true,
+                outline_color: [0, 0, 0, 220],
+                motion: TextMotion::ScrollLeft,
+                scroll_speed: DEFAULT_TEXT_SCROLL_SPEED,
+                canvas_width: 640,
+            },
+        )
+        .expect("render scrolling text");
+        assert_eq!(
+            animated_path.extension().and_then(|ext| ext.to_str()),
+            Some("gif")
+        );
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(
+            std::fs::File::open(&animated_path).expect("open animated text"),
+        ))
+        .expect("decode animated text");
+        let frames = decoder.into_frames().collect_frames().expect("read frames");
+        assert!(frames.len() >= 8);
+
+        let (slow_frames, slow_delay) = scroll_animation_timing(400, 20.0);
+        let (fast_frames, fast_delay) = scroll_animation_timing(400, 200.0);
+        assert!(slow_frames * slow_delay > fast_frames * fast_delay);
+        assert!(slow_frames * slow_delay >= 19_000);
+        assert!(fast_frames * fast_delay <= 2_010);
 
         let alert_path = tmp.join("alert_follow.png");
         let (aw, ah) = render_alert_box_png(

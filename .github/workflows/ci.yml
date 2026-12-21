@@ -110,12 +110,12 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-      - name: Build tiktok-studio-lite
+      - name: Build TikTok Rust Lite
         run: cargo build -p tiktok-studio-lite
       - name: Run headless --self-check
         shell: pwsh
         run: |
-          .\target\debug\tiktok-studio-lite.exe --self-check
+          .\target\debug\tiktok-rust-lite.exe --self-check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   security-audit:

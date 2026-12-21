@@ -349,7 +349,7 @@ impl StudioLiteApp {
                                             egui::TextEdit::singleline(
                                                 &mut self.profile.record_output_dir,
                                             )
-                                            .hint_text("Default Videos\\TikTok LIVE Studio Lite")
+                                            .hint_text("Default Videos\\TikTok Rust Lite")
                                             .desired_width(240.0),
                                         )
                                         .changed()
@@ -707,7 +707,7 @@ impl StudioLiteApp {
                                 const REPO_URL: &str =
                                     "https://github.com/hayzeedsukacuking/tiktok-studio-lite";
                                 ui.label(
-                                    RichText::new(concat!("TikTok LIVE Studio Lite v", env!("CARGO_PKG_VERSION")))
+                                    RichText::new(concat!("TikTok Rust Lite v", env!("CARGO_PKG_VERSION")))
                                         .strong()
                                         .color(TEXT_PRIMARY)
                                         .size(14.0),

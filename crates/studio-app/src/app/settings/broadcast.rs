@@ -426,10 +426,16 @@ impl StudioLiteApp {
                             });
                         });
                 } else if self.boost_cards.is_empty() {
-                    let msg = if loading {
-                        "Loading..."
+                    let (msg, detail, is_error) = if loading {
+                        ("Loading...", None, false)
+                    } else if let Some(error) = &self.boost_cards_error {
+                        ("Couldn't load Boost Cards", Some(error.as_str()), true)
                     } else {
-                        "No boost cards"
+                        (
+                            "No Boost Cards available",
+                            Some("This TikTok account doesn't currently have any Boost Cards."),
+                            false,
+                        )
                     };
                     egui::Frame::new()
                         .fill(BG_STAGE)
@@ -439,7 +445,15 @@ impl StudioLiteApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new(msg).color(TEXT_MUTED).size(12.5));
+                                ui.label(
+                                    RichText::new(msg)
+                                        .color(if is_error { STATE_RED } else { TEXT_MUTED })
+                                        .size(12.5),
+                                );
+                                if let Some(detail) = detail {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(detail).color(TEXT_MUTED).size(11.5));
+                                }
                             });
                         });
                 } else {

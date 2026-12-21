@@ -105,7 +105,7 @@ function createStreamRpcHandlers(ctx) {
 
   function requireMediaSdk() {
     if (!state.mediaSdkReady || state.shuttingDown) {
-      throw new Error('Media engine disconnected. Restart Studio Lite.');
+      throw new Error('Media engine disconnected. Restart TikTok Rust Lite.');
     }
   }
 
@@ -346,7 +346,7 @@ function createStreamRpcHandlers(ctx) {
     }
 
     const outDir = String(
-      params.outputDir || path.join(os.homedir(), 'Videos', 'TikTok Studio Lite')
+      params.outputDir || path.join(os.homedir(), 'Videos', 'TikTok Rust Lite')
     ).trim();
     const rawExt = String(params.format || 'mp4').trim().toLowerCase();
     const ext = ['mp4', 'mkv', 'flv'].includes(rawExt) ? rawExt : 'mp4';

@@ -1,5 +1,8 @@
 use super::*;
 use crate::obs_model::{VisualFilterConfig, VisualFilterKind};
+use image::{AnimationDecoder, ImageDecoder};
+use std::fs::File;
+use std::io::BufReader;
 use std::time::{Duration, Instant, SystemTime};
 
 pub fn rects_overlap_meaningfully(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
@@ -185,22 +188,61 @@ type FileSignature = (Option<SystemTime>, u64);
 pub type CachedAlphaBounds = (u32, u32, u32, u32, u32, u32);
 
 const MAX_PREVIEW_SIDE: u32 = 3840;
-const MAX_ORIGINAL_BYTES: usize = 24 * 1024 * 1024;
-const MAX_RESIZED_BYTES: usize = 12 * 1024 * 1024;
+const MAX_ORIGINAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RESIZED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GIF_PREVIEW_FRAMES: usize = 24;
+const MAX_GIF_PREVIEW_BYTES: usize = 24 * 1024 * 1024;
+const MAX_GIF_DECODE_FRAMES: usize = 512;
 // Allow DCI 8K including 16-bit RGBA, but not arbitrary dimensions or file sizes.
 const MAX_DECODE_SIDE: u32 = 8192;
 const MAX_DECODE_BYTES: u64 = 288 * 1024 * 1024;
+
+struct AnimatedFrame {
+    pixels: RgbaImage,
+    delay: Duration,
+}
+
+struct GifAnimation {
+    frames: Vec<AnimatedFrame>,
+    total_duration: Duration,
+    started_at: Instant,
+}
+
+impl GifAnimation {
+    fn frame_index_at(&self, now: Instant) -> usize {
+        let position = now.saturating_duration_since(self.started_at).as_nanos()
+            % self.total_duration.as_nanos();
+        let mut elapsed = 0_u128;
+        self.frames
+            .iter()
+            .position(|frame| {
+                elapsed += frame.delay.as_nanos();
+                position < elapsed
+            })
+            .unwrap_or(0)
+    }
+
+    fn byte_len(&self) -> usize {
+        self.frames
+            .iter()
+            .map(|frame| frame.pixels.as_raw().capacity())
+            .sum()
+    }
+}
 
 struct OriginalInfo {
     id: u64,
     signature: Option<FileSignature>,
     native_size: (u32, u32),
     bounds: Option<Option<CachedAlphaBounds>>,
+    animation: Option<GifAnimation>,
+    active_frame: usize,
 }
 
 struct CachedImage<T = ()> {
     pixels: RgbaImage,
     info: T,
+    extra_bytes: usize,
     // Access order breaks ties when several layers are touched in one clock tick.
     order: u64,
     last_used: Instant,
@@ -216,14 +258,21 @@ fn make_room<K: Eq + std::hash::Hash, T>(
     mut on_evict: impl FnMut(&T),
 ) -> Option<()> {
     let available = max_bytes.checked_sub(incoming)?;
-    let mut held: usize = images.values().map(|v| v.pixels.as_raw().capacity()).sum();
+    let mut held: usize = images
+        .values()
+        .map(|v| v.pixels.as_raw().capacity().saturating_add(v.extra_bytes))
+        .sum();
     while images.len() >= max_entries || held > available {
         let oldest = images.values().map(|v| v.order).min()?;
         images.retain(|_, entry| {
             if entry.order != oldest {
                 return true;
             }
-            held -= entry.pixels.as_raw().capacity();
+            held -= entry
+                .pixels
+                .as_raw()
+                .capacity()
+                .saturating_add(entry.extra_bytes);
             on_evict(&entry.info);
             false
         });
@@ -238,6 +287,81 @@ fn bounded_original(mut image: image::DynamicImage) -> RgbaImage {
         image = image.thumbnail(MAX_PREVIEW_SIDE, MAX_PREVIEW_SIDE);
     }
     image.into_rgba8()
+}
+
+fn open_gif_decoder(path: &str) -> Option<image::codecs::gif::GifDecoder<BufReader<File>>> {
+    image::codecs::gif::GifDecoder::new(BufReader::new(File::open(path).ok()?)).ok()
+}
+
+fn decode_gif_animation(path: &str) -> Option<GifAnimation> {
+    let decoder = open_gif_decoder(path)?;
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || width.max(height) > MAX_DECODE_SIDE
+        || u64::from(width)
+            .checked_mul(u64::from(height))?
+            .checked_mul(4)?
+            > MAX_DECODE_BYTES
+    {
+        return None;
+    }
+
+    let mut delays = Vec::new();
+    for frame in decoder.into_frames() {
+        if delays.len() >= MAX_GIF_DECODE_FRAMES {
+            return None;
+        }
+        let frame = frame.ok()?;
+        let (numerator, denominator) = frame.delay().numer_denom_ms();
+        let delay_ms = (numerator / denominator.max(1)).max(10);
+        delays.push(Duration::from_millis(u64::from(delay_ms)));
+    }
+    if delays.len() < 2 {
+        return None;
+    }
+
+    let max_frame_pixels = (MAX_GIF_PREVIEW_BYTES / MAX_GIF_PREVIEW_FRAMES / 4) as u64;
+    let stride = delays.len().div_ceil(MAX_GIF_PREVIEW_FRAMES);
+    let decoder = open_gif_decoder(path)?;
+    let mut frames = Vec::with_capacity(delays.len().div_ceil(stride));
+    let mut pending_pixels = None;
+    let mut group_delay = Duration::ZERO;
+    for (index, frame) in decoder.into_frames().enumerate() {
+        let frame = frame.ok()?;
+        if index >= delays.len() {
+            return None;
+        }
+        if index % stride == 0 {
+            let pixels = frame.into_buffer();
+            let pixel_count = u64::from(pixels.width()) * u64::from(pixels.height());
+            pending_pixels = Some(if pixel_count > max_frame_pixels {
+                let scale = (max_frame_pixels as f64 / pixel_count as f64).sqrt();
+                image::imageops::resize(
+                    &pixels,
+                    (pixels.width() as f64 * scale).round().max(1.0) as u32,
+                    (pixels.height() as f64 * scale).round().max(1.0) as u32,
+                    FilterType::Lanczos3,
+                )
+            } else {
+                pixels
+            });
+        }
+        group_delay = group_delay.saturating_add(delays[index]);
+        if (index + 1) % stride == 0 || index + 1 == delays.len() {
+            frames.push(AnimatedFrame {
+                pixels: pending_pixels.take()?,
+                delay: group_delay,
+            });
+            group_delay = Duration::ZERO;
+        }
+    }
+    let total_duration: Duration = frames.iter().map(|frame| frame.delay).sum();
+    (frames.len() >= 2 && !total_duration.is_zero()).then_some(GifAnimation {
+        frames,
+        total_duration,
+        started_at: Instant::now(),
+    })
 }
 
 #[derive(Default)]
@@ -306,24 +430,11 @@ pub fn compute_image_alpha_bounds(img: &RgbaImage, min_alpha: u8) -> Option<(u32
     }
 }
 
-fn open_preview_image_file(path: &str) -> std::io::Result<std::fs::File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ (1) | FILE_SHARE_WRITE (2) | FILE_SHARE_DELETE (4):
-        // allow Electron's atomic renameSync over browser_frames/*_latest.png without EPERM.
-        opts.share_mode(1 | 2 | 4);
-    }
-    opts.open(path)
-}
-
 impl PreviewImageCache {
     #[cfg(test)]
     pub fn put_original(&mut self, key: String, image: RgbaImage) {
         self.invalidate_path(&key);
-        self.insert_original(key, image.into(), None).unwrap();
+        self.insert_original(key, image.into(), None, None).unwrap();
     }
 
     pub fn invalidate_path(&mut self, path: &str) {
@@ -333,24 +444,22 @@ impl PreviewImageCache {
     }
 
     /// Release only inactive assets; retain the current scene even under pressure.
-    /// When `aggressive` is true (`Pressure::High` or `Pressure::Critical`), clears pooled
-    /// preview frame buffers, tightens the idle window to 5 seconds, and shrinks cache maps.
-    pub fn trim_inactive(&mut self, aggressive: bool) {
-        self.trim_inactive_at(Instant::now(), aggressive);
+    pub fn trim_inactive(&mut self, critical: bool) {
+        self.trim_inactive_at(Instant::now(), critical);
     }
 
-    fn trim_inactive_at(&mut self, now: Instant, aggressive: bool) {
-        if aggressive {
+    fn trim_inactive_at(&mut self, now: Instant, critical: bool) {
+        if critical {
             super::clear_frame_buffers();
         }
-        let idle = Duration::from_secs(if aggressive { 5 } else { 30 });
-        let recent = |used| now.saturating_duration_since(used) < idle;
+        let idle = Duration::from_secs(if critical { 5 } else { 30 });
+        let recent = |used| now.duration_since(used) < idle;
         self.originals.retain(|_, entry| recent(entry.last_used));
-        if aggressive || self.originals.is_empty() {
+        if self.originals.is_empty() {
             self.originals.shrink_to_fit();
         }
         self.resized.retain(|_, entry| recent(entry.last_used));
-        if aggressive || self.resized.is_empty() {
+        if self.resized.is_empty() {
             self.resized.shrink_to_fit();
         }
         #[cfg(target_os = "windows")]
@@ -362,14 +471,6 @@ impl PreviewImageCache {
             if self.gdi_window_used.is_some_and(|used| !recent(used)) {
                 self.gdi_window_full.release();
                 self.gdi_window_used = None;
-            }
-            if aggressive
-                && self
-                    .displays
-                    .as_ref()
-                    .is_some_and(|(time, _)| now.saturating_duration_since(*time) >= idle)
-            {
-                self.displays = None;
             }
         }
     }
@@ -387,7 +488,6 @@ impl PreviewImageCache {
             self.gdi_window_full.release();
             self.gdi_primary_used = None;
             self.gdi_window_used = None;
-            self.displays = None;
         }
     }
 
@@ -396,14 +496,22 @@ impl PreviewImageCache {
         path: String,
         decoded: image::DynamicImage,
         signature: Option<FileSignature>,
+        mut animation: Option<GifAnimation>,
     ) -> Option<()> {
         let native_size = (decoded.width(), decoded.height());
-        let pixels = bounded_original(decoded);
+        let mut pixels = bounded_original(decoded);
+        let mut extra_bytes = animation.as_ref().map_or(0, GifAnimation::byte_len);
+        if pixels.as_raw().capacity().saturating_add(extra_bytes) > MAX_ORIGINAL_BYTES {
+            animation = None;
+            extra_bytes = 0;
+        } else if let Some(animated) = &animation {
+            pixels = animated.frames.first()?.pixels.clone();
+        }
         make_room(
             &mut self.originals,
             12,
             MAX_ORIGINAL_BYTES,
-            pixels.as_raw().capacity(),
+            pixels.as_raw().capacity().saturating_add(extra_bytes),
             |old| self.resized.retain(|key, _| key.0 != old.id),
         )?;
         self.access_order += 1;
@@ -411,11 +519,14 @@ impl PreviewImageCache {
             path,
             CachedImage {
                 pixels,
+                extra_bytes,
                 info: OriginalInfo {
                     id: self.access_order,
                     signature,
                     native_size,
                     bounds: None,
+                    animation,
+                    active_frame: 0,
                 },
                 order: self.access_order,
                 last_used: Instant::now(),
@@ -455,8 +566,14 @@ impl PreviewImageCache {
         if size > MAX_DECODE_BYTES {
             return None;
         }
-        let file = open_preview_image_file(path).ok()?;
-        let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
+        let animation = Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gif"))
+            .then(|| decode_gif_animation(path))
+            .flatten();
+        let mut reader = image::ImageReader::open(path)
+            .ok()?
             .with_guessed_format()
             .ok()?;
         let mut limits = image::Limits::default();
@@ -464,13 +581,43 @@ impl PreviewImageCache {
         limits.max_image_height = Some(MAX_DECODE_SIDE);
         limits.max_alloc = Some(MAX_DECODE_BYTES);
         reader.limits(limits);
-        self.insert_original(path.to_owned(), reader.decode().ok()?, signature)
+        self.insert_original(path.to_owned(), reader.decode().ok()?, signature, animation)
+    }
+
+    fn activate_animated_frame(&mut self, path: &str) -> Option<()> {
+        let now = Instant::now();
+        let (old_id, frame_index, pixels) = {
+            let entry = self.originals.get(path)?;
+            let Some(animation) = entry.info.animation.as_ref() else {
+                return Some(());
+            };
+            let frame_index = animation.frame_index_at(now);
+            if frame_index == entry.info.active_frame {
+                return Some(());
+            }
+            (
+                entry.info.id,
+                frame_index,
+                animation.frames.get(frame_index)?.pixels.clone(),
+            )
+        };
+        self.access_order += 1;
+        self.resized.retain(|key, _| key.0 != old_id);
+        let entry = self.originals.get_mut(path)?;
+        entry.pixels = pixels;
+        entry.info.id = self.access_order;
+        entry.info.active_frame = frame_index;
+        entry.info.bounds = None;
+        entry.order = self.access_order;
+        entry.last_used = now;
+        Some(())
     }
 
     /// Returns `(img_w, img_h, min_x, min_y, max_x, max_y)` in the same pixel
     /// space as the cached preview. Browser auto-fit scales it back to the source.
     pub fn visible_content_bounds(&mut self, path: &str) -> Option<CachedAlphaBounds> {
         self.ensure_original_loaded(path)?;
+        self.activate_animated_frame(path)?;
         let entry = self.originals.get_mut(path)?;
         let img = &entry.pixels;
         *entry.info.bounds.get_or_insert_with(|| {
@@ -492,6 +639,7 @@ impl PreviewImageCache {
             return None;
         }
         self.ensure_original_loaded(path)?;
+        self.activate_animated_frame(path)?;
         let entry = self.originals.get(path)?;
         let orig = &entry.pixels;
         // Unset source dimensions mean crop distances are in native file pixels.
@@ -535,6 +683,7 @@ impl PreviewImageCache {
             CachedImage {
                 pixels,
                 info: (),
+                extra_bytes: 0,
                 order: entry.order,
                 last_used: entry.last_used,
             }
@@ -570,6 +719,64 @@ fn preview_lru_keeps_recent_images_and_resize_variants() {
     assert!(!cache.resized.keys().any(|key| key.1 == 2));
     cache.invalidate_path("mem://0");
     assert!(cache.resized.is_empty());
+}
+
+#[test]
+fn animated_gif_preview_advances_to_the_next_frame() {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::{Delay, Frame, Rgba};
+
+    let path =
+        std::env::temp_dir().join(format!("ttl_preview_animation_{}.gif", std::process::id()));
+    let file = File::create(&path).unwrap();
+    let mut encoder = GifEncoder::new(file);
+    encoder.set_repeat(Repeat::Infinite).unwrap();
+    encoder
+        .encode_frames([
+            Frame::from_parts(
+                RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(150, 1),
+            ),
+            Frame::from_parts(
+                RgbaImage::from_pixel(2, 2, Rgba([0, 0, 255, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(150, 1),
+            ),
+        ])
+        .unwrap();
+    drop(encoder);
+
+    let mut cache = PreviewImageCache::default();
+    let first = *cache
+        .get_or_resize_filtered(
+            &path.to_string_lossy(),
+            2,
+            2,
+            (2.0, 2.0),
+            Default::default(),
+            false,
+        )
+        .unwrap()
+        .get_pixel(0, 0);
+    assert!(first.0[0] > first.0[2]);
+
+    std::thread::sleep(Duration::from_millis(170));
+    let second = *cache
+        .get_or_resize_filtered(
+            &path.to_string_lossy(),
+            2,
+            2,
+            (2.0, 2.0),
+            Default::default(),
+            false,
+        )
+        .unwrap()
+        .get_pixel(0, 0);
+    assert!(second.0[2] > second.0[0]);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -778,57 +985,12 @@ fn blend_layer<const GDI_BGRA: bool>(
     }
 }
 
-#[used]
-pub static FRAME_DIGEST_IV: [u64; 4] = [
-    0xa34b_f4dc_c003_b326,
-    0x320f_e56c_5c00_eefe,
-    0x102b_e17a_cb4e_f9e6,
-    0xbffa_73e7_c9b5_2a87,
-];
-
-pub fn mix_frame_digest(width: usize, height: usize, crc: u32) -> u64 {
-    let iv = std::hint::black_box(&FRAME_DIGEST_IV);
-    let k0 = iv[0].wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17) ^ iv[1];
-    let k1 = iv[2].wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31) ^ iv[3];
-    let seed = k0.wrapping_add(k1.rotate_left(23));
-    let raw = ((width as u64 & 0xffff) << 48) | ((height as u64 & 0xffff) << 32) | u64::from(crc);
-    let mut z = raw.wrapping_add(seed);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
-/// A single changed row must refresh the preview, including thin overlay lines.
+/// A sampled hash can miss a pointer or a thin moving overlay on a static desktop.
+/// Check the whole buffer without copying it or retaining a previous frame.
 pub fn preview_frame_fingerprint(img: &ColorImage) -> u64 {
-    mix_frame_digest(img.size[0], img.size[1], crc32fast::hash(img.as_raw()))
-}
-
-// Retain the former sampler only as a benchmark comparison.
-#[cfg(test)]
-fn legacy_sparse_fingerprint(img: &ColorImage) -> u64 {
-    const FULL_HASH_MAX_PIXELS: usize = 65_536;
-    let [w, h] = img.size;
-    let raw = img.as_raw();
-    let crc = if w == 0 || h == 0 || img.pixels.len() <= FULL_HASH_MAX_PIXELS {
-        crc32fast::hash(raw)
-    } else {
-        let row_bytes = w * 4;
-        let row_step = (h / 96).clamp(1, 12);
-        let mut hasher = crc32fast::Hasher::new();
-        let mut y = 0usize;
-        while y < h {
-            let start = y * row_bytes;
-            hasher.update(&raw[start..start + row_bytes]);
-            y += row_step;
-        }
-        // Always include the bottom row so status/ticker bars at the lower edge are sampled.
-        if (h - 1) % row_step != 0 {
-            let start = (h - 1) * row_bytes;
-            hasher.update(&raw[start..start + row_bytes]);
-        }
-        hasher.finalize()
-    };
-    mix_frame_digest(w, h, crc)
+    ((img.size[0] as u64) << 48)
+        | ((img.size[1] as u64) << 32)
+        | u64::from(crc32fast::hash(img.as_raw()))
 }
 
 pub fn compute_preview_dimensions(
@@ -858,37 +1020,6 @@ pub fn compute_preview_dimensions(
     Some((max_w, max_h))
 }
 
-#[test]
-fn solid_color_without_file_fills_only_display_bounds() {
-    let layer = ObsLayer {
-        kind: LayerKind::Color,
-        x: 8.,
-        y: 4.,
-        width: 40.,
-        height: 24.,
-        source_width: 640.,
-        source_height: 360.,
-        color_rgba: [255, 0, 0, 255],
-        ..Default::default()
-    };
-    let frame = compose_local_obs_preview(
-        64,
-        64,
-        &[layer],
-        &mut PreviewImageCache::default(),
-        None,
-        false,
-        None,
-    )
-    .unwrap();
-    assert_eq!(frame.image.size, [64, 64]);
-    for (i, pixel) in frame.image.pixels.iter().enumerate() {
-        assert_eq!(
-            *pixel == Color32::RED,
-            (8..48).contains(&(i % 64)) && (4..28).contains(&(i / 64))
-        );
-    }
-}
 #[test]
 fn keyed_color_reveals_background_without_altering_cached_pixels() {
     let mut cache = PreviewImageCache::default();
@@ -945,97 +1076,6 @@ fn keyed_gdi_frame_uses_bgra_and_ignores_unused_alpha_byte() {
         },
     );
     assert_eq!(pixels, [Color32::RED, Color32::BLUE]);
-}
-
-#[cfg(windows)]
-#[test]
-fn browser_frame_open_allows_atomic_rename_while_handle_is_open() {
-    let dir = std::env::temp_dir().join(format!(
-        "ttl_share_delete_test_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let latest = dir.join("browser_alert_latest.png");
-    let tmp = dir.join("browser_alert_tmp.png");
-    let png_bytes = |rgba: [u8; 4]| {
-        let mut cursor = std::io::Cursor::new(Vec::new());
-        RgbaImage::from_pixel(4, 4, image::Rgba(rgba))
-            .write_to(&mut cursor, image::ImageFormat::Png)
-            .unwrap();
-        cursor.into_inner()
-    };
-    std::fs::write(&latest, png_bytes([10, 20, 30, 255])).unwrap();
-    std::fs::write(&tmp, png_bytes([200, 40, 80, 255])).unwrap();
-
-    // Hold the reader handle open via FILE_SHARE_DELETE and atomically replace it via rename.
-    let held = open_preview_image_file(latest.to_str().unwrap()).unwrap();
-    std::fs::rename(&tmp, &latest).expect("rename over open FILE_SHARE_DELETE handle must succeed");
-    drop(held);
-
-    let mut cache = PreviewImageCache::default();
-    let resized = cache
-        .get_or_resize_filtered(
-            latest.to_str().unwrap(),
-            4,
-            4,
-            (4.0, 4.0),
-            Default::default(),
-            true,
-        )
-        .expect("decode replaced browser frame");
-    assert_eq!(resized.get_pixel(0, 0).0, [200, 40, 80, 255]);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn preview_fingerprint_is_deterministic_and_detects_large_frame_changes() {
-    for [w, h] in [[1920usize, 1080usize], [1080, 1920], [960, 540]] {
-        let mut a = ColorImage::new([w, h], Color32::from_rgb(18, 28, 42));
-        let b = a.clone();
-        assert_eq!(preview_frame_fingerprint(&a), preview_frame_fingerprint(&b));
-        a.pixels[w..2 * w].fill(Color32::WHITE);
-        assert_eq!(legacy_sparse_fingerprint(&a), legacy_sparse_fingerprint(&b));
-        assert_ne!(preview_frame_fingerprint(&a), preview_frame_fingerprint(&b));
-        a.pixels[w..2 * w].copy_from_slice(&b.pixels[w..2 * w]);
-        // A 16x16 cursor/overlay patch anywhere on screen must change the digest.
-        for dy in 0..16 {
-            for dx in 0..16 {
-                let idx = (h / 2 + dy) * w + (w / 2 + dx);
-                a.pixels[idx] = Color32::from_rgb(240, 80, 60);
-            }
-        }
-        assert_ne!(preview_frame_fingerprint(&a), preview_frame_fingerprint(&b));
-    }
-}
-
-#[test]
-#[ignore = "fingerprint throughput benchmark"]
-fn bench_preview_frame_fingerprint_full_vs_sparse() {
-    for [w, h] in [[1920usize, 1080usize], [960, 540]] {
-        let img = ColorImage::new([w, h], Color32::from_rgb(33, 66, 99));
-        let iters = 200usize;
-        let t_full = Instant::now();
-        let mut acc = 0u64;
-        for _ in 0..iters {
-            acc ^= preview_frame_fingerprint(std::hint::black_box(&img));
-        }
-        let full_us = t_full.elapsed().as_micros() as f64 / iters as f64;
-
-        let t_sparse = Instant::now();
-        for _ in 0..iters {
-            acc ^= legacy_sparse_fingerprint(std::hint::black_box(&img));
-        }
-        let sparse_us = t_sparse.elapsed().as_micros() as f64 / iters as f64;
-        std::hint::black_box(acc);
-        println!(
-            "[fingerprint {w}x{h}] full_crc32={full_us:.1}us sparse_grid={sparse_us:.1}us speedup={:.2}x",
-            full_us / sparse_us.max(0.1)
-        );
-    }
 }
 
 pub fn compose_local_obs_preview(
@@ -1206,42 +1246,8 @@ pub fn compose_local_obs_preview(
                     needs_mediasdk_fallback = true;
                 }
             }
-            LayerKind::Color => {
-                // A solid layer needs neither a decoded image nor a resized cache entry.
-                let mut rgba = layer.color_rgba;
-                for filter in &layer.filters {
-                    if active_key(filter) {
-                        apply_chroma_key(&mut rgba, filter);
-                    }
-                }
-                let [r, g, b, a] = rgba;
-                let left = dst_x.clamp(0, out_w as i32) as usize;
-                let right = dst_right.clamp(0, out_w as i32) as usize;
-                if a == 0 || left >= right {
-                    continue;
-                }
-                let color = Color32::from_rgb(r, g, b);
-                for y in dst_y.max(0)..dst_bottom.min(out_h as i32) {
-                    let offset = y as usize * out_w;
-                    let row = &mut pixels[offset + left..offset + right];
-                    if a == 255 {
-                        row.fill(color);
-                    } else {
-                        let alpha = u32::from(a);
-                        let mix = |fg: u8, bg: u8| {
-                            ((fg as u32 * alpha + bg as u32 * (255 - alpha)) / 255) as u8
-                        };
-                        for dst in row {
-                            *dst = Color32::from_rgb(
-                                mix(r, dst.r()),
-                                mix(g, dst.g()),
-                                mix(b, dst.b()),
-                            );
-                        }
-                    }
-                }
-            }
             LayerKind::Image
+            | LayerKind::Color
             | LayerKind::Text
             | LayerKind::ImageSlideshow
             | LayerKind::Browser

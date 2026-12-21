@@ -170,6 +170,29 @@ pub fn optimize_media_child_processes(pids: &[u32]) -> usize {
     }
 }
 
+pub fn cursor_screen_position() -> Option<(i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::cursor_screen_position()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+pub fn window_client_screen_bounds(hwnd: u64) -> Option<(i32, i32, i32, i32)> {
+    #[cfg(target_os = "windows")]
+    {
+        win32_gdi::window_client_screen_bounds(hwnd)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd;
+        None
+    }
+}
+
 /// Lowers the calling background preview worker thread below Normal so local UI preview
 /// capture never competes with MediaSDK audio/NVENC or an active 3D game.
 pub fn set_current_thread_below_normal() {
@@ -1567,6 +1590,41 @@ pub(super) mod win32_gdi {
         // SAFETY: stale HWNDs fail without dereferencing them; pid is writable.
         unsafe { GetWindowThreadProcessId(hwnd as Hwnd, &mut pid) };
         pid
+    }
+
+    pub fn cursor_screen_position() -> Option<(i32, i32)> {
+        let _dpi_guard = ThreadDpiGuard::enter();
+        let mut cursor = CursorInfo {
+            size: std::mem::size_of::<CursorInfo>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: GetCursorInfo writes a plain Win32 record owned by this stack frame.
+        unsafe {
+            (GetCursorInfo(&mut cursor) != 0).then_some((cursor.position.x, cursor.position.y))
+        }
+    }
+
+    pub fn window_client_screen_bounds(hwnd: u64) -> Option<(i32, i32, i32, i32)> {
+        let _dpi_guard = ThreadDpiGuard::enter();
+        let hwnd = hwnd as Hwnd;
+        // SAFETY: the handle is checked before querying its client rectangle and screen origin.
+        unsafe {
+            if hwnd == 0 || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0
+            {
+                return None;
+            }
+            let mut rect = WinRect::default();
+            if GetClientRect(hwnd, &mut rect) == 0 {
+                return None;
+            }
+            let mut origin = WinPoint { x: 0, y: 0 };
+            if ClientToScreen(hwnd, &mut origin) == 0 {
+                return None;
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            (width > 0 && height > 0).then_some((origin.x, origin.y, width, height))
+        }
     }
 
     fn query_process_exe_basename(pid: u32) -> String {

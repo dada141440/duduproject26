@@ -14,6 +14,7 @@ module.exports = function createFeedRpcHandlers(ctx) {
     selectPreferredImageUrl,
     sendEvent,
     state,
+    syncSessionCookiesAcrossDomains,
     ttFetchJson,
   } = ctx;
 
@@ -342,12 +343,28 @@ module.exports = function createFeedRpcHandlers(ctx) {
       roomId: params && params.roomId,
       content: params && params.content,
     });
-    const host = state.webcastBaseUrl || 'https://webcast.tiktokv.com';
-    const resp = await ttFetchJson(`${host}/webcast/room/chat/`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json;charset=UTF-8' },
-      body: JSON.stringify(payload),
-    });
+    await syncSessionCookiesAcrossDomains();
+    const hosts = Array.from(
+      new Set([state.webcastBaseUrl, 'https://webcast.tiktokv.com', state.regionalWebcastBaseUrl])
+    ).filter(Boolean);
+    let resp = null;
+    let lastErr = null;
+    for (const host of hosts) {
+      try {
+        resp = await ttFetchJson(`${host}/webcast/room/chat/`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json;charset=UTF-8' },
+          body: JSON.stringify(payload),
+        });
+        if (Number(resp && resp.status_code) === 0) {
+          state.webcastBaseUrl = host;
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (!resp && lastErr) throw lastErr;
     const statusCode = Number(resp && resp.status_code);
     const ok = statusCode === 0;
     const msgId = String((resp && resp.data && (resp.data.msg_id || resp.data.id)) || '');
@@ -356,6 +373,7 @@ module.exports = function createFeedRpcHandlers(ctx) {
         String(
           (resp && resp.data && (resp.data.prompts || resp.data.message)) ||
             (resp && resp.message) ||
+            (lastErr instanceof Error ? lastErr.message : lastErr) ||
             `Failed to send chat (code ${Number.isFinite(statusCode) ? statusCode : -1})`
         )) ||
       '';

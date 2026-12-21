@@ -255,6 +255,14 @@ impl StudioLiteApp {
             self.profile.show_canvas_grid = !self.profile.show_canvas_grid;
             self.save_profile();
         }
+        if checked(
+            ui,
+            "Canvas Magnet (Snap to guides)",
+            self.profile.show_canvas_magnet,
+        ) {
+            self.profile.show_canvas_magnet = !self.profile.show_canvas_magnet;
+            self.save_profile();
+        }
         if checked(ui, "Studio Mode", self.studio_mode) {
             self.execute_hotkey_action(HotkeyAction::ToggleStudioMode);
         }
@@ -285,13 +293,14 @@ impl StudioLiteApp {
             self.execute_hotkey_action(HotkeyAction::ToggleEcoMode);
         }
         ui.separator();
-        let can_flip = self.can_resize_canvas() && !self.profile.lock_orientation;
+        let can_flip = self.can_switch_scene_mode() && !self.profile.lock_orientation;
         ui.add_enabled_ui(can_flip, |ui| {
             for (portrait, label) in [(false, "Landscape (16:9)"), (true, "Portrait (9:16)")] {
                 let active = self.profile.is_portrait == portrait;
                 if ui.radio(active, label).clicked() {
                     if !active {
-                        self.apply_canvas_size(self.profile.height, self.profile.width);
+                        let (width, height) = self.profile.alternate_size();
+                        self.switch_scene_mode(width, height);
                     }
                     ui.close_menu();
                 }
@@ -309,6 +318,10 @@ impl StudioLiteApp {
     }
 
     fn docks_menu(&mut self, ui: &mut egui::Ui) {
+        if checked(ui, "Preview", self.profile.show_preview_panel) {
+            self.profile.show_preview_panel = !self.profile.show_preview_panel;
+            self.save_profile();
+        }
         for (i, name) in DOCK_NAMES.iter().enumerate() {
             if checked(ui, name, !self.profile.hidden_docks[i]) {
                 self.profile.hidden_docks[i] = !self.profile.hidden_docks[i];
@@ -343,13 +356,13 @@ impl StudioLiteApp {
         ui.separator();
         if menu_command(ui, "Reset Docks", true, None) {
             self.profile.hidden_docks = [false; 5];
-            self.profile.dock_layout = Default::default();
+            self.profile.show_preview_panel = true;
             self.profile.show_live_feed = true;
             self.profile.mixer_layout = AudioMixerLayout::Horizontal;
             if self.live_feed_popped_out {
                 self.toggle_feed_popout();
             }
-            self.save_profile();
+            self.reset_dock_workspace();
         }
     }
 

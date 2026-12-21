@@ -10,6 +10,9 @@ pub(super) enum Shortcut {
     Redo,
     RenameScene,
     SwitchScene(usize),
+    PreviousScene,
+    NextScene,
+    StudioTransition,
     Fill,
     ToggleVisible,
     ToggleLock,
@@ -49,10 +52,13 @@ pub(super) fn map_shortcut(key: egui::Key, mods: egui::Modifiers) -> Option<Shor
         Key::ArrowDown => Some(Shortcut::Nudge { dx: 0, dy: 1, fast }),
         Key::Escape => Some(Shortcut::Escape),
         _ if mods.shift => None,
+        Key::Space => Some(Shortcut::StudioTransition),
         Key::F2 => Some(Shortcut::RenameScene),
         Key::F => Some(Shortcut::Fill),
         Key::H => Some(Shortcut::ToggleVisible),
         Key::L => Some(Shortcut::ToggleLock),
+        Key::A => Some(Shortcut::PreviousScene),
+        Key::S => Some(Shortcut::NextScene),
         Key::Num1 => Some(Shortcut::SwitchScene(0)),
         Key::Num2 => Some(Shortcut::SwitchScene(1)),
         Key::Num3 => Some(Shortcut::SwitchScene(2)),
@@ -62,6 +68,22 @@ pub(super) fn map_shortcut(key: egui::Key, mods: egui::Modifiers) -> Option<Shor
         Key::Num7 => Some(Shortcut::SwitchScene(6)),
         Key::Num8 => Some(Shortcut::SwitchScene(7)),
         Key::Num9 => Some(Shortcut::SwitchScene(8)),
+        _ => None,
+    }
+}
+
+fn scene_navigation_offset(
+    key: egui::Key,
+    shift: bool,
+    repeat: bool,
+    widget_focused: bool,
+) -> Option<isize> {
+    if shift || repeat || widget_focused {
+        return None;
+    }
+    match key {
+        egui::Key::A => Some(-1),
+        egui::Key::S => Some(1),
         _ => None,
     }
 }
@@ -165,6 +187,7 @@ impl StudioLiteApp {
                     egui::Event::Key {
                         key,
                         pressed: true,
+                        repeat,
                         modifiers,
                         repeat,
                         ..
@@ -197,6 +220,27 @@ impl StudioLiteApp {
             let alt = mods.alt;
             let shift = mods.shift;
 
+            if !ctrl
+                && !alt
+                && (repeat || widget_focused)
+                && matches!(key, egui::Key::A | egui::Key::S)
+            {
+                continue;
+            }
+
+            if key == egui::Key::Space
+                && !ctrl
+                && !alt
+                && !shift
+                && !widget_focused
+                && self.studio_mode
+            {
+                if self.profile.active_scene_idx != self.program_scene_idx_safe() {
+                    self.execute_studio_transition();
+                }
+                continue;
+            }
+
             // 1. Check user-customizable OBS hotkeys first
             if let Some(token) = egui_key_to_token(key)
                 && let Some(action) = self.profile.hotkeys.match_action(token, ctrl, alt, shift)
@@ -214,6 +258,10 @@ impl StudioLiteApp {
                 continue;
             }
             if !ctrl && !alt {
+                if let Some(offset) = scene_navigation_offset(key, shift, repeat, widget_focused) {
+                    self.switch_scene_relative(offset);
+                    continue;
+                }
                 match key {
                     egui::Key::ArrowLeft if !widget_focused => self.nudge_selected(-1, 0, shift),
                     egui::Key::ArrowRight if !widget_focused => self.nudge_selected(1, 0, shift),
@@ -440,6 +488,12 @@ mod tests {
         assert_eq!(map_shortcut(Key::F, none), Some(Shortcut::Fill));
         assert_eq!(map_shortcut(Key::H, none), Some(Shortcut::ToggleVisible));
         assert_eq!(map_shortcut(Key::L, none), Some(Shortcut::ToggleLock));
+        assert_eq!(map_shortcut(Key::A, none), Some(Shortcut::PreviousScene));
+        assert_eq!(map_shortcut(Key::S, none), Some(Shortcut::NextScene));
+        assert_eq!(
+            map_shortcut(Key::Space, none),
+            Some(Shortcut::StudioTransition)
+        );
         assert_eq!(map_shortcut(Key::Escape, none), Some(Shortcut::Escape));
         assert_eq!(map_shortcut(Key::F, shift), None);
         assert_eq!(map_shortcut(Key::F, ctrl), None);
@@ -447,5 +501,21 @@ mod tests {
         assert_eq!(map_shortcut(Key::D, none), None);
         assert_eq!(map_shortcut(Key::H, ctrl), None);
         assert_eq!(map_shortcut(Key::Delete, Modifiers::ALT), None);
+    }
+
+    #[test]
+    fn scene_navigation_ignores_key_repeat_and_focused_widgets() {
+        use egui::Key;
+        assert_eq!(
+            scene_navigation_offset(Key::A, false, false, false),
+            Some(-1)
+        );
+        assert_eq!(
+            scene_navigation_offset(Key::S, false, false, false),
+            Some(1)
+        );
+        assert_eq!(scene_navigation_offset(Key::A, false, true, false), None);
+        assert_eq!(scene_navigation_offset(Key::S, false, false, true), None);
+        assert_eq!(scene_navigation_offset(Key::S, true, false, false), None);
     }
 }

@@ -170,7 +170,7 @@ impl LiveDiagnostics {
         }
         let text = &mut self.report;
         text.push_str(concat!(
-            "TikTok LIVE Studio Lite ",
+            "TikTok Rust Lite ",
             env!("CARGO_PKG_VERSION"),
             " | LIVE Diagnostics\n",
             "Video / Send: kbps | Packets: video total | Drops: total | -: unavailable\n",
@@ -250,7 +250,7 @@ impl LiveDiagnostics {
                                     ui.add(egui::Label::new(RichText::new(&self.report).monospace().size(11.5)).extend());
                                 });
                         } else {
-                            ui.label(RichText::new("During LIVE, Studio Lite keeps the last 20 samples in memory, including screen checks, encoder FPS, outgoing video and network delay.").color(TEXT_SECONDARY));
+                            ui.label(RichText::new("During LIVE, TikTok Rust Lite keeps the last 20 samples in memory, including screen checks, encoder FPS, outgoing video and network delay.").color(TEXT_SECONDARY));
                             ui.label("The report stays available after LIVE until the next broadcast or app exit.");
                         }
                     });

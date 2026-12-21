@@ -43,7 +43,7 @@ jobs:
             Write-Host "No Authenticode signing secret configured; skipping optional signing."
             exit 0
           }
-          $exe = Resolve-Path "target/release/TikTok-LIVE-Studio-Lite-Setup.exe"
+          $exe = Resolve-Path "target/release/TikTok-Rust-Lite-Setup-v1.6.11.exe"
           $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
             Where-Object { $_.FullName -match "\\x64\\signtool\.exe$" } |
             Sort-Object FullName -Descending |
@@ -62,7 +62,7 @@ jobs:
       - name: Generate SHA-256 checksums
         shell: pwsh
         run: |
-          $exe = Get-Item "target/release/TikTok-LIVE-Studio-Lite-Setup.exe"
+          $exe = Get-Item "target/release/TikTok-Rust-Lite-Setup-v1.6.11.exe"
           $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $($exe.Name)" | Set-Content -Path "target/release/SHA256SUMS.txt" -Encoding ASCII
           Get-Content "target/release/SHA256SUMS.txt"
@@ -74,5 +74,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            target/release/TikTok-LIVE-Studio-Lite-Setup.exe
+            target/release/TikTok-Rust-Lite-Setup-v1.6.11.exe
             target/release/SHA256SUMS.txt

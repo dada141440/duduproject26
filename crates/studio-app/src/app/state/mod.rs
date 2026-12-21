@@ -1,4 +1,6 @@
 use super::*;
+use crate::app::docks::{StudioDockTab, default_dock_state, load_dock_workspace};
+use egui_dock::DockState;
 
 mod actions;
 mod sync;
@@ -166,6 +168,10 @@ pub(in crate::app) enum WorkerMsg {
     GameTagsLoaded(Vec<GameTag>),
     GiftsLoaded((String, String), Vec<super::wishes::Gift>),
     BoostCardsLoaded(Vec<BoostCard>),
+    BoostCardsLoadFailed {
+        message: String,
+        report_error: bool,
+    },
     BoostCardConsumed {
         task_id: String,
         end_time: i64,
@@ -213,6 +219,7 @@ pub(in crate::app) enum WorkerMsg {
     },
     RecordingStopped(Result<String, String>),
     SceneSynced(Result<SyncedScene, String>),
+    ZoomFollowUpdated(Result<(), String>),
     WindowsProbed {
         generation: u64,
         found: bool,
@@ -370,7 +377,7 @@ pub(in crate::app) fn save_cached_game_tags(
     Ok(())
 }
 
-pub(crate) const APP_WINDOW_TITLE: &str = "TikTok LIVE Studio Lite";
+pub(crate) const APP_WINDOW_TITLE: &str = "TikTok Rust Lite";
 
 fn fresh_profile() -> ObsProfile {
     ObsProfile {
@@ -613,9 +620,54 @@ pub(in crate::app) fn format_account_handle(nickname: &str, uid: &str) -> String
     }
 }
 
+const BRIDGE_READINESS_TIMEOUT: Duration = Duration::from_secs(70);
+const BRIDGE_READINESS_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+fn wait_for_bridge_readiness(
+    mut ping_bridge: impl FnMut() -> Result<Value, String>,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let ping = match ping_bridge() {
+            Ok(ping) => ping,
+            Err(err) if Instant::now() >= deadline => {
+                return Err(format!("Bridge ping failed before it became ready: {err}"));
+            }
+            Err(_) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let sleep_for = poll_interval.min(remaining);
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
+                continue;
+            }
+        };
+        if !ping["pong"].as_bool().unwrap_or(false) {
+            return Err("bridge.ping did not return pong=true".into());
+        }
+
+        let ttnet_ready = ping["ttnetReady"].as_bool().unwrap_or(false);
+        let meta_sec_ready = ping["metaSecReady"].as_bool().unwrap_or(false);
+        if ttnet_ready && meta_sec_ready {
+            return Ok(ping);
+        }
+        if Instant::now() >= deadline {
+            return Err(if !ttnet_ready {
+                "TikTok network transport failed to initialize. Check your internet connection."
+                    .into()
+            } else {
+                "TikTok request signing failed to initialize. Please restart the app.".into()
+            });
+        }
+        std::thread::sleep(poll_interval);
+    }
+}
+
 pub(crate) fn run_headless_self_check(project_root: &Path) -> Result<(), String> {
     // When no staged `.runtime` or official TikTok LIVE Studio installation exists (for example,
-    // on a clean CI runner), or when a live Studio Lite session already owns `project_root`,
+    // on a clean CI runner), or when a live TikTok Rust Lite session already owns `project_root`,
     // run a non-destructive offline self-check so we never disturb an active broadcast.
     let live_instance_active = studio_core::bridge_client::is_other_instance_running(project_root);
     let has_runtime = !live_instance_active
@@ -666,16 +718,11 @@ pub(crate) fn run_headless_self_check(project_root: &Path) -> Result<(), String>
     }
 
     let client = BridgeClient::spawn_official_headless(project_root)?;
-    let ping = client.call("bridge.ping", json!({}), Duration::from_secs(10))?;
-    if !ping["pong"].as_bool().unwrap_or(false) {
-        return Err("bridge.ping did not return pong=true".into());
-    }
-    if !ping["ttnetReady"].as_bool().unwrap_or(false) {
-        return Err("Network transport failed to initialize in bridge".into());
-    }
-    if !ping["metaSecReady"].as_bool().unwrap_or(false) {
-        return Err("Request signing failed to initialize in bridge".into());
-    }
+    wait_for_bridge_readiness(
+        || client.call("bridge.ping", json!({}), Duration::from_secs(10)),
+        BRIDGE_READINESS_TIMEOUT,
+        BRIDGE_READINESS_POLL_INTERVAL,
+    )?;
 
     let auth = client.call("auth.getStatus", json!({}), Duration::from_secs(12))?;
     let qr_check = match client.call("auth.getQrCode", json!({}), Duration::from_secs(15)) {
@@ -881,6 +928,7 @@ pub struct StudioLiteApp {
 
     // Scenes, Sources, Audio Mixer, Output Profile
     pub(in crate::app) profile: ObsProfile,
+    pub(in crate::app) dock_state: DockState<StudioDockTab>,
     profile_read_only: bool,
     pub(in crate::app) profile_saver: ProfileSaver,
     pub(in crate::app) catalog: HardwareCatalog,
@@ -917,6 +965,10 @@ pub struct StudioLiteApp {
     pub(in crate::app) waiting_windows: Arc<[Value]>,
     pub(in crate::app) last_window_check: Instant,
     pub(in crate::app) window_probe_inflight: bool,
+    pub(in crate::app) zoom_follow_inflight: Arc<AtomicBool>,
+    pub(in crate::app) zoom_follow_last_pointer: Option<(i32, i32)>,
+    pub(in crate::app) zoom_follow_last_scene_gen: u64,
+    pub(in crate::app) last_zoom_follow_check: Instant,
     pub(in crate::app) preview_frames_after_sync: u32,
     pub(in crate::app) scene_dirty: bool,
     pub(in crate::app) last_scene_sync: Instant,
@@ -1013,6 +1065,7 @@ pub struct StudioLiteApp {
     // Boost Cards
     pub(in crate::app) show_boost_cards_modal: bool,
     pub(in crate::app) boost_cards: Vec<BoostCard>,
+    pub(in crate::app) boost_cards_error: Option<String>,
     pub(in crate::app) boost_cards_inflight: Arc<AtomicBool>,
     pub(in crate::app) boost_cards_fetched_session: bool,
     pub(in crate::app) boost_consume_inflight: Arc<AtomicBool>,
@@ -1130,7 +1183,7 @@ impl StudioLiteApp {
     pub(crate) fn new(
         cc: &eframe::CreationContext<'_>,
         project_root: PathBuf,
-        brand_icon: Option<OfficialBrandIcon>,
+        brand_icon: Option<BrandIcon>,
         auto_screenshot_path: Option<PathBuf>,
         auto_open_modal: Option<String>,
     ) -> Self {
@@ -1171,6 +1224,18 @@ impl StudioLiteApp {
         {
             profile_warning = Some(format!("Could not save audio settings: {err}"));
         }
+        let dock_state = match load_dock_workspace(&profile) {
+            Ok(state) => state,
+            Err(err) => {
+                let warning =
+                    format!("Could not restore the dock layout; using the default layout: {err}");
+                profile_warning = Some(
+                    profile_warning
+                        .map_or(warning.clone(), |existing| format!("{existing}\n{warning}")),
+                );
+                default_dock_state()
+            }
+        };
 
         let cached_nick = profile.last_nickname.trim().to_string();
         let cached_uid = profile.last_uid.trim().to_string();
@@ -1271,6 +1336,7 @@ impl StudioLiteApp {
             qr_poll_inflight: Arc::new(AtomicBool::new(false)),
             last_qr_poll: Instant::now(),
             profile,
+            dock_state,
             profile_read_only,
             profile_saver,
             catalog: HardwareCatalog::default(),
@@ -1305,6 +1371,10 @@ impl StudioLiteApp {
             waiting_windows: Arc::default(),
             last_window_check: Instant::now(),
             window_probe_inflight: false,
+            zoom_follow_inflight: Arc::new(AtomicBool::new(false)),
+            zoom_follow_last_pointer: None,
+            zoom_follow_last_scene_gen: 0,
+            last_zoom_follow_check: Instant::now(),
             preview_frames_after_sync: 0,
             scene_dirty: false,
             last_scene_sync: Instant::now(),
@@ -1406,6 +1476,7 @@ impl StudioLiteApp {
             pending_auto_frame_layers: HashSet::new(),
             show_boost_cards_modal: auto_open_boost,
             boost_cards: Vec::new(),
+            boost_cards_error: None,
             boost_cards_inflight: Arc::new(AtomicBool::new(false)),
             boost_cards_fetched_session: false,
             boost_consume_inflight: Arc::new(AtomicBool::new(false)),
@@ -1543,19 +1614,22 @@ impl StudioLiteApp {
             .first()
             .is_some_and(|s| s.layers.is_empty())
         {
-            let banner = self.project_root.join("assets").join("banner.jpg");
-            let banner_layer = ObsLayer {
-                id: "doc_banner".into(),
-                name: "Background Banner".into(),
+            let logo = self
+                .project_root
+                .join("assets")
+                .join("tiktok-rust-lite-logo.png");
+            let logo_layer = ObsLayer {
+                id: "doc_logo".into(),
+                name: "TikTok Rust Lite Logo".into(),
                 kind: LayerKind::Image,
-                source_key: "img_banner".into(),
-                image_path: banner.to_string_lossy().into_owned(),
-                x: 0.0,
+                source_key: "img_logo".into(),
+                image_path: logo.to_string_lossy().into_owned(),
+                x: 420.0,
                 y: 0.0,
-                width: 1920.0,
+                width: 1080.0,
                 height: 1080.0,
-                source_width: 1920.0,
-                source_height: 1080.0,
+                source_width: 768.0,
+                source_height: 768.0,
                 visible: true,
                 locked: true,
                 ..ObsLayer::default()
@@ -1620,7 +1694,7 @@ impl StudioLiteApp {
                     id: "sc_gaming".into(),
                     name: "Gaming Live".into(),
                     layers: vec![
-                        banner_layer,
+                        logo_layer,
                         game_layer,
                         mobile_layer,
                         browser_layer,
@@ -1740,6 +1814,83 @@ impl StudioLiteApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridge_readiness_waits_for_network_and_signing() {
+        let mut attempts = 0;
+        let ping = wait_for_bridge_readiness(
+            || {
+                attempts += 1;
+                Ok(json!({
+                    "pong": true,
+                    "ttnetReady": attempts >= 2,
+                    "metaSecReady": attempts >= 3
+                }))
+            },
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+
+        assert_eq!(attempts, 3);
+        assert!(ping["ttnetReady"].as_bool().unwrap());
+        assert!(ping["metaSecReady"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn bridge_readiness_reports_network_failure_after_timeout() {
+        let err = wait_for_bridge_readiness(
+            || {
+                Ok(json!({
+                    "pong": true,
+                    "ttnetReady": false,
+                    "metaSecReady": false
+                }))
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("network transport failed"));
+    }
+
+    #[test]
+    fn bridge_readiness_retries_transient_ping_errors() {
+        let mut attempts = 0;
+        let ping = wait_for_bridge_readiness(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err("bridge is still accepting connections".into())
+                } else {
+                    Ok(json!({
+                        "pong": true,
+                        "ttnetReady": true,
+                        "metaSecReady": true
+                    }))
+                }
+            },
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+
+        assert_eq!(attempts, 2);
+        assert_eq!(ping["pong"], true);
+    }
+
+    #[test]
+    fn bridge_readiness_surfaces_ping_error_at_timeout() {
+        let err = wait_for_bridge_readiness(
+            || Err("bridge connection refused".into()),
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+
+        assert!(err.contains("bridge connection refused"));
+    }
 
     #[test]
     fn next_unique_id_generates_distinct_prefixed_identifiers() {

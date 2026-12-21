@@ -771,7 +771,7 @@ pub fn installed_start_menu_preference(project_root: &Path) -> Option<bool> {
 }
 
 /// Creates or refreshes both the Windows Start Menu shortcut (so pressing the Windows key and
-/// searching "TikTok LIVE Studio Lite" finds the app with its official icon) and the local
+/// searching "TikTok Rust Lite" finds the app with its supplied icon) and the local
 /// shortcut in `project_root`. Uses a stamp file so subsequent launches take <0.1 ms with zero
 /// PowerShell spawn unless the exe moved or the Start Menu shortcut was deleted.
 pub fn ensure_windows_start_menu_shortcut(project_root: &Path) {
@@ -783,29 +783,25 @@ pub fn ensure_windows_start_menu_shortcut(project_root: &Path) {
                 p.is_file()
                     && p.file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("tiktok-studio-lite.exe"))
+                        .is_some_and(|n| n.eq_ignore_ascii_case("tiktok-rust-lite.exe"))
             })
             .unwrap_or_else(|| {
-                let root_exe = project_root.join("tiktok-studio-lite.exe");
+                let root_exe = project_root.join("tiktok-rust-lite.exe");
                 if root_exe.is_file() {
                     root_exe
                 } else {
                     project_root
                         .join("target")
                         .join("release")
-                        .join("tiktok-studio-lite.exe")
+                        .join("tiktok-rust-lite.exe")
                 }
             });
         if !target_exe.is_file() {
             return;
         }
-        let icon = project_root
-            .join(".runtime")
-            .join("resources")
-            .join("app")
-            .join("assets")
-            .join("icon.ico");
-        let local_lnk = project_root.join("TikTok LIVE Studio Lite.lnk");
+        let icon = project_root.join("assets").join("tiktok-rust-lite.ico");
+        let legacy_target = project_root.join("tiktok-studio-lite.exe");
+        let local_lnk = project_root.join("TikTok Rust Lite.lnk");
         let start_menu_lnk = std::env::var_os("APPDATA")
             .filter(|_| installed_start_menu_preference(project_root) != Some(false))
             .map(|appdata| {
@@ -814,8 +810,17 @@ pub fn ensure_windows_start_menu_shortcut(project_root: &Path) {
                     .join("Windows")
                     .join("Start Menu")
                     .join("Programs")
-                    .join("TikTok LIVE Studio Lite.lnk")
+                    .join("TikTok Rust Lite.lnk")
             });
+        let legacy_local_lnk = project_root.join("TikTok LIVE Studio Lite.lnk");
+        let legacy_start_menu_lnk = std::env::var_os("APPDATA").map(|appdata| {
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("TikTok LIVE Studio Lite.lnk")
+        });
 
         let stamp_path = project_root.join(".runtime").join(".shortcut_stamp");
         let expected_stamp = format!(
@@ -829,8 +834,11 @@ pub fn ensure_windows_start_menu_shortcut(project_root: &Path) {
                 .unwrap_or_default()
         );
         let start_menu_ok = start_menu_lnk.as_ref().is_none_or(|p| p.is_file());
+        let legacy_links_exist = legacy_local_lnk.is_file()
+            || legacy_start_menu_lnk.as_ref().is_some_and(|p| p.is_file());
         if start_menu_ok
             && local_lnk.is_file()
+            && !legacy_links_exist
             && std::fs::read_to_string(&stamp_path)
                 .map(|s| s.trim() == expected_stamp)
                 .unwrap_or(false)
@@ -841,17 +849,28 @@ pub fn ensure_windows_start_menu_shortcut(project_root: &Path) {
         let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
         let mut ps = format!(
             "$Wsh = New-Object -ComObject WScript.Shell; \
+             $legacyTargets = @('{}','{}'); \
+             foreach ($p in @('{}','{}')) {{ \
+               if ($p -and (Test-Path -LiteralPath $p)) {{ \
+                 $old = $Wsh.CreateShortcut($p); \
+                 if ($legacyTargets -contains $old.TargetPath) {{ Remove-Item -LiteralPath $p -Force }} \
+               }} \
+             }}; \
              $make = {{ param($p) \
                $d = Split-Path -Parent $p; \
                if ($d -and -not (Test-Path $d)) {{ New-Item -ItemType Directory -Force -Path $d | Out-Null }}; \
                $L = $Wsh.CreateShortcut($p); \
                $L.TargetPath = '{}'; \
                $L.WorkingDirectory = '{}'; \
-               $L.Description = 'TikTok LIVE Studio Lite'; \
+               $L.Description = 'TikTok Rust Lite'; \
                if (Test-Path '{}') {{ $L.IconLocation = '{},0' }}; \
                $L.Save() \
              }}; \
              & $make '{}'",
+            esc(&target_exe),
+            esc(&legacy_target),
+            esc(&legacy_local_lnk),
+            esc(legacy_start_menu_lnk.as_deref().unwrap_or(Path::new(""))),
             esc(&target_exe),
             esc(project_root),
             esc(&icon),

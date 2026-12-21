@@ -70,7 +70,8 @@ fn checked_destination(root: &Path, relative: &Path) -> Result<PathBuf, String> 
 pub fn is_installation(dir: &Path) -> bool {
     installed_start_menu_preference(dir).is_some()
         || (dir.join("Uninstall.exe").is_file()
-            && dir.join("tiktok-studio-lite.exe").is_file()
+            && (dir.join("tiktok-rust-lite.exe").is_file()
+                || dir.join("tiktok-studio-lite.exe").is_file())
             && dir.join("bridge/app/bridge.js").is_file())
 }
 
@@ -113,7 +114,7 @@ fn save_remnant(root: &Path) -> bool {
         return false;
     };
     for number in 1..=100 {
-        let backup = parent.join(format!("Studio Lite runtime backup {number}"));
+        let backup = parent.join(format!("TikTok Rust Lite runtime backup {number}"));
         match fs::create_dir(&backup) {
             Ok(()) => {
                 if fs::rename(&runtime, backup.join(".runtime")).is_ok() {
@@ -339,7 +340,7 @@ impl SetupStage {
             }
             fs::rename(self.0.join(file), &dst).map_err(|e| {
                 format!(
-                    "Installing {}: {e}. Close Studio Lite and retry.",
+                    "Installing {}: {e}. Close TikTok Rust Lite and retry.",
                     dst.display()
                 )
             })?;
@@ -389,7 +390,7 @@ pub fn remove_bundle(compressed: &[u8], root: &Path) -> Result<(), String> {
         }
         fs::remove_file(&dst).map_err(|e| {
             format!(
-                "Removing {}: {e}. Close Studio Lite and retry.",
+                "Removing {}: {e}. Close TikTok Rust Lite and retry.",
                 dst.display()
             )
         })?;
@@ -420,7 +421,7 @@ mod tests {
         fs::create_dir(root.join(".userdata")).unwrap();
         let profile = root.join(".userdata/obs_studio_profile.json");
         fs::write(&profile, b"profile").unwrap();
-        let first = parent.join("Studio Lite runtime backup 1");
+        let first = parent.join("TikTok Rust Lite runtime backup 1");
         fs::create_dir(&first).unwrap();
         fs::write(first.join("keep"), b"existing").unwrap();
         let raw = root.to_str().unwrap();
@@ -431,7 +432,7 @@ mod tests {
         assert_eq!(
             fs::read(
                 parent
-                    .join("Studio Lite runtime backup 2/.runtime")
+                    .join("TikTok Rust Lite runtime backup 2/.runtime")
                     .join(CAPTURE_PLUGIN)
             )
             .unwrap(),
@@ -532,7 +533,7 @@ mod tests {
         assert!(sanitize_rel_path("bridge/file:other").is_err());
 
         let blob = pack_bundle(&[
-            ("tiktok-studio-lite.exe", b"MZ_STUB"),
+            ("tiktok-rust-lite.exe", b"MZ_STUB"),
             ("bridge/app/bridge.js", b"console.log(1);"),
         ])
         .expect("pack bundle");
@@ -549,7 +550,7 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(last, (2, 2));
         assert_eq!(
-            std::fs::read(tmp.join("tiktok-studio-lite.exe")).unwrap(),
+            std::fs::read(tmp.join("tiktok-rust-lite.exe")).unwrap(),
             b"MZ_STUB"
         );
         assert_eq!(
@@ -557,5 +558,23 @@ mod tests {
             b"console.log(1);"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn legacy_install_is_recognized_for_in_place_rebranding_upgrade() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ttl_legacy_install_{unique}"));
+        let bridge = dir.join("bridge/app");
+        std::fs::create_dir_all(&bridge).unwrap();
+        std::fs::write(dir.join("Uninstall.exe"), b"MZ_STUB").unwrap();
+        std::fs::write(dir.join("tiktok-studio-lite.exe"), b"MZ_STUB").unwrap();
+        std::fs::write(bridge.join("bridge.js"), b"").unwrap();
+
+        assert!(is_installation(&dir));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

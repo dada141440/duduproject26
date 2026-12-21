@@ -370,21 +370,19 @@ pub fn runtime_needs_restage(project_root: &Path, source_dir: &Path) -> bool {
     normalize_path_key(Path::new(staged_dir)) != normalize_path_key(source_dir)
 }
 
-/// Lean Chromium + V8 flags passed to the headless bridge so Electron skips GPU process allocation,
-/// caps V8 heap and disk caches, and keeps CPU/VRAM free for games while still allowing on-demand
-/// software-rendered Official Browser Login and offscreen Browser Sources (including cross-origin
-/// OOPIF embeds such as YouTube/TikTok inside SociaBuzz/Saweria Mediashare).
+/// Lean Chromium + V8 switches applied through Electron after the TikTok launcher starts, so Electron
+/// skips GPU process allocation, caps V8 heap and disk caches, and keeps CPU/VRAM free for games while
+/// still allowing on-demand software-rendered Official Browser Login and offscreen Browser Sources.
+/// The TikTok launcher rejects these when passed as process arguments.
 /// `--no-sandbox` is required on Windows because `TikTok LIVE Studio.exe` embeds
 /// `requestedExecutionLevel="highestAvailable"` and is staged under `%LOCALAPPDATA%\Programs`
 /// without `ALL APPLICATION PACKAGES` ACLs; without it, sandboxed renderers and cross-origin OOPIFs
 /// abort on launch with `exitCode=18`. `contextIsolation: true` and `nodeIntegration: false` remain
 /// enforced on every BrowserWindow.
-pub const HEADLESS_ELECTRON_ARGS: &[&str] = &[
+pub const HEADLESS_ELECTRON_SWITCHES: &[&str] = &[
     "--no-sandbox",
     "--disable-gpu",
     "--in-process-gpu",
-    "--enable-low-end-device-mode",
-    "--num-raster-threads=1",
     "--autoplay-policy=no-user-gesture-required",
     "--disable-background-networking",
     "--disable-component-update",
@@ -399,12 +397,11 @@ pub const HEADLESS_ELECTRON_ARGS: &[&str] = &[
     "--disable-gpu-shader-disk-cache",
     "--no-default-browser-check",
     "--metrics-recording-only",
-    "--disable-features=MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,DIPS,GlobalMediaControls,AutofillServerCommunication,HeavyAdIntervention,InterestFeedContentSuggestions",
-    "--disable-site-isolation-trials",
+    "--disable-features=MediaRouter,OptimizationHints,Translate,BackForwardCache,SpareRendererForSitePerProcess,AudioServiceOutOfProcess,DIPS",
     "--disk-cache-size=1048576",
     "--media-cache-size=1048576",
-    "--renderer-process-limit=1",
-    "--js-flags=--max-old-space-size=64",
+    "--renderer-process-limit=4",
+    "--js-flags=--max-old-space-size=144",
 ];
 
 fn instance_mutex_name(project_root: &Path) -> String {
@@ -422,7 +419,7 @@ fn owned_instance_mutexes() -> &'static Mutex<HashSet<String>> {
     OWNED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Process-wide single-instance lock scoped to a specific Studio Lite installation root.
+/// Process-wide single-instance lock scoped to a specific TikTok Rust Lite installation root.
 /// Prevents a second shortcut launch or background self-check from terminating a live `.runtime`.
 pub struct SingleInstanceLock {
     name: String,
@@ -493,7 +490,7 @@ impl Drop for SingleInstanceLock {
     }
 }
 
-/// Returns `true` when another live `tiktok-studio-lite.exe` process owns `project_root`.
+/// Returns `true` when a current or legacy app process owns `project_root`.
 pub fn is_other_instance_running(project_root: &Path) -> bool {
     let name = instance_mutex_name(project_root);
     let owned_here = owned_instance_mutexes()
@@ -560,8 +557,11 @@ pub fn is_other_instance_running(project_root: &Path) -> bool {
             }
         }
 
-        let target_exe = normalize_path_key(&project_root.join("tiktok-studio-lite.exe"));
-        if target_exe.is_empty() {
+        let target_exes = [
+            normalize_path_key(&project_root.join("tiktok-rust-lite.exe")),
+            normalize_path_key(&project_root.join("tiktok-studio-lite.exe")),
+        ];
+        if target_exes.iter().all(String::is_empty) {
             return false;
         }
         let my_pid = std::process::id();
@@ -610,7 +610,8 @@ pub fn is_other_instance_running(project_root: &Path) -> bool {
                         };
                         if ok != 0 && len > 0 && (len as usize) <= path_buf.len() {
                             let exe_str = String::from_utf16_lossy(&path_buf[..len as usize]);
-                            if normalize_path_key(Path::new(&exe_str)) == target_exe {
+                            let process_path = normalize_path_key(Path::new(&exe_str));
+                            if target_exes.iter().any(|target| target == &process_path) {
                                 return true;
                             }
                         }
@@ -714,6 +715,23 @@ fn send_pipe_hello(file: &mut File, secret: &str, pipe_label: &str) -> Result<()
         .and_then(|_| file.write_all(b"\n"))
         .and_then(|_| file.flush())
         .map_err(|e| format!("Failed writing handshake to {pipe_label} pipe: {e}"))
+}
+
+fn record_bridge_startup_error(extra_env: &[(String, String)], error: &str) -> String {
+    let Some((_, log_path)) = extra_env
+        .iter()
+        .find(|(key, _)| key == "TTL_BRIDGE_LOG_FILE")
+    else {
+        return error.to_string();
+    };
+
+    match OpenOptions::new().create(true).append(true).open(log_path) {
+        Ok(mut log) => match writeln!(log, "[rust] {error}") {
+            Ok(()) => error.to_string(),
+            Err(log_err) => format!("{error} (failed to record startup detail: {log_err})"),
+        },
+        Err(log_err) => format!("{error} (failed to open startup log: {log_err})"),
+    }
 }
 
 pub fn ensure_runtime_staged(project_root: &Path, source_dir: &Path) -> Result<PathBuf, String> {
@@ -924,7 +942,7 @@ where
 impl BridgeClient {
     pub fn spawn_official_headless(project_root: &Path) -> Result<Self, String> {
         if is_other_instance_running(project_root) {
-            return Err("TikTok LIVE Studio Lite is already running.".into());
+            return Err("TikTok Rust Lite is already running.".into());
         }
         cleanup_stale_staged_runtime_processes(project_root);
         check_no_conflicting_tiktok_studio(&[])?;
@@ -948,6 +966,12 @@ impl BridgeClient {
         };
 
         let userdata_dir = crate::session_import::resolve_userdata_dir(project_root);
+        let startup_logs_dir = userdata_dir.join("logs");
+        std::fs::create_dir_all(&startup_logs_dir)
+            .map_err(|e| format!("Failed to create bridge diagnostics directory: {e}"))?;
+        let startup_log_path = startup_logs_dir.join("bridge-startup.log");
+        std::fs::File::create(&startup_log_path)
+            .map_err(|e| format!("Failed to create bridge diagnostics log: {e}"))?;
         let current_path = std::env::var("PATH").unwrap_or_default();
         let merged_path = format!("{};{current_path}", path_extra.display());
 
@@ -956,10 +980,13 @@ impl BridgeClient {
             ("PATH".into(), merged_path),
             ("TTL_PARENT_PID".into(), std::process::id().to_string()),
             (
-                "TTL_ACCOUNT_DIR".into(),
-                crate::session_import::account_dir(&userdata_dir)
-                    .to_string_lossy()
-                    .into_owned(),
+                "TTL_ELECTRON_SWITCHES".into(),
+                HEADLESS_ELECTRON_SWITCHES.join("\n"),
+            ),
+            ("TTL_BRIDGE_DEBUG".into(), "1".into()),
+            (
+                "TTL_BRIDGE_LOG_FILE".into(),
+                startup_log_path.to_string_lossy().into_owned(),
             ),
             (
                 "TTL_USERDATA_DIR".into(),
@@ -970,15 +997,11 @@ impl BridgeClient {
             extra_env.push(("TTL_TIKTOK_VERSION".into(), detected_version));
         }
 
-        let args: Vec<String> = HEADLESS_ELECTRON_ARGS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
         spawn_with_cold_boot_retry(
             || {
                 Self::spawn(BridgeSpawnConfig {
                     program: final_exe.clone(),
-                    args: args.clone(),
+                    args: Vec::new(),
                     extra_env: extra_env.clone(),
                     connect_timeout: COLD_BOOT_CONNECT_TIMEOUT,
                 })
@@ -996,6 +1019,21 @@ impl BridgeClient {
         let req_pipe = format!(r"\\.\pipe\ttl_req_{token}");
         let res_pipe = format!(r"\\.\pipe\ttl_res_{token}");
 
+        let stderr = cfg
+            .extra_env
+            .iter()
+            .find(|(key, _)| key == "TTL_BRIDGE_LOG_FILE")
+            .map(|(_, path)| {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map(Stdio::from)
+                    .map_err(|e| format!("Failed to open bridge diagnostics log {path}: {e}"))
+            })
+            .transpose()?
+            .unwrap_or_else(Stdio::null);
+
         let mut cmd = Command::new(&cfg.program);
         crate::hide_console_window(&mut cmd);
         cmd.args(&cfg.args)
@@ -1004,7 +1042,7 @@ impl BridgeClient {
             .env("TTL_PIPE_SECRET", &secret)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr);
 
         for (k, v) in &cfg.extra_env {
             cmd.env(k, v);
@@ -1024,13 +1062,13 @@ impl BridgeClient {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e);
+                return Err(record_bridge_startup_error(&cfg.extra_env, &e));
             }
         };
         if let Err(e) = send_pipe_hello(&mut res_file, &secret, "response") {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(e);
+            return Err(record_bridge_startup_error(&cfg.extra_env, &e));
         }
 
         let mut req_file = match open_pipe_with_retry(&req_pipe, false, true, deadline, &mut child)
@@ -1039,13 +1077,13 @@ impl BridgeClient {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(e);
+                return Err(record_bridge_startup_error(&cfg.extra_env, &e));
             }
         };
         if let Err(e) = send_pipe_hello(&mut req_file, &secret, "request") {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(e);
+            return Err(record_bridge_startup_error(&cfg.extra_env, &e));
         }
 
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1133,17 +1171,7 @@ impl BridgeClient {
         })
     }
 
-    #[track_caller]
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        let trace = crate::diagnostic_log::rpc_begin(method);
-        let result = self.call_inner(method, params, timeout);
-        crate::diagnostic_log::rpc_done(trace);
-        if let Err(err) = &result {
-            crate::diagnostic_log::rpc_error(method, err);
-        }
-        result
-    }
-    fn call_inner(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         if !self.is_connected() {
             return Err("Bridge is not connected".into());
         }
@@ -1359,20 +1387,20 @@ mod tests {
     }
 
     #[test]
-    fn headless_electron_args_disable_gpu_cap_v8_and_preserve_software_login() {
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--no-sandbox"));
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--disable-gpu"));
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--in-process-gpu"));
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--enable-low-end-device-mode"));
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--num-raster-threads=1"));
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--disable-site-isolation-trials"));
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--renderer-process-limit=1"));
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--js-flags=--max-old-space-size=64"));
-        assert!(HEADLESS_ELECTRON_ARGS.contains(&"--autoplay-policy=no-user-gesture-required"));
+    fn headless_electron_switches_disable_gpu_cap_v8_and_preserve_software_login() {
+        assert!(HEADLESS_ELECTRON_SWITCHES.contains(&"--no-sandbox"));
+        assert!(HEADLESS_ELECTRON_SWITCHES.contains(&"--disable-gpu"));
+        assert!(HEADLESS_ELECTRON_SWITCHES.contains(&"--in-process-gpu"));
+        assert!(HEADLESS_ELECTRON_SWITCHES.contains(&"--autoplay-policy=no-user-gesture-required"));
         // Keep software compositing enabled so offscreen Browser Source paint events fire cleanly.
-        assert!(!HEADLESS_ELECTRON_ARGS.contains(&"--disable-gpu-compositing"));
+        assert!(!HEADLESS_ELECTRON_SWITCHES.contains(&"--disable-gpu-compositing"));
+        assert!(
+            HEADLESS_ELECTRON_SWITCHES
+                .iter()
+                .any(|a| a.starts_with("--js-flags=--max-old-space-size="))
+        );
         // Never disable software rasterizer so on-demand Browser Login still renders if opened.
-        assert!(!HEADLESS_ELECTRON_ARGS.contains(&"--disable-software-rasterizer"));
+        assert!(!HEADLESS_ELECTRON_SWITCHES.contains(&"--disable-software-rasterizer"));
     }
 
     #[test]

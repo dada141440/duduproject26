@@ -42,6 +42,7 @@ const DESKTOP_WGC_EXE_SET = new Set([
   'obs64.exe',
   'obs32.exe',
   'tiktok live studio.exe',
+  'tiktok-rust-lite.exe',
   'tiktok-studio-lite.exe',
   'applicationframehost.exe',
   'explorer.exe',
@@ -1136,7 +1137,7 @@ function describeCameraCreateFailure(res, hadEnumeratedFormats = true) {
     return 'Camera not found. Reconnect the camera or reselect it in Properties.';
   }
   if (reason === 3) {
-    return 'Camera filter failed to initialize. Restart Studio Lite and try again.';
+    return 'Camera filter failed to initialize. Restart TikTok Rust Lite and try again.';
   }
   if (!hadEnumeratedFormats || reason === 4 || reason === 1) {
     return 'Camera is busy or blocked. Close other camera apps (OBS, browser, Discord), enable Windows Camera Privacy, and try again.';
@@ -1374,6 +1375,21 @@ function shouldUseMediaSdkSceneTransition({
   return buildCanvasTransitionFilterPayload(transition || {}) !== null;
 }
 
+function shouldPreserveOutgoingCanvas({
+  isStreaming = false,
+  activeStreamId = null,
+  isRecording = false,
+  activeRecordStreamId = null,
+  hasLiveClonable = false,
+} = {}) {
+  return Boolean(
+    isStreaming ||
+      activeStreamId ||
+      isRecording ||
+      activeRecordStreamId ||
+      hasLiveClonable
+  );
+}
 
 function orderVisualIdsTopToBottom(bottomToTopIds) {
   if (!Array.isArray(bottomToTopIds)) return [];
@@ -1666,6 +1682,7 @@ module.exports = {
   buildCanvasTransitionFilterPayload,
   layoutCanvasId,
   shouldUseMediaSdkSceneTransition,
+  shouldPreserveOutgoingCanvas,
   orderVisualIdsTopToBottom,
   parseCastMateEventPayload,
 };

@@ -44,6 +44,13 @@ fn moved_index(index: usize, from: usize, to: usize) -> usize {
     }
 }
 
+fn wrapped_scene_index(current: usize, len: usize, offset: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some((current.min(len - 1) as isize + offset).rem_euclid(len as isize) as usize)
+}
+
 fn removed_scene_indices(
     preview: usize,
     program: usize,
@@ -291,10 +298,19 @@ impl StudioLiteApp {
             studio_core::engine_updater::cleanup_pending_camera_uninstall(&project_root);
             match BridgeClient::spawn_official_headless(&project_root) {
                 Ok(client) => {
+                    let ping = match wait_for_bridge_readiness(
+                        || client.call("bridge.ping", json!({}), Duration::from_secs(10)),
+                        BRIDGE_READINESS_TIMEOUT,
+                        BRIDGE_READINESS_POLL_INTERVAL,
+                    ) {
+                        Ok(ping) => ping,
+                        Err(err) => {
+                            client.shutdown();
+                            let _ = tx.send(WorkerMsg::Error(err));
+                            return;
+                        }
+                    };
                     let client = Arc::new(client);
-                    let ping = client
-                        .call("bridge.ping", json!({}), Duration::from_secs(10))
-                        .unwrap_or_else(|_| json!({}));
                     optimize_bridge_response_pids(&ping);
                     let auth = client
                         .call("auth.getStatus", json!({}), Duration::from_secs(14))
@@ -668,6 +684,7 @@ impl StudioLiteApp {
             return;
         }
         let Some(client) = self.bridge.clone() else {
+            self.boost_cards_error = Some("Studio is still starting.".into());
             if report_error {
                 self.error_banner = Some("Studio is still starting.".into());
             }
@@ -676,6 +693,7 @@ impl StudioLiteApp {
         if self.boost_cards_inflight.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.boost_cards_error = None;
         let params = if self.is_live && !self.active_room_id.is_empty() {
             json!({ "roomId": self.active_room_id })
         } else {
@@ -690,21 +708,23 @@ impl StudioLiteApp {
                     if raw["ok"].as_bool().unwrap_or(false) {
                         let cards = parse_boost_cards(&raw);
                         let _ = tx.send(WorkerMsg::BoostCardsLoaded(cards));
-                    } else if report_error {
+                    } else {
                         let msg = raw["message"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .unwrap_or("Could not load boost cards.");
-                        let _ = tx.send(WorkerMsg::Error(msg.to_string()));
+                        let _ = tx.send(WorkerMsg::BoostCardsLoadFailed {
+                            message: msg.to_string(),
+                            report_error,
+                        });
                     }
                 }
                 Err(err) => {
-                    if report_error {
-                        let _ = tx.send(WorkerMsg::Error(format!(
-                            "Could not load boost cards: {err}"
-                        )));
-                    }
+                    let _ = tx.send(WorkerMsg::BoostCardsLoadFailed {
+                        message: format!("Could not load boost cards: {err}"),
+                        report_error,
+                    });
                 }
             }
             inflight.store(false, Ordering::SeqCst);
@@ -840,7 +860,7 @@ impl StudioLiteApp {
     }
 
     pub(in crate::app) fn switch_scene_mode(&mut self, width: i32, height: i32) {
-        if !self.can_resize_canvas()
+        if !self.can_switch_scene_mode()
             || width <= 0
             || height <= 0
             || (height > width) == self.profile.is_portrait
@@ -1033,14 +1053,23 @@ impl StudioLiteApp {
                     bg_color: layer.text_bg_color,
                     outline: layer.text_outline,
                     outline_color: layer.text_outline_color,
+                    motion: layer.text_motion,
+                    scroll_speed: layer.text_scroll_speed,
+                    canvas_width: self.profile.width.max(320) as u32,
                 };
-                render_text_gdi_png(&gen_dir, &layer.id, &spec)
-                    .ok()
-                    .map(|(path, rw, rh)| {
+                match render_text_source(&gen_dir, &layer.id, &spec) {
+                    Ok((path, rw, rh)) => {
                         let p_str = path.to_string_lossy().into_owned();
                         apply_generated_text_asset(layer, &p_str, rw, rh, resize);
-                        p_str
-                    })
+                        Some(p_str)
+                    }
+                    Err(err) => {
+                        let _ = self.tx.send(WorkerMsg::Error(format!(
+                            "Could not render text source: {err}"
+                        )));
+                        None
+                    }
+                }
             }
             _ => None,
         };
@@ -1669,12 +1698,30 @@ impl StudioLiteApp {
             return;
         };
         let payload = self.transition_bridge_json();
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
         thread::spawn(move || {
-            let _ = client.call(
+            let result = client.call(
                 "mediasdk.applySceneTransition",
                 payload,
                 Duration::from_secs(5),
             );
+            let error = match result {
+                Ok(response) if response["applied"].as_bool() == Some(true) => None,
+                Ok(response) => Some(
+                    response["error"]
+                        .as_str()
+                        .unwrap_or("The media engine did not apply the transition settings.")
+                        .to_string(),
+                ),
+                Err(err) => Some(err.to_string()),
+            };
+            if let Some(err) = error {
+                let _ = tx.send(WorkerMsg::Error(format!(
+                    "Could not apply scene transition: {err}"
+                )));
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -1771,6 +1818,13 @@ impl StudioLiteApp {
             self.preview_texture = None;
             self.last_preview_tick = Instant::now() - Duration::from_secs(1);
             self.save_profile();
+        }
+    }
+
+    pub(in crate::app) fn switch_scene_relative(&mut self, offset: isize) {
+        let len = self.profile.scenes.len();
+        if let Some(next) = wrapped_scene_index(self.profile.active_scene_idx, len, offset) {
+            self.switch_scene(next);
         }
     }
 
@@ -2331,6 +2385,9 @@ mod tests {
         assert_eq!(removed_scene_indices(3, 2, 1, 3), (2, 1));
         assert_eq!(removed_scene_indices(0, 2, 2, 3), (0, 0));
         assert_eq!(removed_scene_indices(3, 2, 3, 3), (2, 2));
+        assert_eq!(wrapped_scene_index(0, 3, -1), Some(2));
+        assert_eq!(wrapped_scene_index(2, 3, 1), Some(0));
+        assert_eq!(wrapped_scene_index(0, 0, 1), None);
     }
 
     #[test]

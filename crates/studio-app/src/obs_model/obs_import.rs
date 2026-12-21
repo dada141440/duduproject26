@@ -18,7 +18,7 @@ impl ImportSourceApp {
             Self::ObsStudio => "OBS Studio",
             Self::StreamlabsDesktop => "Streamlabs",
             Self::StreamlabsOverlay => "Streamlabs Overlay",
-            Self::StudioLite => "Studio Lite",
+            Self::StudioLite => "TikTok Rust Lite",
         }
     }
 }
@@ -43,7 +43,7 @@ pub struct ObsImportReport {
     pub other_layout: Option<SceneLayout>,
 }
 
-/// Output format for Studio Lite scene exports.
+/// Output format for TikTok Rust Lite scene exports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SceneExportFormat {
     /// Portable `.ttls` ZIP archive containing `scenes.json` plus bundled local images, media, and LUTs.
@@ -62,7 +62,7 @@ impl SceneExportFormat {
     }
 }
 
-/// User-selected options when exporting Studio Lite scenes.
+/// User-selected options when exporting TikTok Rust Lite scenes.
 #[derive(Debug, Clone)]
 pub struct SceneExportOptions {
     pub format: SceneExportFormat,
@@ -389,7 +389,7 @@ fn convert_obs_filters(
                     }
                     _ => [0, 255, 0, 255],
                 };
-                // OBS similarity/smoothness/spill use 1..1000; Studio Lite sliders use 0..100.
+                // OBS similarity/smoothness/spill use 1..1000; TikTok Rust Lite sliders use 0..100.
                 if let Some(sim) = settings["similarity"].as_f64() {
                     c.similarity = ((sim as f32) / 10.0).clamp(0.0, 100.0);
                 }
@@ -2243,7 +2243,7 @@ pub(crate) fn export_lite_scenes(profile: &ObsProfile) -> Result<Vec<u8>, String
     )
 }
 
-/// Regenerates all scene, layer, group, filter, and nested-scene IDs for a list of Studio Lite
+/// Regenerates all scene, layer, group, filter, and nested-scene IDs for a list of TikTok Rust Lite
 /// scenes and resolves any bundled relative `assets/...` paths against `assets_dir`.
 fn regenerate_studio_lite_scenes(
     mut scenes: Vec<ObsScene>,
@@ -2307,7 +2307,7 @@ fn regenerate_studio_lite_scenes(
     (scenes, imported_sources, skipped_sources)
 }
 
-/// Imports scenes directly from a TikTok LIVE Studio Lite profile JSON (`obs_studio_profile.json`)
+/// Imports scenes directly from a TikTok Rust Lite profile JSON (`obs_studio_profile.json`)
 /// or exported scene bundle (`scenes.json`), regenerating all scene, layer, group, and filter IDs
 /// so merging into an existing profile never causes ID collisions.
 fn parse_studio_lite_profile_scenes(
@@ -2318,11 +2318,11 @@ fn parse_studio_lite_profile_scenes(
 ) -> Result<ObsImportReport, String> {
     let scenes_val = root
         .get("scenes")
-        .ok_or_else(|| "Studio Lite profile is missing 'scenes'".to_string())?;
+        .ok_or_else(|| "TikTok Rust Lite profile is missing 'scenes'".to_string())?;
     let raw_scenes: Vec<ObsScene> = serde_json::from_value(scenes_val.clone())
-        .map_err(|e| format!("Invalid Studio Lite scenes JSON: {e}"))?;
+        .map_err(|e| format!("Invalid TikTok Rust Lite scenes JSON: {e}"))?;
     if raw_scenes.is_empty() {
-        return Err("Studio Lite profile contains no scenes".into());
+        return Err("TikTok Rust Lite profile contains no scenes".into());
     }
 
     let (scenes, imported_sources, skipped_sources) =
@@ -2336,7 +2336,7 @@ fn parse_studio_lite_profile_scenes(
     let collection_name = fallback_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Studio Lite Profile")
+        .unwrap_or("TikTok Rust Lite Profile")
         .to_string();
 
     Ok(ObsImportReport {
@@ -2380,7 +2380,7 @@ fn parse_studio_lite_other_layout(
 }
 
 /// Auto-detects and parses an OBS Studio scene collection JSON, Streamlabs Desktop local JSON,
-/// Streamlabs `.overlay` `config.json`, or TikTok LIVE Studio Lite profile JSON into Studio Lite
+/// Streamlabs `.overlay` `config.json`, or TikTok Rust Lite profile JSON into TikTok Rust Lite
 /// scenes and layers.
 pub fn parse_scene_collection_with_assets(
     json_str: &str,
@@ -2495,14 +2495,14 @@ pub fn parse_scene_collection_with_assets(
     }
 
     Err(
-        "Unrecognized scene collection format (expected OBS Studio .json, Streamlabs .json/.overlay, or Studio Lite profile)"
+        "Unrecognized scene collection format (expected OBS Studio .json, Streamlabs .json/.overlay, or TikTok Rust Lite profile)"
             .to_string(),
     )
 }
 
 #[cfg(test)]
-/// Parses an OBS Studio, Streamlabs Desktop, or Studio Lite scene collection JSON string into
-/// Studio Lite scenes and layers.
+/// Parses an OBS Studio, Streamlabs Desktop, or TikTok Rust Lite scene collection JSON string into
+/// TikTok Rust Lite scenes and layers.
 pub fn parse_obs_scene_collection(
     json_str: &str,
     canvas_w: f32,
@@ -3360,7 +3360,7 @@ mod tests {
             ..ObsLayer::default()
         };
 
-        // Studio Lite adds NestedScene setting only nested_scene_id (empty source_key/payload).
+        // TikTok Rust Lite adds NestedScene setting only nested_scene_id (empty source_key/payload).
         let nested_layer = ObsLayer {
             id: "l_nest".into(),
             name: "Alerts Overlay".into(),

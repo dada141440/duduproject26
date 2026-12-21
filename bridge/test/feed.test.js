@@ -459,6 +459,45 @@ test('catalog uses the current room, retains distinct same-name Gifts and drops 
     {id:'300000',name:'Same',coins:2,icon:url},{id:'1',name:'Same',coins:20,icon:''}]);
 });
 
+test('im.sendChat syncs session cookies and retries the regional Webcast host', async () => {
+  const calls = [];
+  let cookieSyncCalls = 0;
+  const state = {
+    webcastBaseUrl: 'https://webcast-stale.example',
+    regionalWebcastBaseUrl: 'https://webcast-regional.example',
+  };
+  const handlers = createFeedRpcHandlers({
+    buildRoomChatPayload,
+    state,
+    syncSessionCookiesAcrossDomains: async () => {
+      cookieSyncCalls += 1;
+    },
+    ttFetchJson: async (url, options) => {
+      calls.push({ url, options });
+      if (url.startsWith('https://webcast-stale.example/')) {
+        return { status_code: 8, message: 'Wrong Webcast host' };
+      }
+      return { status_code: 0, data: { msg_id: 'chat-123' } };
+    },
+  });
+
+  const result = await handlers['im.sendChat']({ roomId: 'room-123', content: ' halo host ' });
+
+  assert.equal(cookieSyncCalls, 1);
+  assert.deepEqual(calls.map((call) => call.url), [
+    'https://webcast-stale.example/webcast/room/chat/',
+    'https://webcast.tiktokv.com/webcast/room/chat/',
+  ]);
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.headers['Content-Type'], 'application/json;charset=UTF-8');
+  const body = JSON.parse(calls[0].options.body);
+  assert.equal(body.room_id, 'room-123');
+  assert.equal(body.content, 'halo host');
+  assert.ok(Number.isSafeInteger(body.client_start_timestamp_millisecond));
+  assert.equal(state.webcastBaseUrl, 'https://webcast.tiktokv.com');
+  assert.deepEqual(result, { ok: true, msgId: 'chat-123', statusCode: 0, error: '' });
+});
+
 test('im.fetchAvatar decodes AVIF/WebP via offscreen Chromium canvas fallback and redacts failure warnings', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const avifBuf = Buffer.from('\x00\x00\x00\x1cftypavif\x00\x00\x00\x00avifmif1', 'latin1');
