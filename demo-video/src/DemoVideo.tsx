@@ -110,6 +110,111 @@ const StepPill: React.FC<{ children: string }> = ({ children }) => (
   </Interactive.Div>
 );
 
+const AnimatedCursor: React.FC<{
+  fromX: number;
+  fromY: number;
+  x: number;
+  y: number;
+  startFrame: number;
+  clickFrame: number;
+  label: string;
+}> = ({ fromX, fromY, x, y, startFrame, clickFrame, label }) => {
+  const frame = useCurrentFrame();
+  const cursorX = interpolate(frame, [startFrame, clickFrame - 12], [fromX, x], {
+    easing: Easing.out(Easing.cubic),
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const cursorY = interpolate(frame, [startFrame, clickFrame - 12], [fromY, y], {
+    easing: Easing.out(Easing.cubic),
+    extrapolateLeft: "clamp",
+    extrapolateRight: "clamp",
+  });
+  const cursorScale = interpolate(
+    frame,
+    [clickFrame - 3, clickFrame, clickFrame + 8],
+    [1, 0.82, 1],
+    {
+      extrapolateLeft: "clamp",
+      extrapolateRight: "clamp",
+    },
+  );
+  const ringOpacity = interpolate(
+    frame,
+    [clickFrame, clickFrame + 5, clickFrame + 20],
+    [0, 0.9, 0],
+    {
+      extrapolateLeft: "clamp",
+      extrapolateRight: "clamp",
+    },
+  );
+
+  return (
+    <>
+      <div
+        style={{
+          position: "absolute",
+          left: x - 28,
+          top: y - 28,
+          width: 56,
+          height: 56,
+          border: "3px solid #00f2ea",
+          borderRadius: 28,
+          opacity: ringOpacity,
+          scale: interpolate(frame, [clickFrame, clickFrame + 20], [0.25, 1.7], {
+            extrapolateLeft: "clamp",
+            extrapolateRight: "clamp",
+          }),
+        }}
+      />
+      <div
+        style={{
+          position: "absolute",
+          left: 0,
+          top: 0,
+          translate: `${cursorX}px ${cursorY}px`,
+          scale: cursorScale,
+          filter: "drop-shadow(0 8px 12px rgba(0,0,0,0.55))",
+          zIndex: 20,
+          pointerEvents: "none",
+        }}
+      >
+        <svg width="44" height="52" viewBox="0 0 44 52" aria-hidden="true">
+          <path
+            d="M4 2L38 29L22 33L14 48Z"
+            fill="#f7f9fc"
+            stroke="#101722"
+            strokeWidth="3"
+            strokeLinejoin="round"
+          />
+        </svg>
+        <div
+          style={{
+            position: "absolute",
+            left: 34,
+            top: 30,
+            whiteSpace: "nowrap",
+            padding: "7px 11px",
+            borderRadius: 8,
+            background: "#101722",
+            border: "1px solid rgba(0,242,234,0.45)",
+            color: "#eafdfb",
+            fontSize: 16,
+            fontWeight: 700,
+            boxShadow: "0 10px 24px rgba(0,0,0,0.35)",
+            opacity: interpolate(frame, [startFrame + 4, startFrame + 12], [0, 1], {
+              extrapolateLeft: "clamp",
+              extrapolateRight: "clamp",
+            }),
+          }}
+        >
+          {label}
+        </div>
+      </div>
+    </>
+  );
+};
+
 const Footer: React.FC = () => {
   const frame = useCurrentFrame();
   return (
@@ -363,6 +468,24 @@ const Login: React.FC = () => {
         src="screenshots/manage-broadcast.png"
         frame={frame}
       />
+      <AnimatedCursor
+        fromX={720}
+        fromY={700}
+        x={1180}
+        y={390}
+        startFrame={40}
+        clickFrame={88}
+        label="Pilih kategori"
+      />
+      <AnimatedCursor
+        fromX={1180}
+        fromY={390}
+        x={1510}
+        y={760}
+        startFrame={100}
+        clickFrame={170}
+        label="Simpan"
+      />
       <Interactive.Div
         name="Login scene screenshot caption"
         style={{
@@ -447,6 +570,24 @@ const Scenes: React.FC = () => {
         name="Workspace scene, sources, dan live feed"
         src="screenshots/workspace-live-feed.png"
         frame={frame}
+      />
+      <AnimatedCursor
+        fromX={720}
+        fromY={700}
+        x={920}
+        y={665}
+        startFrame={35}
+        clickFrame={95}
+        label="Tambah source"
+      />
+      <AnimatedCursor
+        fromX={920}
+        fromY={665}
+        x={1270}
+        y={520}
+        startFrame={145}
+        clickFrame={210}
+        label="Atur canvas"
       />
       <Interactive.Div
         name="Scenes canvas tip"
@@ -533,6 +674,24 @@ const Controls: React.FC = () => {
         src="screenshots/settings-hotkeys.png"
         frame={frame}
       />
+      <AnimatedCursor
+        fromX={720}
+        fromY={700}
+        x={1270}
+        y={430}
+        startFrame={40}
+        clickFrame={105}
+        label="Mic / desktop audio"
+      />
+      <AnimatedCursor
+        fromX={1270}
+        fromY={430}
+        x={1480}
+        y={700}
+        startFrame={145}
+        clickFrame={220}
+        label="Hotkey F9"
+      />
       <Interactive.Div
         name="Hotkey note"
         style={{
@@ -618,6 +777,24 @@ const LiveFeed: React.FC = () => {
         src="screenshots/live-feed-settings.png"
         frame={frame}
       />
+      <AnimatedCursor
+        fromX={720}
+        fromY={700}
+        x={1540}
+        y={270}
+        startFrame={38}
+        clickFrame={96}
+        label="Filter"
+      />
+      <AnimatedCursor
+        fromX={1540}
+        fromY={270}
+        x={1390}
+        y={760}
+        startFrame={145}
+        clickFrame={215}
+        label="Pop out"
+      />
       <Interactive.Div
         name="Live Feed note"
         style={{
@@ -702,6 +879,24 @@ const OnAir: React.FC = () => {
         name="Kontrol siaran dan Live Feed"
         src="screenshots/workspace-live-feed.png"
         frame={frame}
+      />
+      <AnimatedCursor
+        fromX={720}
+        fromY={700}
+        x={1480}
+        y={760}
+        startFrame={35}
+        clickFrame={105}
+        label="Go Live"
+      />
+      <AnimatedCursor
+        fromX={1480}
+        fromY={760}
+        x={1280}
+        y={670}
+        startFrame={150}
+        clickFrame={220}
+        label="Mulai rekaman"
       />
       <Interactive.Div
         name="On Air safety note"
@@ -898,6 +1093,24 @@ const WrapUp: React.FC = () => {
           </Interactive.Div>
         </div>
       </div>
+      <AnimatedCursor
+        fromX={720}
+        fromY={700}
+        x={1270}
+        y={390}
+        startFrame={35}
+        clickFrame={95}
+        label="Buka ringkasan"
+      />
+      <AnimatedCursor
+        fromX={1270}
+        fromY={390}
+        x={1480}
+        y={650}
+        startFrame={145}
+        clickFrame={210}
+        label="Cari chat"
+      />
     </AbsoluteFill>
   );
 };
@@ -1025,6 +1238,44 @@ export const DemoVideo: React.FC = () => (
       </Sequence>
       <Sequence name="Closing" from={2010} durationInFrames={150}>
         <EndCard />
+      </Sequence>
+    </Track>
+    <Track name="UI click sounds">
+      <Sequence name="Choose category click" from={238} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Save setup click" from={320} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Add source click" from={545} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Arrange canvas click" from={660} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Audio settings click" from={945} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Hotkey click" from={1060} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Live Feed filter click" from={1236} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Live Feed popout click" from={1355} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Go Live click" from={1545} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Start recording click" from={1660} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Open summary click" from={1835} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
+      </Sequence>
+      <Sequence name="Search chat click" from={1950} durationInFrames={5}>
+        <Audio src={staticFile("audio/click.wav")} volume={0.28} />
       </Sequence>
     </Track>
     <Audio
